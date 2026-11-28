@@ -1,6 +1,5 @@
 package io.cascade.compiler
 
-import io.cascade.runtime.GraphContext
 import io.cascade.runtime.LazyValue
 import io.cascade.runtime.cascade
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -16,20 +15,19 @@ import kotlin.test.assertTrue
 class CascadeIrIntegrationTest {
 
     @Test
-    fun `IR hoists sequential LazyValue await calls in @Cascade function for parallel execution`() = runTest {
+    fun `IR injects intrinsic GraphContext and hoists sequential LazyValue await calls for parallel execution`() = runTest {
         val result = CascadeCompilerTestHarness.compile(
             """
             package test.ir
 
             import io.cascade.runtime.Cascade
-            import io.cascade.runtime.GraphContext
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.cascade
+            import kotlinx.coroutines.delay
 
             class ParallelHoistSample {
                 @Cascade
                 suspend fun combineSequential(
-                    context: GraphContext,
                     rpcA: LazyValue<String>,
                     rpcB: LazyValue<String>
                 ): String {
@@ -38,12 +36,16 @@ class CascadeIrIntegrationTest {
                     return "${'$'}a+${'$'}b"
                 }
 
-                suspend fun run(
-                    rpcA: LazyValue<String>,
-                    rpcB: LazyValue<String>,
-                    context: GraphContext
-                ): String = cascade {
-                    combineSequential(context, rpcA, rpcB)
+                suspend fun execute(): String = cascade { ctx ->
+                    val rpcA = ctx.node(key = 1, location = "IrTest.kt:1") {
+                        delay(100)
+                        "A"
+                    }
+                    val rpcB = ctx.node(key = 2, location = "IrTest.kt:2") {
+                        delay(100)
+                        "B"
+                    }
+                    combineSequential(rpcA, rpcB)
                 }
             }
             """.trimIndent(),
@@ -54,29 +56,11 @@ class CascadeIrIntegrationTest {
 
         val clazz = result.loadClass("test.ir.ParallelHoistSample")
         val instance = clazz.getDeclaredConstructor().newInstance()
-        val combineMethod = clazz.getMethod(
-            "combineSequential",
-            GraphContext::class.java,
-            LazyValue::class.java,
-            LazyValue::class.java,
-            kotlin.coroutines.Continuation::class.java
-        )
+        val executeMethod = clazz.getMethod("execute", kotlin.coroutines.Continuation::class.java)
 
         val startTime = currentTime
-        val combined = cascade { context ->
-            val rpcA = context.node(key = 1, location = "IrTest.kt:1") {
-                delay(100)
-                "A"
-            }
-            val rpcB = context.node(key = 2, location = "IrTest.kt:2") {
-                delay(100)
-                "B"
-            }
-            context.sealBlueprints()
-
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
-                combineMethod.invoke(instance, context, rpcA, rpcB, cont)
-            }
+        val combined = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
+            executeMethod.invoke(instance, cont)
         }
 
         val elapsed = currentTime - startTime
@@ -84,25 +68,25 @@ class CascadeIrIntegrationTest {
         assertEquals(
             100L,
             elapsed,
-            "IR CascadeDemandHoister must hoist rpcA.prefetch(context) and rpcB.prefetch(context) so total virtual time is 100ms, not 200ms"
+            "IR must inject intrinsic \$context and hoist rpcA.prefetch(\$context) & rpcB.prefetch(\$context) so virtual time is 100ms"
         )
     }
 
     @Test
-    fun `IR hoists Tier-2 loop-invariant conditional prefetch above earlier delay`() = runTest {
+    fun `IR hoists Tier-2 loop-invariant conditional prefetch above earlier delay with intrinsic context`() = runTest {
         val result = CascadeCompilerTestHarness.compile(
             """
             package test.ir
 
             import io.cascade.runtime.Cascade
-            import io.cascade.runtime.GraphContext
             import io.cascade.runtime.LazyValue
+            import io.cascade.runtime.cascade
             import kotlinx.coroutines.delay
+            import java.util.concurrent.atomic.AtomicInteger
 
-            class Tier2HoistSample {
+            class Tier2HoistSample(val footerCalls: AtomicInteger) {
                 @Cascade
                 suspend fun handle(
-                    context: GraphContext,
                     includeFooter: Boolean,
                     primaryWorkMs: Long,
                     footerNode: LazyValue<String>
@@ -115,6 +99,15 @@ class CascadeIrIntegrationTest {
                     }
                     return footer
                 }
+
+                suspend fun execute(includeFooter: Boolean): String = cascade { ctx ->
+                    val footerNode = ctx.node(key = 10, location = "Tier2.kt:1") {
+                        footerCalls.incrementAndGet()
+                        delay(150)
+                        "footer-ok"
+                    }
+                    handle(includeFooter, 200L, footerNode)
+                }
             }
             """.trimIndent(),
             fileName = "Tier2HoistSample.kt"
@@ -123,52 +116,30 @@ class CascadeIrIntegrationTest {
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
 
         val clazz = result.loadClass("test.ir.Tier2HoistSample")
-        val instance = clazz.getDeclaredConstructor().newInstance()
-        val handleMethod = clazz.getMethod(
-            "handle",
-            GraphContext::class.java,
+        val executeMethod = clazz.getMethod(
+            "execute",
             Boolean::class.javaPrimitiveType,
-            Long::class.javaPrimitiveType,
-            LazyValue::class.java,
             kotlin.coroutines.Continuation::class.java
         )
 
-        // Case A: includeFooter = true -> footerNode (150ms) overlaps with primaryWorkMs (200ms) -> 200ms total
-        val footerCallsTrue = AtomicInteger(0)
+        // Case A: includeFooter = true -> footerNode (150ms) overlaps with 200ms primary work
+        val callsTrue = AtomicInteger(0)
+        val instanceTrue = clazz.getDeclaredConstructor(AtomicInteger::class.java).newInstance(callsTrue)
         val startTrue = currentTime
-        val outTrue = cascade { context ->
-            val footerNode = context.node(key = 10, location = "Tier2.kt:1") {
-                footerCallsTrue.incrementAndGet()
-                delay(150)
-                "footer-ok"
-            }
-            context.sealBlueprints()
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
-                handleMethod.invoke(instance, context, true, 200L, footerNode, cont)
-            }
+        val outTrue = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
+            executeMethod.invoke(instanceTrue, true, cont)
         }
         assertEquals("footer-ok", outTrue)
-        assertEquals(1, footerCallsTrue.get())
-        assertEquals(
-            200L,
-            currentTime - startTrue,
-            "Tier-2 hoisted footerNode (150ms) should overlap with 200ms primary work"
-        )
+        assertEquals(1, callsTrue.get())
+        assertEquals(200L, currentTime - startTrue)
 
-        // Case B: includeFooter = false -> footerNode is never prefetched or invoked
-        val footerCallsFalse = AtomicInteger(0)
-        val outFalse = cascade { context ->
-            val footerNode = context.node(key = 11, location = "Tier2.kt:2") {
-                footerCallsFalse.incrementAndGet()
-                delay(150)
-                "footer-ok"
-            }
-            context.sealBlueprints()
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
-                handleMethod.invoke(instance, context, false, 200L, footerNode, cont)
-            }
+        // Case B: includeFooter = false -> footerNode never runs
+        val callsFalse = AtomicInteger(0)
+        val instanceFalse = clazz.getDeclaredConstructor(AtomicInteger::class.java).newInstance(callsFalse)
+        val outFalse = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
+            executeMethod.invoke(instanceFalse, false, cont)
         }
         assertEquals("none", outFalse)
-        assertEquals(0, footerCallsFalse.get(), "When includeFooter is false, footerNode must not run")
+        assertEquals(0, callsFalse.get())
     }
 }

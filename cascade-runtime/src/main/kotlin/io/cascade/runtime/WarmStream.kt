@@ -37,6 +37,18 @@ interface StreamCursor<out T> : AutoCloseable {
     suspend fun skip(count: Int)
     suspend fun next(): CursorResult<T>
 
+    suspend fun collectInto(action: suspend (T) -> Unit) {
+        try {
+            while (true) {
+                val res = next()
+                if (res.isDone) break
+                action(res.value)
+            }
+        } finally {
+            close()
+        }
+    }
+
     suspend fun collectToList(): List<T> {
         val result = mutableListOf<T>()
         while (true) {

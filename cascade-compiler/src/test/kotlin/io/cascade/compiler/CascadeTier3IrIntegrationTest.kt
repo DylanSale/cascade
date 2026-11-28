@@ -1,13 +1,6 @@
 package io.cascade.compiler
 
-import io.cascade.runtime.GraphContext
-import io.cascade.runtime.LazyValue
-import io.cascade.runtime.StreamTicket
-import io.cascade.runtime.WarmStreamBlueprint
-import io.cascade.runtime.cascade
-import io.cascade.runtime.warmStream
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import java.util.concurrent.atomic.AtomicInteger
@@ -19,48 +12,65 @@ import kotlin.test.assertTrue
 class CascadeTier3IrIntegrationTest {
 
     @Test
-    fun `IR Tier-3 gate pins buffer while pending and flushes immediately on false resolution`() = runTest {
+    fun `IR Tier-3 hoists collect cursor, seals blueprints, pins buffer, and flushes on false resolution`() = runTest {
         val result = CascadeCompilerTestHarness.compile(
             """
             package test.ir
 
             import io.cascade.runtime.Cascade
-            import io.cascade.runtime.GraphContext
             import io.cascade.runtime.LazyValue
+            import io.cascade.runtime.StreamTicket
             import io.cascade.runtime.WarmStreamBlueprint
+            import io.cascade.runtime.cascade
+            import io.cascade.runtime.warmStream
+            import java.util.concurrent.atomic.AtomicInteger
 
-            class Tier3FalseSample {
+            class Tier3FalseSample(val auditCalls: AtomicInteger) {
                 var peakWindowDuringLoop: Int = 0
                 var windowAfterBranch: Int = -1
 
                 @Cascade
                 suspend fun handle(
-                    context: GraphContext,
                     blueprint: WarmStreamBlueprint<Int>,
                     auditNode: LazyValue<Int>
                 ): Int {
-                    val primaryCursor = blueprint.openCursor(context)
-                    context.sealBlueprints()
                     var triggered = false
-                    try {
-                        while (true) {
-                            val res = primaryCursor.next()
-                            if (res.isDone) break
-                            if (res.value == -1) {
-                                triggered = true
-                            }
+                    blueprint.collect { item ->
+                        if (item == -1) {
+                            triggered = true
                         }
-                        peakWindowDuringLoop = blueprint.currentWindowSize
-                        val auditResult = if (triggered) {
-                            auditNode.await()
-                        } else {
-                            0
-                        }
-                        windowAfterBranch = blueprint.currentWindowSize
-                        return auditResult
-                    } finally {
-                        primaryCursor.close()
                     }
+                    peakWindowDuringLoop = blueprint.currentWindowSize
+                    val auditResult = if (triggered) {
+                        auditNode.await()
+                    } else {
+                        0
+                    }
+                    windowAfterBranch = blueprint.currentWindowSize
+                    return auditResult
+                }
+
+                suspend fun execute(): Int = cascade { ctx ->
+                    val blueprint = ctx.memoizeStream(key = 100, location = "Tier3False.kt:1") {
+                        warmStream { emit ->
+                            for (i in 0 until 500) emit(i)
+                        }
+                    }
+                    val auditNode = ctx.node(
+                        key = 101,
+                        location = "Tier3False.kt:2",
+                        onReserveTickets = { listOf(blueprint.registerConsumer()) }
+                    ) { tickets ->
+                        auditCalls.incrementAndGet()
+                        @Suppress("UNCHECKED_CAST")
+                        val c = (tickets[0] as StreamTicket<Int>).openCursor(ctx)
+                        try {
+                            c.collectToList().size
+                        } finally {
+                            c.close()
+                        }
+                    }
+                    handle(blueprint, auditNode)
                 }
             }
             """.trimIndent(),
@@ -70,40 +80,12 @@ class CascadeTier3IrIntegrationTest {
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
 
         val clazz = result.loadClass("test.ir.Tier3FalseSample")
-        val instance = clazz.getDeclaredConstructor().newInstance()
-        val handleMethod = clazz.getMethod(
-            "handle",
-            GraphContext::class.java,
-            WarmStreamBlueprint::class.java,
-            LazyValue::class.java,
-            kotlin.coroutines.Continuation::class.java
-        )
-
         val auditCalls = AtomicInteger(0)
-        val out = cascade { context ->
-            val blueprint = context.memoizeStream(key = 100, location = "Tier3False.kt:1") {
-                warmStream { emit ->
-                    for (i in 0 until 500) emit(i)
-                }
-            }
-            val auditNode = context.node(
-                key = 101,
-                location = "Tier3False.kt:2",
-                onReserveTickets = { listOf(blueprint.registerConsumer()) }
-            ) { tickets ->
-                auditCalls.incrementAndGet()
-                @Suppress("UNCHECKED_CAST")
-                val c = (tickets[0] as StreamTicket<Int>).openCursor(context)
-                try {
-                    c.collectToList().size
-                } finally {
-                    c.close()
-                }
-            }
+        val instance = clazz.getDeclaredConstructor(AtomicInteger::class.java).newInstance(auditCalls)
+        val executeMethod = clazz.getMethod("execute", kotlin.coroutines.Continuation::class.java)
 
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Int> { cont ->
-                handleMethod.invoke(instance, context, blueprint, auditNode, cont)
-            }
+        val out = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Int> { cont ->
+            executeMethod.invoke(instance, cont)
         }
 
         val peakWindow = clazz.getMethod("getPeakWindowDuringLoop").invoke(instance) as Int
@@ -116,46 +98,71 @@ class CascadeTier3IrIntegrationTest {
     }
 
     @Test
-    fun `IR Tier-3 monotonic latch triggers early prefetch at item 10 mid-stream`() = runTest {
+    fun `IR Tier-3 monotonic latch triggers early prefetch at item 10 mid-stream without manual boilerplate`() = runTest {
         val result = CascadeCompilerTestHarness.compile(
             """
             package test.ir
 
             import io.cascade.runtime.Cascade
-            import io.cascade.runtime.GraphContext
             import io.cascade.runtime.LazyValue
+            import io.cascade.runtime.StreamTicket
             import io.cascade.runtime.WarmStreamBlueprint
+            import io.cascade.runtime.cascade
+            import io.cascade.runtime.warmStream
+            import kotlinx.coroutines.delay
+            import java.util.concurrent.atomic.AtomicInteger
 
-            class Tier3TrueSample {
+            class Tier3TrueSample(
+                val auditStartTime: AtomicInteger,
+                val clock: () -> Long
+            ) {
                 var finalWindowSize: Int = -1
 
                 @Cascade
                 suspend fun handle(
-                    context: GraphContext,
                     blueprint: WarmStreamBlueprint<Int>,
                     auditNode: LazyValue<Int>
                 ): Int {
-                    val primaryCursor = blueprint.openCursor(context)
-                    context.sealBlueprints()
                     var triggered = false
-                    try {
-                        while (true) {
-                            val res = primaryCursor.next()
-                            if (res.isDone) break
-                            if (res.value == 10) {
-                                triggered = true
+                    blueprint.collect { item ->
+                        if (item == 10) {
+                            triggered = true
+                        }
+                    }
+                    val auditResult = if (triggered) {
+                        auditNode.await()
+                    } else {
+                        0
+                    }
+                    finalWindowSize = blueprint.currentWindowSize
+                    return auditResult
+                }
+
+                suspend fun execute(): Int = cascade { ctx ->
+                    val blueprint = ctx.memoizeStream(key = 200, location = "Tier3True.kt:1") {
+                        warmStream { emit ->
+                            for (i in 0 until 200) {
+                                delay(1)
+                                emit(i)
                             }
                         }
-                        val auditResult = if (triggered) {
-                            auditNode.await()
-                        } else {
-                            0
-                        }
-                        finalWindowSize = blueprint.currentWindowSize
-                        return auditResult
-                    } finally {
-                        primaryCursor.close()
                     }
+                    val auditNode = ctx.node(
+                        key = 201,
+                        location = "Tier3True.kt:2",
+                        onReserveTickets = { listOf(blueprint.registerConsumer()) }
+                    ) { tickets ->
+                        auditStartTime.compareAndSet(-1, clock().toInt())
+                        delay(20)
+                        @Suppress("UNCHECKED_CAST")
+                        val c = (tickets[0] as StreamTicket<Int>).openCursor(ctx)
+                        try {
+                            c.collectToList().size
+                        } finally {
+                            c.close()
+                        }
+                    }
+                    handle(blueprint, auditNode)
                 }
             }
             """.trimIndent(),
@@ -165,46 +172,16 @@ class CascadeTier3IrIntegrationTest {
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
 
         val clazz = result.loadClass("test.ir.Tier3TrueSample")
-        val instance = clazz.getDeclaredConstructor().newInstance()
-        val handleMethod = clazz.getMethod(
-            "handle",
-            GraphContext::class.java,
-            WarmStreamBlueprint::class.java,
-            LazyValue::class.java,
-            kotlin.coroutines.Continuation::class.java
-        )
-
         val auditStartTime = AtomicInteger(-1)
         val startTime = currentTime
+        val clock: () -> Long = { currentTime - startTime }
+        val instance = clazz
+            .getDeclaredConstructor(AtomicInteger::class.java, Function0::class.java)
+            .newInstance(auditStartTime, clock)
+        val executeMethod = clazz.getMethod("execute", kotlin.coroutines.Continuation::class.java)
 
-        val out = cascade { context ->
-            val blueprint = context.memoizeStream(key = 200, location = "Tier3True.kt:1") {
-                warmStream { emit ->
-                    for (i in 0 until 200) {
-                        delay(1)
-                        emit(i)
-                    }
-                }
-            }
-            val auditNode = context.node(
-                key = 201,
-                location = "Tier3True.kt:2",
-                onReserveTickets = { listOf(blueprint.registerConsumer()) }
-            ) { tickets ->
-                auditStartTime.compareAndSet(-1, (currentTime - startTime).toInt())
-                delay(20)
-                @Suppress("UNCHECKED_CAST")
-                val c = (tickets[0] as StreamTicket<Int>).openCursor(context)
-                try {
-                    c.collectToList().size
-                } finally {
-                    c.close()
-                }
-            }
-
-            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Int> { cont ->
-                handleMethod.invoke(instance, context, blueprint, auditNode, cont)
-            }
+        val out = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Int> { cont ->
+            executeMethod.invoke(instance, cont)
         }
 
         val finalWindow = clazz.getMethod("getFinalWindowSize").invoke(instance) as Int
