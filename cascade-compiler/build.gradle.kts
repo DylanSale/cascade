@@ -1,9 +1,13 @@
 plugins {
     alias(libs.plugins.kotlin.jvm)
+    `maven-publish`
 }
 
 kotlin {
     jvmToolchain(25)
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
 }
 
 dependencies {
@@ -21,4 +25,12 @@ tasks.test {
     dependsOn(tasks.jar)
     useJUnitPlatform()
     systemProperty("cascade.plugin.jar", tasks.jar.get().archiveFile.get().asFile.absolutePath)
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("maven") {
+            from(components["java"])
+        }
+    }
 }

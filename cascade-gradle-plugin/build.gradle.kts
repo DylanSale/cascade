@@ -1,10 +1,14 @@
 plugins {
     alias(libs.plugins.kotlin.jvm)
     `java-gradle-plugin`
+    `maven-publish`
 }
 
 kotlin {
     jvmToolchain(25)
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
 }
 
 gradlePlugin {
