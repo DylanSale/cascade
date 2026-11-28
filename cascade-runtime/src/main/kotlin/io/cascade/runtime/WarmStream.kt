@@ -1,0 +1,619 @@
+package io.cascade.runtime
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Result of pulling the next element from a [StreamCursor].
+ */
+sealed class CursorResult<out T> {
+    data class Item<out T>(val value: T) : CursorResult<T>()
+    data object Done : CursorResult<Nothing>()
+
+    val isDone: Boolean get() = this is Done
+
+    val value: T
+        get() = when (this) {
+            is Item -> value
+            is Done -> throw NoSuchElementException("Cursor is Done")
+        }
+
+    companion object {
+        fun <T> item(value: T): CursorResult<T> = Item(value)
+    }
+}
+
+/**
+ * Stateful per-consumer cursor supporting O(1) structural [skip] and demand-driven [next].
+ */
+interface StreamCursor<out T> : AutoCloseable {
+    suspend fun skip(count: Int)
+    suspend fun next(): CursorResult<T>
+
+    suspend fun collectToList(): List<T> {
+        val result = mutableListOf<T>()
+        while (true) {
+            val res = next()
+            if (res.isDone) break
+            result.add(res.value)
+        }
+        return result
+    }
+}
+
+/**
+ * Consumer reservation ticket on a [WarmStreamBlueprint].
+ */
+interface StreamTicket<out T> {
+    fun openCursor(context: GraphContext): StreamCursor<T>
+    fun release()
+}
+
+/**
+ * Pair of streams returned by [WarmStream.tapWith].
+ */
+data class InstrumentedStreamPair<out T, out M>(
+    val resultStream: WarmStream<T>,
+    val tapStream: WarmStream<M>
+)
+
+/**
+ * Lazy-start, sliding-window memoized [Flow] supporting Functor [map], Applicative [zip],
+ * and O(1) [skip] push-down.
+ */
+sealed interface WarmStream<out T> : Flow<T> {
+    fun openCursor(context: GraphContext): StreamCursor<T>
+
+    fun <R> map(transform: suspend (T) -> R): WarmStream<R> =
+        MappedWarmStream(this, transform)
+
+    fun <B, R> zip(other: WarmStream<B>, combine: suspend (T, B) -> R): WarmStream<R> =
+        ZipWarmStream(this, other, combine)
+
+    fun skip(count: Int): WarmStream<T> =
+        if (count <= 0) this else SkippedWarmStream(this, count)
+
+    fun take(count: Int): WarmStream<T> =
+        TakeWarmStream(this, count)
+
+    fun <M, D> tapWith(
+        dependency: LazyValue<D>,
+        computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M
+    ): InstrumentedStreamPair<T, M> =
+        InstrumentedStreamPairImpl(this, dependency, computeMetric).let {
+            InstrumentedStreamPair(it.resultStream, it.tapStream)
+        }
+
+    override suspend fun collect(collector: FlowCollector<T>) {
+        // Fallback when collected outside explicit cursor wiring
+        val cursor = openCursor(DefaultGraphContext(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext())))
+        try {
+            while (true) {
+                val res = cursor.next()
+                if (res.isDone) break
+                collector.emit(res.value)
+            }
+        } finally {
+            cursor.close()
+        }
+    }
+}
+
+suspend fun <T> WarmStream<T>.awaitCollectToList(context: GraphContext): List<T> {
+    val cursor = openCursor(context)
+    return try {
+        cursor.collectToList()
+    } finally {
+        cursor.close()
+    }
+}
+
+/**
+ * Sliding-window append log backed by reference-counted consumer offsets.
+ * Evicts items immediately behind the slowest active consumer/ticket.
+ */
+class GatedEvictingLog<T> {
+    private val lock = Any()
+    private val buffer = ArrayDeque<T>()
+    private var baseOffset: Int = 0
+    private var totalEmitted: Int = 0
+    private var completed: Boolean = false
+    private var failure: Throwable? = null
+    private val consumerOffsets = mutableMapOf<Int, Int>()
+    private val nextTicketId = AtomicInteger(0)
+    private val waiters = mutableListOf<CompletableDeferred<Unit>>()
+
+    @Volatile
+    var maxWindowSizeObserved: Int = 0
+        private set
+
+    val currentWindowSize: Int
+        get() = synchronized(lock) { buffer.size }
+
+    fun registerTicket(initialOffset: Int = 0): Int = synchronized(lock) {
+        val id = nextTicketId.incrementAndGet()
+        consumerOffsets[id] = initialOffset
+        id
+    }
+
+    fun advanceTicket(ticketId: Int, newOffset: Int) {
+        synchronized(lock) {
+            if (consumerOffsets.containsKey(ticketId)) {
+                consumerOffsets[ticketId] = newOffset
+                evictLocked()
+            }
+        }
+    }
+
+    fun releaseTicket(ticketId: Int) {
+        synchronized(lock) {
+            consumerOffsets.remove(ticketId)
+            evictLocked()
+        }
+    }
+
+    fun append(item: T) {
+        val toNotify: List<CompletableDeferred<Unit>>
+        synchronized(lock) {
+            buffer.addLast(item)
+            totalEmitted++
+            if (buffer.size > maxWindowSizeObserved) {
+                maxWindowSizeObserved = buffer.size
+            }
+            toNotify = waiters.toList()
+            waiters.clear()
+        }
+        toNotify.forEach { it.complete(Unit) }
+    }
+
+    fun markCompleted() {
+        val toNotify: List<CompletableDeferred<Unit>>
+        synchronized(lock) {
+            completed = true
+            toNotify = waiters.toList()
+            waiters.clear()
+        }
+        toNotify.forEach { it.complete(Unit) }
+    }
+
+    fun markFailed(t: Throwable) {
+        val toNotify: List<CompletableDeferred<Unit>>
+        synchronized(lock) {
+            failure = t
+            completed = true
+            toNotify = waiters.toList()
+            waiters.clear()
+        }
+        toNotify.forEach { it.complete(Unit) }
+    }
+
+    suspend fun readAt(ticketId: Int, index: Int): CursorResult<T> {
+        while (true) {
+            val waiter: CompletableDeferred<Unit>
+            synchronized(lock) {
+                failure?.let { throw it }
+                if (index < totalEmitted) {
+                    val bufIdx = index - baseOffset
+                    val item = buffer[bufIdx]
+                    consumerOffsets[ticketId] = index + 1
+                    evictLocked()
+                    return CursorResult.Item(item)
+                }
+                if (completed) {
+                    return CursorResult.Done
+                }
+                waiter = CompletableDeferred()
+                waiters.add(waiter)
+            }
+            waiter.await()
+        }
+    }
+
+    private fun evictLocked() {
+        if (consumerOffsets.isEmpty()) {
+            buffer.clear()
+            baseOffset = totalEmitted
+            return
+        }
+        val minOffset = consumerOffsets.values.minOrNull() ?: totalEmitted
+        while (baseOffset < minOffset && buffer.isNotEmpty()) {
+            buffer.removeFirst()
+            baseOffset++
+        }
+    }
+}
+
+/**
+ * Memoized stream blueprint that coordinates consumer tickets and lazy producer start.
+ */
+class WarmStreamBlueprint<T>(
+    private val context: GraphContext,
+    private val location: String,
+    private val factory: () -> WarmStream<T>
+) : WarmStream<T> {
+
+    private val log = GatedEvictingLog<T>()
+    private val lock = Any()
+    private var hasConsumers = false
+    private var sealed = false
+    private var producerJob: Job? = null
+
+    val maxWindowSizeObserved: Int get() = log.maxWindowSizeObserved
+    val currentWindowSize: Int get() = log.currentWindowSize
+
+    fun registerConsumer(): StreamTicket<T> {
+        val ticketId = log.registerTicket(0)
+        synchronized(lock) {
+            hasConsumers = true
+        }
+        return object : StreamTicket<T> {
+            override fun openCursor(context: GraphContext): StreamCursor<T> {
+                ensureProducerStartedIfSealed()
+                return BlueprintCursor(ticketId)
+            }
+
+            override fun release() {
+                log.releaseTicket(ticketId)
+            }
+        }
+    }
+
+    override fun openCursor(context: GraphContext): StreamCursor<T> {
+        val ticketId = log.registerTicket(0)
+        synchronized(lock) {
+            hasConsumers = true
+        }
+        ensureProducerStartedIfSealed()
+        return BlueprintCursor(ticketId)
+    }
+
+    fun seal() {
+        synchronized(lock) {
+            sealed = true
+            if (hasConsumers) {
+                startProducerLocked()
+            }
+        }
+    }
+
+    private fun ensureProducerStartedIfSealed() {
+        synchronized(lock) {
+            if (sealed && producerJob == null) {
+                startProducerLocked()
+            }
+        }
+    }
+
+    private fun startProducerLocked() {
+        if (producerJob != null) return
+        val upstream = factory()
+        producerJob = context.coroutineScope.launch {
+            val upCursor = upstream.openCursor(context)
+            try {
+                while (true) {
+                    val res = upCursor.next()
+                    if (res.isDone) break
+                    log.append(res.value)
+                }
+                log.markCompleted()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log.markFailed(t)
+            } finally {
+                upCursor.close()
+            }
+        }
+    }
+
+    private inner class BlueprintCursor(private val ticketId: Int) : StreamCursor<T> {
+        private var currentIndex = 0
+        private var closed = false
+
+        override suspend fun skip(count: Int) {
+            if (count > 0 && !closed) {
+                currentIndex += count
+                log.advanceTicket(ticketId, currentIndex)
+            }
+        }
+
+        override suspend fun next(): CursorResult<T> {
+            if (closed) return CursorResult.Done
+            val res = log.readAt(ticketId, currentIndex)
+            if (!res.isDone) {
+                currentIndex++
+            }
+            return res
+        }
+
+        override fun close() {
+            if (!closed) {
+                closed = true
+                log.releaseTicket(ticketId)
+            }
+        }
+    }
+}
+
+internal class ProducerWarmStream<T>(
+    private val producer: suspend (emit: suspend (T) -> Unit) -> Unit
+) : WarmStream<T> {
+
+    override fun openCursor(context: GraphContext): StreamCursor<T> {
+        val log = GatedEvictingLog<T>()
+        val ticketId = log.registerTicket(0)
+        val job = context.coroutineScope.launch {
+            try {
+                producer { item -> log.append(item) }
+                log.markCompleted()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                log.markFailed(t)
+            }
+        }
+        return object : StreamCursor<T> {
+            private var index = 0
+            private var closed = false
+
+            override suspend fun skip(count: Int) {
+                if (count > 0 && !closed) {
+                    index += count
+                    log.advanceTicket(ticketId, index)
+                }
+            }
+
+            override suspend fun next(): CursorResult<T> {
+                if (closed) return CursorResult.Done
+                val res = log.readAt(ticketId, index)
+                if (!res.isDone) index++
+                return res
+            }
+
+            override fun close() {
+                if (!closed) {
+                    closed = true
+                    log.releaseTicket(ticketId)
+                    job.cancel()
+                }
+            }
+        }
+    }
+}
+
+fun <T> warmStream(producer: suspend (emit: suspend (T) -> Unit) -> Unit): WarmStream<T> =
+    ProducerWarmStream(producer)
+
+/**
+ * Random-access stream supporting true O(1) index skipping.
+ */
+class RandomAccessSource<T>(
+    private val size: Int,
+    private val fetch: suspend (Int) -> T
+) : WarmStream<T> {
+
+    override fun openCursor(context: GraphContext): StreamCursor<T> = object : StreamCursor<T> {
+        private var index = 0
+        private var closed = false
+
+        override suspend fun skip(count: Int) {
+            if (count > 0 && !closed) {
+                index = (index + count).coerceAtMost(size)
+            }
+        }
+
+        override suspend fun next(): CursorResult<T> {
+            if (closed || index >= size) return CursorResult.Done
+            val item = fetch(index)
+            index++
+            return CursorResult.Item(item)
+        }
+
+        override fun close() {
+            closed = true
+        }
+    }
+}
+
+fun <T> randomAccessStream(size: Int, fetch: suspend (Int) -> T): WarmStream<T> =
+    RandomAccessSource(size, fetch)
+
+internal class MappedWarmStream<T, R>(
+    private val upstream: WarmStream<T>,
+    private val transform: suspend (T) -> R
+) : WarmStream<R> {
+
+    override fun skip(count: Int): WarmStream<R> =
+        if (count <= 0) this else MappedWarmStream(upstream.skip(count), transform)
+
+    override fun openCursor(context: GraphContext): StreamCursor<R> {
+        val upCursor = upstream.openCursor(context)
+        return object : StreamCursor<R> {
+            override suspend fun skip(count: Int) = upCursor.skip(count)
+            override suspend fun next(): CursorResult<R> {
+                val res = upCursor.next()
+                return if (res.isDone) CursorResult.Done else CursorResult.Item(transform(res.value))
+            }
+            override fun close() = upCursor.close()
+        }
+    }
+}
+
+internal class ZipWarmStream<A, B, R>(
+    private val left: WarmStream<A>,
+    private val right: WarmStream<B>,
+    private val combine: suspend (A, B) -> R
+) : WarmStream<R> {
+
+    override fun skip(count: Int): WarmStream<R> =
+        if (count <= 0) this else ZipWarmStream(left.skip(count), right.skip(count), combine)
+
+    override fun openCursor(context: GraphContext): StreamCursor<R> {
+        val leftCursor = left.openCursor(context)
+        val rightCursor = right.openCursor(context)
+        return object : StreamCursor<R> {
+            override suspend fun skip(count: Int) {
+                leftCursor.skip(count)
+                rightCursor.skip(count)
+            }
+
+            override suspend fun next(): CursorResult<R> {
+                val l = leftCursor.next()
+                if (l.isDone) return CursorResult.Done
+                val r = rightCursor.next()
+                if (r.isDone) return CursorResult.Done
+                return CursorResult.Item(combine(l.value, r.value))
+            }
+
+            override fun close() {
+                leftCursor.close()
+                rightCursor.close()
+            }
+        }
+    }
+}
+
+internal class SkippedWarmStream<T>(
+    private val upstream: WarmStream<T>,
+    private val skipCount: Int
+) : WarmStream<T> {
+
+    override fun skip(count: Int): WarmStream<T> =
+        if (count <= 0) this else SkippedWarmStream(upstream, skipCount + count)
+
+    override fun openCursor(context: GraphContext): StreamCursor<T> {
+        val upCursor = upstream.openCursor(context)
+        return object : StreamCursor<T> {
+            private var skipped = false
+
+            override suspend fun skip(count: Int) {
+                upCursor.skip(count)
+            }
+
+            override suspend fun next(): CursorResult<T> {
+                if (!skipped) {
+                    skipped = true
+                    upCursor.skip(skipCount)
+                }
+                return upCursor.next()
+            }
+
+            override fun close() = upCursor.close()
+        }
+    }
+}
+
+internal class TakeWarmStream<T>(
+    private val upstream: WarmStream<T>,
+    private val limit: Int
+) : WarmStream<T> {
+
+    override fun openCursor(context: GraphContext): StreamCursor<T> {
+        val upCursor = upstream.openCursor(context)
+        return object : StreamCursor<T> {
+            private var taken = 0
+
+            override suspend fun skip(count: Int) {
+                upCursor.skip(count)
+            }
+
+            override suspend fun next(): CursorResult<T> {
+                if (taken >= limit) return CursorResult.Done
+                val res = upCursor.next()
+                if (!res.isDone) taken++
+                return res
+            }
+
+            override fun close() = upCursor.close()
+        }
+    }
+}
+
+internal class InstrumentedStreamPairImpl<T, M, D>(
+    private val upstream: WarmStream<T>,
+    private val lazyDependency: LazyValue<D>,
+    private val computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M
+) {
+    private val metricLog = GatedEvictingLog<Triple<T, Int, Long>>()
+    private val tapOpened = AtomicInteger(0)
+
+    val resultStream: WarmStream<T> = object : WarmStream<T> {
+        override fun openCursor(context: GraphContext): StreamCursor<T> {
+            val upCursor = upstream.openCursor(context)
+            val startNs = System.nanoTime()
+            var index = 0
+            return object : StreamCursor<T> {
+                override suspend fun skip(count: Int) {
+                    index += count
+                    upCursor.skip(count)
+                }
+
+                override suspend fun next(): CursorResult<T> {
+                    val res = upCursor.next()
+                    if (res.isDone) {
+                        if (tapOpened.get() > 0) {
+                            metricLog.markCompleted()
+                        }
+                        return CursorResult.Done
+                    }
+                    if (tapOpened.get() > 0) {
+                        metricLog.append(Triple(res.value, index, System.nanoTime() - startNs))
+                    }
+                    index++
+                    return res
+                }
+
+                override fun close() {
+                    if (tapOpened.get() > 0) {
+                        metricLog.markCompleted()
+                    }
+                    upCursor.close()
+                }
+            }
+        }
+    }
+
+    val tapStream: WarmStream<M> = object : WarmStream<M> {
+        override fun openCursor(context: GraphContext): StreamCursor<M> {
+            tapOpened.incrementAndGet()
+            val ticketId = metricLog.registerTicket(0)
+            // Proactively prefetch the side-channel dependency at T=0 when tapStream is opened!
+            val depDeferred = lazyDependency.prefetch(context)
+            var currentIndex = 0
+            var closed = false
+
+            return object : StreamCursor<M> {
+                override suspend fun skip(count: Int) {
+                    if (count > 0 && !closed) {
+                        currentIndex += count
+                        metricLog.advanceTicket(ticketId, currentIndex)
+                    }
+                }
+
+                override suspend fun next(): CursorResult<M> {
+                    if (closed) return CursorResult.Done
+                    val res = metricLog.readAt(ticketId, currentIndex)
+                    if (res.isDone) return CursorResult.Done
+                    currentIndex++
+                    val (item, idx, elapsedNs) = res.value
+                    val dep = depDeferred.await()
+                    return CursorResult.Item(computeMetric(item, idx, elapsedNs, dep))
+                }
+
+                override fun close() {
+                    if (!closed) {
+                        closed = true
+                        metricLog.releaseTicket(ticketId)
+                    }
+                }
+            }
+        }
+    }
+}

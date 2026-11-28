@@ -1,0 +1,230 @@
+package io.cascade.runtime
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Synthesized Cascade data-flow stack trace showing the chain of @Cascade dependencies.
+ */
+data class CascadeStackTrace(val frames: List<String> = emptyList()) {
+    fun append(location: String): CascadeStackTrace = CascadeStackTrace(frames + location)
+
+    fun format(): String = frames.joinToString(separator = "\n  at ")
+}
+
+/**
+ * Exception thrown when a Cascade DAG node fails, carrying the synthesized [CascadeStackTrace].
+ */
+class CascadeExecutionException(
+    val cascadeTrace: CascadeStackTrace,
+    cause: Throwable
+) : RuntimeException("Cascade node execution failed:\n  at ${cascadeTrace.format()}", cause)
+
+/**
+ * Composite key for per-request [@Memoize] slot caching.
+ */
+data class MemoizeKey(
+    val functionId: String,
+    val args: List<Any?>
+)
+
+/**
+ * Coalesces concurrent calls within [windowMs] into a single batch execution.
+ */
+class BatchGroupScheduler<K, V>(
+    private val context: GraphContext,
+    private val windowMs: Long,
+    private val batchFn: suspend (List<K>) -> Map<K, V>
+) {
+    private val mutex = Mutex()
+    private val pendingKeys = LinkedHashMap<K, CompletableDeferred<V>>()
+    private var scheduledJob: Job? = null
+
+    suspend fun request(key: K): V {
+        val deferred: CompletableDeferred<V>
+        mutex.withLock {
+            deferred = pendingKeys.getOrPut(key) { CompletableDeferred() }
+            if (scheduledJob == null) {
+                scheduledJob = context.coroutineScope.launch {
+                    delay(windowMs)
+                    flushBatch()
+                }
+            }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun flushBatch() {
+        val batchToExecute: Map<K, CompletableDeferred<V>>
+        mutex.withLock {
+            batchToExecute = HashMap(pendingKeys)
+            pendingKeys.clear()
+            scheduledJob = null
+        }
+        if (batchToExecute.isEmpty()) return
+
+        try {
+            val results = batchFn(batchToExecute.keys.toList())
+            for ((key, deferred) in batchToExecute) {
+                val value = results[key]
+                if (value != null) {
+                    deferred.complete(value)
+                } else {
+                    deferred.completeExceptionally(NoSuchElementException("Batch result missing for key: $key"))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            batchToExecute.values.forEach { it.completeExceptionally(t) }
+        }
+    }
+}
+
+/**
+ * Hidden execution context injected by the compiler into every @Cascade function ($context: GraphContext)
+ * to manage node memoization, stream blueprints, batching, and traces.
+ */
+interface GraphContext {
+    val coroutineScope: CoroutineScope
+    val callSiteTrace: CascadeStackTrace
+
+    fun <T> node(
+        key: Int,
+        location: String,
+        onReserveTickets: () -> List<StreamTicket<*>> = ::emptyList,
+        prefetch: () -> List<LazyValue<*>> = ::emptyList,
+        compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T
+    ): LazyValue<T>
+
+    fun <T> memoizeStream(
+        key: Int,
+        location: String,
+        factory: () -> WarmStream<T>
+    ): WarmStreamBlueprint<T>
+
+    fun <T> memoize(
+        memoKey: MemoizeKey,
+        compute: suspend () -> T
+    ): LazyValue<T>
+
+    fun <K, V> batchQueue(
+        groupName: String,
+        windowMs: Long = 2L,
+        batchFn: suspend (List<K>) -> Map<K, V>
+    ): BatchGroupScheduler<K, V>
+
+    fun sealBlueprints()
+
+    suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T
+}
+
+internal class DefaultGraphContext(
+    override val coroutineScope: CoroutineScope,
+    override val callSiteTrace: CascadeStackTrace = CascadeStackTrace()
+) : GraphContext {
+
+    private val nodes = ConcurrentHashMap<Int, LazyValue<*>>()
+    private val streamBlueprints = ConcurrentHashMap<Int, WarmStreamBlueprint<*>>()
+    private val memoizedSlots = ConcurrentHashMap<MemoizeKey, LazyValue<*>>()
+    private val batchSchedulers = ConcurrentHashMap<String, BatchGroupScheduler<*, *>>()
+    private val activeTrace = ThreadLocal<CascadeStackTrace>()
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <T> node(
+        key: Int,
+        location: String,
+        onReserveTickets: () -> List<StreamTicket<*>>,
+        prefetch: () -> List<LazyValue<*>>,
+        compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T
+    ): LazyValue<T> {
+        return nodes.computeIfAbsent(key) {
+            LazyValueImpl(
+                context = this,
+                location = location,
+                onReserveTickets = onReserveTickets,
+                prefetchDeps = prefetch,
+                compute = compute
+            )
+        } as LazyValue<T>
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <T> memoizeStream(
+        key: Int,
+        location: String,
+        factory: () -> WarmStream<T>
+    ): WarmStreamBlueprint<T> {
+        return streamBlueprints.computeIfAbsent(key) {
+            WarmStreamBlueprint(this, location, factory)
+        } as WarmStreamBlueprint<T>
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <T> memoize(
+        memoKey: MemoizeKey,
+        compute: suspend () -> T
+    ): LazyValue<T> {
+        return memoizedSlots.computeIfAbsent(memoKey) {
+            LazyValueImpl(
+                context = this,
+                location = "memoize:${memoKey.functionId}",
+                compute = { compute() }
+            )
+        } as LazyValue<T>
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <K, V> batchQueue(
+        groupName: String,
+        windowMs: Long,
+        batchFn: suspend (List<K>) -> Map<K, V>
+    ): BatchGroupScheduler<K, V> {
+        return batchSchedulers.computeIfAbsent(groupName) {
+            BatchGroupScheduler(this, windowMs, batchFn)
+        } as BatchGroupScheduler<K, V>
+    }
+
+    override fun sealBlueprints() {
+        for (blueprint in streamBlueprints.values) {
+            blueprint.seal()
+        }
+    }
+
+    override suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T {
+        val previous = activeTrace.get() ?: callSiteTrace
+        val updated = previous.append(location)
+        activeTrace.set(updated)
+        return try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: CascadeExecutionException) {
+            throw CascadeExecutionException(updated, e.cause ?: e)
+        } catch (t: Throwable) {
+            throw CascadeExecutionException(updated, t)
+        } finally {
+            if (previous === callSiteTrace) {
+                activeTrace.remove()
+            } else {
+                activeTrace.set(previous)
+            }
+        }
+    }
+}
+
+/**
+ * Root entry point DSL for executing Cascade DAG pipelines.
+ */
+suspend fun <T> cascade(block: suspend (GraphContext) -> T): T = coroutineScope {
+    val context = DefaultGraphContext(coroutineScope = this)
+    block(context)
+}

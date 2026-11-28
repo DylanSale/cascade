@@ -1,0 +1,142 @@
+package io.cascade.runtime
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Lazy, memoized single-value node in the Cascade DAG.
+ */
+interface LazyValue<out T> {
+    /**
+     * Starts evaluation proactively in the background without suspending the caller.
+     */
+    fun prefetch(context: GraphContext): Deferred<T>
+
+    /**
+     * Reserves stream tickets without firing expensive RPC prefetches (for data-dependent gates).
+     */
+    fun reserveGate(context: GraphContext): ValueGate<T>
+
+    /**
+     * Awaits the memoized result.
+     */
+    suspend fun await(): T
+}
+
+/**
+ * Pins upstream [WarmStream] tickets at index 0 while an async/stream condition is pending,
+ * without firing upstream RPCs until opened or triggered early.
+ */
+interface ValueGate<out T> {
+    /**
+     * Starts prefetching RPCs early as soon as a monotonic boolean latch flips to true.
+     */
+    fun triggerEarlyPrefetch()
+
+    /**
+     * Opens the gate, runs the node with its reserved stream tickets, and awaits the result.
+     */
+    suspend fun openAndAwait(): T
+
+    /**
+     * Releases all reserved stream tickets (setting offsets to Int.MAX_VALUE to flush buffers).
+     */
+    suspend fun releaseUnused()
+}
+
+internal class LazyValueImpl<T>(
+    private val context: GraphContext,
+    private val location: String,
+    private val onReserveTickets: () -> List<StreamTicket<*>> = ::emptyList,
+    private val prefetchDeps: () -> List<LazyValue<*>> = ::emptyList,
+    private val compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T
+) : LazyValue<T> {
+
+    private val lock = Any()
+    private var deferred: Deferred<T>? = null
+    private var reservedTickets: List<StreamTicket<*>>? = null
+
+    fun reserveTicketsOnce(): List<StreamTicket<*>> {
+        synchronized(lock) {
+            return reservedTickets ?: onReserveTickets().also { reservedTickets = it }
+        }
+    }
+
+    override fun prefetch(context: GraphContext): Deferred<T> {
+        synchronized(lock) {
+            deferred?.let { return it }
+            val tickets = reserveTicketsOnce()
+            for (dep in prefetchDeps()) {
+                dep.prefetch(context)
+            }
+            val job = context.coroutineScope.async(start = CoroutineStart.UNDISPATCHED) {
+                context.withTraceFrame(location) {
+                    compute(tickets)
+                }
+            }
+            deferred = job
+            return job
+        }
+    }
+
+    override fun reserveGate(context: GraphContext): ValueGate<T> {
+        val tickets = reserveTicketsOnce()
+        return ValueGateImpl(this, context, tickets)
+    }
+
+    override suspend fun await(): T {
+        return prefetch(context).await()
+    }
+}
+
+internal class ValueGateImpl<T>(
+    private val node: LazyValueImpl<T>,
+    private val context: GraphContext,
+    private val tickets: List<StreamTicket<*>>
+) : ValueGate<T> {
+
+    private val released = AtomicBoolean(false)
+    private val opened = AtomicBoolean(false)
+
+    override fun triggerEarlyPrefetch() {
+        if (!released.get()) {
+            opened.set(true)
+            node.prefetch(context)
+        }
+    }
+
+    override suspend fun openAndAwait(): T {
+        opened.set(true)
+        return node.prefetch(context).await()
+    }
+
+    override suspend fun releaseUnused() {
+        if (!opened.get() && released.compareAndSet(false, true)) {
+            for (ticket in tickets) {
+                ticket.release()
+            }
+        }
+    }
+}
+
+/**
+ * Creates a standalone [LazyValue] node inside a [GraphContext].
+ */
+fun <T> GraphContext.lazyValue(
+    key: Int = 0,
+    location: String = "unknown",
+    block: suspend () -> T
+): LazyValue<T> = node(key = key, location = location) { block() }
+
+internal inline fun <T> runCatchingNonCancellation(block: () -> T): Result<T> {
+    return try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+}
