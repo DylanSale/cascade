@@ -11,11 +11,13 @@ import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
  * 2. [CascadeDemandHoister]: hoists `WarmStream.collect`, Tier-1/2/3 `LazyValue.await()` demands,
  *    monotonic latches, `else`/`finally` gate flushes, and the `$context.sealBlueprints()` barrier.
  * 3. [CascadeMemoizeLowering]: lowers `@Memoize` functions to per-request `GraphContext` slot caches.
+ * 4. [CascadeBatchGroupLowering]: lowers `@BatchGroup` functions to micro-windowed `BatchGroupScheduler` calls.
  */
 class CascadeIrGenerationExtension : IrGenerationExtension {
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         CascadeSignatureLowering(pluginContext).lower(moduleFragment)
         moduleFragment.transform(CascadeDemandHoister(pluginContext), null)
         moduleFragment.transform(CascadeMemoizeLowering(pluginContext), null)
+        moduleFragment.transform(CascadeBatchGroupLowering(pluginContext), null)
     }
 }
