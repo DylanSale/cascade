@@ -6,3 +6,4 @@ rootProject.name = "cascade"
 
 include(":cascade-runtime")
 include(":cascade-compiler")
+include(":cascade-gradle-plugin")
