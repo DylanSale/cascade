@@ -91,7 +91,7 @@ class BatchGroupScheduler<K, V>(
 
 /**
  * Hidden execution context injected by the compiler into every @Cascade function ($context: GraphContext)
- * to manage node memoization, stream blueprints, batching, and traces.
+ * to manage node memoization, stream blueprints, batching, stall detection, and traces.
  */
 interface GraphContext {
     val coroutineScope: CoroutineScope
@@ -116,6 +116,12 @@ interface GraphContext {
         compute: suspend () -> T
     ): LazyValue<T>
 
+    /** Direct slot lookup used by IR-lowered `@Memoize` functions. */
+    fun lookupMemoized(memoKey: MemoizeKey): Any?
+
+    /** Direct slot store used by IR-lowered `@Memoize` functions. */
+    fun <T> storeMemoized(memoKey: MemoizeKey, value: T): T
+
     fun <K, V> batchQueue(
         groupName: String,
         windowMs: Long = 2L,
@@ -129,14 +135,19 @@ interface GraphContext {
 
 internal class DefaultGraphContext(
     override val coroutineScope: CoroutineScope,
-    override val callSiteTrace: CascadeStackTrace = CascadeStackTrace()
+    override val callSiteTrace: CascadeStackTrace = CascadeStackTrace(),
+    private val stallThresholdMs: Long? = null,
+    private val onStall: ((CascadeStackTrace, Long) -> Unit)? = null
 ) : GraphContext {
 
     private val nodes = ConcurrentHashMap<Int, LazyValue<*>>()
     private val streamBlueprints = ConcurrentHashMap<Int, WarmStreamBlueprint<*>>()
     private val memoizedSlots = ConcurrentHashMap<MemoizeKey, LazyValue<*>>()
+    private val directMemoCache = ConcurrentHashMap<MemoizeKey, Any>()
     private val batchSchedulers = ConcurrentHashMap<String, BatchGroupScheduler<*, *>>()
     private val activeTrace = ThreadLocal<CascadeStackTrace>()
+
+    private object NullSentinel
 
     @Suppress("UNCHECKED_CAST")
     override fun <T> node(
@@ -182,6 +193,16 @@ internal class DefaultGraphContext(
         } as LazyValue<T>
     }
 
+    override fun lookupMemoized(memoKey: MemoizeKey): Any? {
+        val raw = directMemoCache[memoKey] ?: return null
+        return if (raw === NullSentinel) null else raw
+    }
+
+    override fun <T> storeMemoized(memoKey: MemoizeKey, value: T): T {
+        directMemoCache[memoKey] = value ?: NullSentinel
+        return value
+    }
+
     @Suppress("UNCHECKED_CAST")
     override fun <K, V> batchQueue(
         groupName: String,
@@ -203,6 +224,14 @@ internal class DefaultGraphContext(
         val previous = activeTrace.get() ?: callSiteTrace
         val updated = previous.append(location)
         activeTrace.set(updated)
+
+        val watchdog: Job? = if (stallThresholdMs != null && onStall != null) {
+            coroutineScope.launch {
+                delay(stallThresholdMs)
+                onStall.invoke(updated, stallThresholdMs)
+            }
+        } else null
+
         return try {
             block()
         } catch (e: CancellationException) {
@@ -213,6 +242,7 @@ internal class DefaultGraphContext(
         } catch (t: Throwable) {
             throw CascadeExecutionException(updated, t)
         } finally {
+            watchdog?.cancel()
             if (previous === callSiteTrace) {
                 activeTrace.remove()
             } else {
@@ -225,7 +255,15 @@ internal class DefaultGraphContext(
 /**
  * Root entry point DSL for executing Cascade DAG pipelines.
  */
-suspend fun <T> cascade(block: suspend (GraphContext) -> T): T = coroutineScope {
-    val context = DefaultGraphContext(coroutineScope = this)
+suspend fun <T> cascade(
+    stallThresholdMs: Long? = null,
+    onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
+    block: suspend (GraphContext) -> T
+): T = coroutineScope {
+    val context = DefaultGraphContext(
+        coroutineScope = this,
+        stallThresholdMs = stallThresholdMs,
+        onStall = onStall
+    )
     block(context)
 }
