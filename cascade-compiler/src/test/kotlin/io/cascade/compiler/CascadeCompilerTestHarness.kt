@@ -70,8 +70,8 @@ object CascadeCompilerTestHarness {
             }
         }
 
-        val pluginClassesDir = CascadePluginRegistrar::class.java.protectionDomain.codeSource.location.toURI()
-        val pluginPath = File(pluginClassesDir).absolutePath
+        val pluginJar = System.getProperty("cascade.plugin.jar")
+            ?: File(CascadePluginRegistrar::class.java.protectionDomain.codeSource.location.toURI()).absolutePath
 
         val args = K2JVMCompilerArguments().apply {
             freeArgs = listOf(srcFile.absolutePath)
@@ -81,7 +81,7 @@ object CascadeCompilerTestHarness {
             noReflect = true
             jvmTarget = "21"
             if (enablePlugin) {
-                pluginClasspaths = arrayOf(pluginPath)
+                pluginClasspaths = arrayOf(pluginJar)
             }
         }
 

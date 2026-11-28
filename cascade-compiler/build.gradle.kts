@@ -18,5 +18,7 @@ dependencies {
 }
 
 tasks.test {
+    dependsOn(tasks.jar)
     useJUnitPlatform()
+    systemProperty("cascade.plugin.jar", tasks.jar.get().archiveFile.get().asFile.absolutePath)
 }
