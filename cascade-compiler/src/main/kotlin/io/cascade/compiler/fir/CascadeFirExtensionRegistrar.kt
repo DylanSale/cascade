@@ -1,0 +1,30 @@
+package io.cascade.compiler.fir
+
+import org.jetbrains.kotlin.fir.FirSession
+import org.jetbrains.kotlin.fir.analysis.checkers.declaration.DeclarationCheckers
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.ExpressionCheckers
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
+import org.jetbrains.kotlin.fir.analysis.extensions.FirAdditionalCheckersExtension
+import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
+
+class CascadeFirExtensionRegistrar : FirExtensionRegistrar() {
+    override fun ExtensionRegistrarContext.configurePlugin() {
+        +::CascadeFirCheckersExtension
+        +::FirCascadeDescriptorGenerator
+    }
+}
+
+class CascadeFirCheckersExtension(session: FirSession) : FirAdditionalCheckersExtension(session) {
+    override val expressionCheckers: ExpressionCheckers = object : ExpressionCheckers() {
+        override val functionCallCheckers: Set<FirFunctionCallChecker> = setOf(
+            FirCascadeCallChecker,
+            FirCascadeSafetyChecker.CallChecker
+        )
+        override val tryExpressionCheckers: Set<FirTryExpressionChecker> = setOf(
+            FirCascadeSafetyChecker.TryChecker
+        )
+    }
+
+    override val declarationCheckers: DeclarationCheckers = DeclarationCheckers.EMPTY
+}
