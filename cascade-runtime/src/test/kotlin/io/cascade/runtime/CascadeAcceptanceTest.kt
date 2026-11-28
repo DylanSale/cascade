@@ -377,7 +377,7 @@ class CascadeAcceptanceTest {
     }
 
     @Test
-    fun `test 8b - pulled SideTap with skip(5) prefetches pricingRpc at T=0 and emits metrics 5..N`() = runTest {
+    fun `test 8b - pulled SideTap with skip(5) prefetches pricingRpc at T=0 and emits metrics 5 to N`() = runTest {
         val pricingCalls = AtomicInteger(0)
         val pricingStartTime = AtomicInteger(-1)
         val startTime = currentTime

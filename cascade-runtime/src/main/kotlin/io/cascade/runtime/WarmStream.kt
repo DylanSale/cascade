@@ -14,12 +14,12 @@ import java.util.concurrent.atomic.AtomicInteger
  * Result of pulling the next element from a [StreamCursor].
  */
 sealed class CursorResult<out T> {
-    data class Item<out T>(val value: T) : CursorResult<T>()
+    data class Item<out T>(override val value: T) : CursorResult<T>()
     data object Done : CursorResult<Nothing>()
 
     val isDone: Boolean get() = this is Done
 
-    val value: T
+    open val value: T
         get() = when (this) {
             is Item -> value
             is Done -> throw NoSuchElementException("Cursor is Done")
@@ -129,6 +129,7 @@ class GatedEvictingLog<T> {
     private val consumerOffsets = mutableMapOf<Int, Int>()
     private val nextTicketId = AtomicInteger(0)
     private val waiters = mutableListOf<CompletableDeferred<Unit>>()
+    private val spaceWaiters = mutableListOf<CompletableDeferred<Unit>>()
 
     @Volatile
     var maxWindowSizeObserved: Int = 0
@@ -159,18 +160,40 @@ class GatedEvictingLog<T> {
         }
     }
 
-    fun append(item: T) {
-        val toNotify: List<CompletableDeferred<Unit>>
-        synchronized(lock) {
-            buffer.addLast(item)
-            totalEmitted++
-            if (buffer.size > maxWindowSizeObserved) {
-                maxWindowSizeObserved = buffer.size
+    suspend fun append(item: T) {
+        while (true) {
+            val spaceWaiter: CompletableDeferred<Unit>?
+            val toNotify: List<CompletableDeferred<Unit>>?
+            synchronized(lock) {
+                val minOffset = consumerOffsets.values.minOrNull() ?: totalEmitted
+                if (consumerOffsets.isNotEmpty() && totalEmitted < minOffset) {
+                    totalEmitted++
+                    baseOffset = totalEmitted
+                    toNotify = waiters.toList()
+                    waiters.clear()
+                    spaceWaiter = null
+                } else if (consumerOffsets.size == 1 && buffer.isNotEmpty()) {
+                    spaceWaiter = CompletableDeferred()
+                    spaceWaiters.add(spaceWaiter)
+                    toNotify = null
+                } else {
+                    buffer.addLast(item)
+                    totalEmitted++
+                    if (buffer.size > maxWindowSizeObserved) {
+                        maxWindowSizeObserved = buffer.size
+                    }
+                    toNotify = waiters.toList()
+                    waiters.clear()
+                    spaceWaiter = null
+                }
             }
-            toNotify = waiters.toList()
-            waiters.clear()
+            if (spaceWaiter != null) {
+                spaceWaiter.await()
+            } else {
+                toNotify?.forEach { it.complete(Unit) }
+                return
+            }
         }
-        toNotify.forEach { it.complete(Unit) }
     }
 
     fun markCompleted() {
@@ -220,12 +243,17 @@ class GatedEvictingLog<T> {
         if (consumerOffsets.isEmpty()) {
             buffer.clear()
             baseOffset = totalEmitted
-            return
+        } else {
+            val minOffset = consumerOffsets.values.minOrNull() ?: totalEmitted
+            while (baseOffset < minOffset && buffer.isNotEmpty()) {
+                buffer.removeFirst()
+                baseOffset++
+            }
         }
-        val minOffset = consumerOffsets.values.minOrNull() ?: totalEmitted
-        while (baseOffset < minOffset && buffer.isNotEmpty()) {
-            buffer.removeFirst()
-            baseOffset++
+        if (buffer.isEmpty() && spaceWaiters.isNotEmpty()) {
+            val toNotify = spaceWaiters.toList()
+            spaceWaiters.clear()
+            toNotify.forEach { it.complete(Unit) }
         }
     }
 }
@@ -544,7 +572,7 @@ internal class InstrumentedStreamPairImpl<T, M, D>(
     private val metricLog = GatedEvictingLog<Triple<T, Int, Long>>()
     private val tapOpened = AtomicInteger(0)
 
-    val resultStream: WarmStream<T> = object : WarmStream<T> {
+    private inner class ResultStream : WarmStream<T> {
         override fun openCursor(context: GraphContext): StreamCursor<T> {
             val upCursor = upstream.openCursor(context)
             val startNs = System.nanoTime()
@@ -580,7 +608,9 @@ internal class InstrumentedStreamPairImpl<T, M, D>(
         }
     }
 
-    val tapStream: WarmStream<M> = object : WarmStream<M> {
+    val resultStream: WarmStream<T> = ResultStream()
+
+    private inner class TapStream : WarmStream<M> {
         override fun openCursor(context: GraphContext): StreamCursor<M> {
             tapOpened.incrementAndGet()
             val ticketId = metricLog.registerTicket(0)
@@ -616,4 +646,6 @@ internal class InstrumentedStreamPairImpl<T, M, D>(
             }
         }
     }
+
+    val tapStream: WarmStream<M> = TapStream()
 }

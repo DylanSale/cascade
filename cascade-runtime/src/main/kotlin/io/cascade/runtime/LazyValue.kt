@@ -65,15 +65,28 @@ internal class LazyValueImpl<T>(
         }
     }
 
-    override fun prefetch(context: GraphContext): Deferred<T> {
+    @Volatile
+    private var parentTracePrefix: List<String> = emptyList()
+
+    fun prefetchWithTrace(context: GraphContext, callerTrace: List<String>): Deferred<T> {
         synchronized(lock) {
+            if (deferred == null && callerTrace.isNotEmpty()) {
+                parentTracePrefix = callerTrace
+            }
             deferred?.let { return it }
             val tickets = reserveTicketsOnce()
+            val childTrace = parentTracePrefix + location
             for (dep in prefetchDeps()) {
-                dep.prefetch(context)
+                if (dep is LazyValueImpl<*>) {
+                    dep.prefetchWithTrace(context, childTrace)
+                } else {
+                    dep.prefetch(context)
+                }
             }
+            val traceForJob = parentTracePrefix
             val job = context.coroutineScope.async(start = CoroutineStart.UNDISPATCHED) {
-                context.withTraceFrame(location) {
+                val fullLoc = (traceForJob + location).joinToString(" -> ")
+                context.withTraceFrame(fullLoc) {
                     compute(tickets)
                 }
             }
@@ -81,6 +94,9 @@ internal class LazyValueImpl<T>(
             return job
         }
     }
+
+    override fun prefetch(context: GraphContext): Deferred<T> =
+        prefetchWithTrace(context, emptyList())
 
     override fun reserveGate(context: GraphContext): ValueGate<T> {
         val tickets = reserveTicketsOnce()

@@ -208,7 +208,8 @@ internal class DefaultGraphContext(
         } catch (e: CancellationException) {
             throw e
         } catch (e: CascadeExecutionException) {
-            throw CascadeExecutionException(updated, e.cause ?: e)
+            val chained = CascadeStackTrace(listOf(location) + e.cascadeTrace.frames)
+            throw CascadeExecutionException(chained, e.cause ?: e)
         } catch (t: Throwable) {
             throw CascadeExecutionException(updated, t)
         } finally {
