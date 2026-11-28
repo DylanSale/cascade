@@ -62,6 +62,26 @@ class BatchGroupScheduler<K, V>(
         return deferred.await()
     }
 
+    suspend fun requestAll(keys: List<K>): Map<K, V> {
+        val deferreds = LinkedHashMap<K, CompletableDeferred<V>>(keys.size)
+        mutex.withLock {
+            for (key in keys) {
+                deferreds[key] = pendingKeys.getOrPut(key) { CompletableDeferred() }
+            }
+            if (scheduledJob == null && pendingKeys.isNotEmpty()) {
+                scheduledJob = context.coroutineScope.launch {
+                    delay(windowMs)
+                    flushBatch()
+                }
+            }
+        }
+        val out = LinkedHashMap<K, V>(deferreds.size)
+        for ((k, d) in deferreds) {
+            out[k] = d.await()
+        }
+        return out
+    }
+
     private suspend fun flushBatch() {
         val batchToExecute: Map<K, CompletableDeferred<V>>
         mutex.withLock {
