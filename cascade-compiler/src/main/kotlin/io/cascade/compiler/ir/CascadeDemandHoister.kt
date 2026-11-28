@@ -30,8 +30,10 @@ import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.symbols.impl.IrVariableSymbolImpl
+import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.classFqName
+import org.jetbrains.kotlin.ir.types.typeOrNull
 import org.jetbrains.kotlin.ir.types.typeWith
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
@@ -77,6 +79,12 @@ private data class DiscoveredDemand(
     val guardCondition: IrExpression? = null
 )
 
+private data class DiscoveredStreamCollect(
+    val receiverSymbol: IrValueSymbol,
+    val collectCall: IrCall,
+    val elementType: IrType
+)
+
 private data class Tier3GateBinding(
     val demand: DiscoveredDemand,
     val gateVariable: IrVariable,
@@ -84,12 +92,11 @@ private data class Tier3GateBinding(
 )
 
 /**
- * Inspects @Cascade function bodies and performs 3-tier demand hoisting:
- * - Tier 1 (Unconditional): hoists `receiver.prefetch(context)` to Line 0.
- * - Tier 2 (Loop-Invariant): clones `if (cond) receiver.prefetch(context)` to Line 0.
- * - Tier 3 (Data-Dependent): hoists `val _gate = receiver.reserveGate(context)` to Line 0,
- *   injects `_gate.triggerEarlyPrefetch()` after monotonic latch assignments,
- *   rewrites `.await()` to `_gate.openAndAwait()`, and synthesizes `else`/`finally` `_gate.releaseUnused()`.
+ * Inspects @Cascade function bodies and performs:
+ * - Stream `.collect { ... }` hoisting into Phase 1 `openCursor($context)` + `collectWith(...)`
+ * - 3-tier `LazyValue.await()` demand hoisting (Tier 1 prefetch, Tier 2 loop-invariant prefetch,
+ *   Tier 3 `ValueGate` reservation + monotonic latch early-prefetch + `else`/`finally` flush)
+ * - Automatic `$context.sealBlueprints()` barrier at the end of Phase 1.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 class CascadeDemandHoister(
@@ -97,10 +104,17 @@ class CascadeDemandHoister(
 ) : IrElementTransformerVoid() {
 
     private val cascadeFqName = FqName("io.cascade.runtime.Cascade")
-    private val graphContextFqName = FqName("io.cascade.runtime.GraphContext")
+    private val graphContextClassId = ClassId.topLevel(FqName("io.cascade.runtime.GraphContext"))
+    private val graphContextFqName = graphContextClassId.asSingleFqName()
     private val lazyValueAwaitFqName = FqName("io.cascade.runtime.LazyValue.await")
     private val lazyValueClassId = ClassId.topLevel(FqName("io.cascade.runtime.LazyValue"))
     private val valueGateClassId = ClassId.topLevel(FqName("io.cascade.runtime.ValueGate"))
+    private val warmStreamClassId = ClassId.topLevel(FqName("io.cascade.runtime.WarmStream"))
+    private val streamCursorClassId = ClassId.topLevel(FqName("io.cascade.runtime.StreamCursor"))
+    private val warmStreamFqNames = setOf(
+        FqName("io.cascade.runtime.WarmStream"),
+        FqName("io.cascade.runtime.WarmStreamBlueprint")
+    )
 
     private val builtinsFinder by lazy { pluginContext.finderForBuiltins() }
 
@@ -128,6 +142,22 @@ class CascadeDemandHoister(
         builtinsFinder.findFunctions(CallableId(valueGateClassId, Name.identifier("releaseUnused"))).firstOrNull()
     }
 
+    private val openCursorSymbol: IrSimpleFunctionSymbol? by lazy {
+        builtinsFinder.findFunctions(CallableId(warmStreamClassId, Name.identifier("openCursor"))).firstOrNull()
+    }
+
+    private val streamCursorClassSymbol: IrClassSymbol? by lazy {
+        builtinsFinder.findClass(streamCursorClassId)
+    }
+
+    private val collectWithSymbol: IrSimpleFunctionSymbol? by lazy {
+        builtinsFinder.findFunctions(CallableId(streamCursorClassId, Name.identifier("collectWith"))).firstOrNull()
+    }
+
+    private val sealBlueprintsSymbol: IrSimpleFunctionSymbol? by lazy {
+        builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("sealBlueprints"))).firstOrNull()
+    }
+
     override fun visitFunction(declaration: IrFunction): IrStatement {
         if (!declaration.hasAnnotation(cascadeFqName)) {
             return super.visitFunction(declaration)
@@ -142,18 +172,67 @@ class CascadeDemandHoister(
 
         val paramSymbols = declaration.parameters.map { it.symbol }.toSet()
         val demands = mutableListOf<DiscoveredDemand>()
+        val streamCollects = mutableListOf<DiscoveredStreamCollect>()
 
-        collectDemands(body, paramSymbols, enclosingWhen = null, enclosingCondition = null, out = demands)
+        collectDemands(body, paramSymbols, enclosingWhen = null, enclosingCondition = null, demands = demands, streamCollects = streamCollects)
 
-        if (demands.isEmpty()) {
+        if (demands.isEmpty() && streamCollects.isEmpty()) {
             return super.visitFunction(declaration)
         }
 
         val hoistedStatements = mutableListOf<IrStatement>()
         val seenReceivers = mutableSetOf<IrValueSymbol>()
         val tier3Bindings = mutableListOf<Tier3GateBinding>()
+        val collectToCursor = mutableMapOf<IrCall, IrVariable>()
         var gateCounter = 0
+        var cursorCounter = 0
 
+        // 1. Hoist WarmStream.collect { ... } into Phase 1 `val _cascadeCursor_N = stream.openCursor($context)`
+        val openCursorFn = openCursorSymbol
+        val cursorClass = streamCursorClassSymbol
+        if (openCursorFn != null && cursorClass != null) {
+            for (sc in streamCollects) {
+                val cursorType = cursorClass.typeWith(sc.elementType)
+                val openCall = IrCallImpl(
+                    startOffset = UNDEFINED_OFFSET,
+                    endOffset = UNDEFINED_OFFSET,
+                    type = cursorType,
+                    symbol = openCursorFn,
+                    typeArgumentsCount = 0
+                ).apply {
+                    dispatchReceiver = IrGetValueImpl(
+                        UNDEFINED_OFFSET,
+                        UNDEFINED_OFFSET,
+                        sc.receiverSymbol.owner.type,
+                        sc.receiverSymbol
+                    )
+                    arguments[1] = IrGetValueImpl(
+                        UNDEFINED_OFFSET,
+                        UNDEFINED_OFFSET,
+                        contextParam.type,
+                        contextParam.symbol
+                    )
+                }
+                val cursorVar = IrVariableImpl(
+                    startOffset = UNDEFINED_OFFSET,
+                    endOffset = UNDEFINED_OFFSET,
+                    origin = IrDeclarationOrigin.DEFINED,
+                    symbol = IrVariableSymbolImpl(),
+                    name = Name.identifier("_cascadeCursor_${cursorCounter++}"),
+                    type = cursorType,
+                    isVar = false,
+                    isConst = false,
+                    isLateinit = false
+                ).apply {
+                    parent = declaration
+                    initializer = openCall
+                }
+                hoistedStatements.add(cursorVar)
+                collectToCursor[sc.collectCall] = cursorVar
+            }
+        }
+
+        // 2. Hoist Tier 1 / Tier 2 / Tier 3 LazyValue.await() demands
         for (demand in demands) {
             if (!seenReceivers.add(demand.receiverSymbol)) continue
             when (demand.tier) {
@@ -209,10 +288,38 @@ class CascadeDemandHoister(
             }
         }
 
+        // 3. Automatic Phase 1 -> Phase 2 barrier: `$context.sealBlueprints()`
+        val sealFn = sealBlueprintsSymbol
+        if (hoistedStatements.isNotEmpty() && sealFn != null) {
+            hoistedStatements.add(
+                IrCallImpl(
+                    startOffset = UNDEFINED_OFFSET,
+                    endOffset = UNDEFINED_OFFSET,
+                    type = pluginContext.irBuiltIns.unitType,
+                    symbol = sealFn,
+                    typeArgumentsCount = 0
+                ).apply {
+                    dispatchReceiver = IrGetValueImpl(
+                        UNDEFINED_OFFSET,
+                        UNDEFINED_OFFSET,
+                        contextParam.type,
+                        contextParam.symbol
+                    )
+                }
+            )
+        }
+
+        // 4. Rewrite stream `.collect(collector)` -> `_cascadeCursor_N.collectWith(collector)`
+        if (collectToCursor.isNotEmpty()) {
+            applyStreamCollectRewrites(body, collectToCursor)
+        }
+
+        // 5. Rewrite Tier-3 `.await()`, monotonic latches, and `else` flush
         if (tier3Bindings.isNotEmpty()) {
             applyTier3Rewrites(body, tier3Bindings)
         }
 
+        // 6. Emit Phase 1 header + Phase 2 body (with `finally { _gate.releaseUnused() }` when Tier 3 gates exist)
         if (hoistedStatements.isNotEmpty()) {
             val releaseFn = releaseUnusedSymbol
             if (tier3Bindings.isNotEmpty() && releaseFn != null) {
@@ -252,6 +359,34 @@ class CascadeDemandHoister(
         }
 
         return super.visitFunction(declaration)
+    }
+
+    private fun applyStreamCollectRewrites(body: IrBlockBody, collectToCursor: Map<IrCall, IrVariable>) {
+        val collectWithFn = collectWithSymbol ?: return
+        body.transformChildren(object : IrElementTransformerVoid() {
+            override fun visitCall(expression: IrCall): IrExpression {
+                val cursorVar = collectToCursor[expression]
+                if (cursorVar != null && expression.arguments.size >= 2) {
+                    val collectorArg = expression.arguments[1]?.transform(this, null)
+                    return IrCallImpl(
+                        startOffset = expression.startOffset,
+                        endOffset = expression.endOffset,
+                        type = pluginContext.irBuiltIns.unitType,
+                        symbol = collectWithFn,
+                        typeArgumentsCount = 0
+                    ).apply {
+                        dispatchReceiver = IrGetValueImpl(
+                            UNDEFINED_OFFSET,
+                            UNDEFINED_OFFSET,
+                            cursorVar.type,
+                            cursorVar.symbol
+                        )
+                        arguments[1] = collectorArg
+                    }
+                }
+                return super.visitCall(expression)
+            }
+        }, null)
     }
 
     private fun applyTier3Rewrites(body: IrBlockBody, bindings: List<Tier3GateBinding>) {
@@ -394,7 +529,8 @@ class CascadeDemandHoister(
         immutableSymbols: Set<IrValueSymbol>,
         enclosingWhen: IrWhen?,
         enclosingCondition: IrExpression?,
-        out: MutableList<DiscoveredDemand>
+        demands: MutableList<DiscoveredDemand>,
+        streamCollects: MutableList<DiscoveredStreamCollect>
     ) {
         element.acceptChildrenVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
@@ -406,19 +542,20 @@ class CascadeDemandHoister(
                     val isElse = branch is IrElseBranch
                     val effectiveWhen = if (isElse) enclosingWhen else expression
                     val effectiveCond = if (isElse) enclosingCondition else branch.condition
-                    collectDemands(branch.result, immutableSymbols, effectiveWhen, effectiveCond, out)
+                    collectDemands(branch.result, immutableSymbols, effectiveWhen, effectiveCond, demands, streamCollects)
                 }
             }
 
             override fun visitCall(expression: IrCall) {
-                if (expression.symbol.owner.fqNameWhenAvailable == lazyValueAwaitFqName) {
+                val calleeFqName = expression.symbol.owner.fqNameWhenAvailable
+                if (calleeFqName == lazyValueAwaitFqName) {
                     val receiver = expression.dispatchReceiver as? IrGetValue
                     if (receiver != null && receiver.symbol in immutableSymbols) {
                         val hasWhen = enclosingCondition != null
                         val refsMutable = enclosingCondition != null &&
                             !isLoopInvariantCondition(enclosingCondition, immutableSymbols)
                         val tier = DemandTier.fromConditionFlags(hasWhen, refsMutable)
-                        out.add(
+                        demands.add(
                             DiscoveredDemand(
                                 receiverSymbol = receiver.symbol,
                                 tier = tier,
@@ -427,6 +564,19 @@ class CascadeDemandHoister(
                                 guardCondition = enclosingCondition
                             )
                         )
+                    }
+                } else if (expression.symbol.owner.name.asString() == "collect" && enclosingCondition == null) {
+                    val receiver = expression.dispatchReceiver as? IrGetValue
+                    if (receiver != null &&
+                        receiver.symbol in immutableSymbols &&
+                        receiver.type.classFqName in warmStreamFqNames
+                    ) {
+                        val elemType = (receiver.type as? IrSimpleType)
+                            ?.arguments
+                            ?.firstOrNull()
+                            ?.typeOrNull
+                            ?: pluginContext.irBuiltIns.anyNType
+                        streamCollects.add(DiscoveredStreamCollect(receiver.symbol, expression, elemType))
                     }
                 }
                 super.visitCall(expression)

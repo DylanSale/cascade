@@ -37,6 +37,18 @@ interface StreamCursor<out T> : AutoCloseable {
     suspend fun skip(count: Int)
     suspend fun next(): CursorResult<T>
 
+    suspend fun collectWith(collector: FlowCollector<T>) {
+        try {
+            while (true) {
+                val res = next()
+                if (res.isDone) break
+                collector.emit(res.value)
+            }
+        } finally {
+            close()
+        }
+    }
+
     suspend fun collectInto(action: suspend (T) -> Unit) {
         try {
             while (true) {

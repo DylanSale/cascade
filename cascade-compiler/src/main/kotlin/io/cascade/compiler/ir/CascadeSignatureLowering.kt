@@ -1,0 +1,142 @@
+package io.cascade.compiler.ir
+
+import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
+import org.jetbrains.kotlin.ir.IrStatement
+import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
+import org.jetbrains.kotlin.ir.builders.declarations.addValueParameter
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrParameterKind
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.declarations.IrValueParameter
+import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.impl.IrCallImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrGetValueImpl
+import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
+import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.classFqName
+import org.jetbrains.kotlin.ir.types.typeWith
+import org.jetbrains.kotlin.ir.util.hasAnnotation
+import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
+import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.name.Name
+
+/**
+ * Injects intrinsic synthetic parameters (`$context: GraphContext`, `$key: Int`) into every
+ * `@Cascade` function and threads them automatically at all call sites (both from other
+ * `@Cascade` functions and from `cascade { ... }` root blocks).
+ */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+class CascadeSignatureLowering(
+    private val pluginContext: IrPluginContext
+) {
+    private val cascadeFqName = FqName("io.cascade.runtime.Cascade")
+    private val graphContextClassId = ClassId.topLevel(FqName("io.cascade.runtime.GraphContext"))
+    private val graphContextFqName = graphContextClassId.asSingleFqName()
+
+    private val builtinsFinder by lazy { pluginContext.finderForBuiltins() }
+
+    private val graphContextType by lazy {
+        builtinsFinder.findClass(graphContextClassId)?.typeWith()
+    }
+
+    fun lower(moduleFragment: IrModuleFragment) {
+        val ctxType = graphContextType ?: return
+        val transformed = mutableMapOf<IrSimpleFunctionSymbol, Int>()
+
+        // Pass 1: Append synthetic `$context: GraphContext` and `$key: Int` to @Cascade functions
+        moduleFragment.transform(object : IrElementTransformerVoid() {
+            override fun visitSimpleFunction(declaration: IrSimpleFunction): IrStatement {
+                if (declaration.hasAnnotation(cascadeFqName) &&
+                    declaration.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }
+                ) {
+                    val originalParamCount = declaration.parameters.size
+                    declaration.addValueParameter {
+                        name = Name.identifier(CONTEXT_PARAM_NAME)
+                        type = ctxType
+                        origin = IrDeclarationOrigin.DEFINED
+                        kind = IrParameterKind.Regular
+                    }
+                    declaration.addValueParameter {
+                        name = Name.identifier(KEY_PARAM_NAME)
+                        type = pluginContext.irBuiltIns.intType
+                        origin = IrDeclarationOrigin.DEFINED
+                        kind = IrParameterKind.Regular
+                    }
+                    transformed[declaration.symbol] = originalParamCount
+                }
+                return super.visitSimpleFunction(declaration)
+            }
+        }, null)
+
+        if (transformed.isEmpty()) return
+
+        // Pass 2: Thread `$context` and `$key` at every call site to a transformed @Cascade function
+        val contextStack = ArrayDeque<IrValueParameter>()
+
+        moduleFragment.transform(object : IrElementTransformerVoid() {
+            override fun visitFunction(declaration: IrFunction): IrStatement {
+                val ctxParam = declaration.parameters.firstOrNull {
+                    it.type.classFqName == graphContextFqName
+                }
+                if (ctxParam != null) {
+                    contextStack.addLast(ctxParam)
+                }
+                return try {
+                    super.visitFunction(declaration)
+                } finally {
+                    if (ctxParam != null) {
+                        contextStack.removeLast()
+                    }
+                }
+            }
+
+            override fun visitCall(expression: IrCall): IrExpression {
+                val visited = super.visitCall(expression) as IrCall
+                val originalParamCount = transformed[visited.symbol] ?: return visited
+                val currentContext = contextStack.lastOrNull() ?: return visited
+
+                val callSiteKey = (visited.startOffset * 31) xor visited.symbol.owner.name.asString().hashCode()
+
+                val rewritten = IrCallImpl(
+                    startOffset = visited.startOffset,
+                    endOffset = visited.endOffset,
+                    type = visited.type,
+                    symbol = visited.symbol,
+                    typeArgumentsCount = visited.typeArguments.size,
+                    origin = visited.origin,
+                    superQualifierSymbol = visited.superQualifierSymbol
+                )
+
+                for (i in visited.typeArguments.indices) {
+                    rewritten.typeArguments[i] = visited.typeArguments[i]
+                }
+                for (i in 0 until originalParamCount) {
+                    rewritten.arguments[i] = visited.arguments[i]
+                }
+                rewritten.arguments[originalParamCount] = IrGetValueImpl(
+                    UNDEFINED_OFFSET,
+                    UNDEFINED_OFFSET,
+                    currentContext.type,
+                    currentContext.symbol
+                )
+                rewritten.arguments[originalParamCount + 1] = IrConstImpl.int(
+                    UNDEFINED_OFFSET,
+                    UNDEFINED_OFFSET,
+                    pluginContext.irBuiltIns.intType,
+                    callSiteKey
+                )
+                return rewritten
+            }
+        }, null)
+    }
+
+    companion object {
+        const val CONTEXT_PARAM_NAME = "\$context"
+        const val KEY_PARAM_NAME = "\$key"
+    }
+}

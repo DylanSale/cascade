@@ -83,7 +83,10 @@ class CascadeMemoizeLowering(
         val listOfFn = listOfSymbol ?: return super.visitSimpleFunction(declaration)
 
         val regularArgs = declaration.parameters.filter {
-            it.kind == IrParameterKind.Regular && it !== contextParam
+            it.kind == IrParameterKind.Regular &&
+                it !== contextParam &&
+                it.name.asString() != CascadeSignatureLowering.CONTEXT_PARAM_NAME &&
+                it.name.asString() != CascadeSignatureLowering.KEY_PARAM_NAME
         }
 
         val anyNullableType = pluginContext.irBuiltIns.anyNType
