@@ -1,0 +1,143 @@
+package io.cascade.compiler
+
+import kotlin.test.Test
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class CascadeFirIntegrationTest {
+
+    @Test
+    fun `calling @Cascade function outside cascade context fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.fir
+
+            import io.cascade.runtime.Cascade
+
+            @Cascade
+            fun computeValue(): Int = 42
+
+            fun regularCaller(): Int {
+                return computeValue()
+            }
+            """.trimIndent()
+        )
+
+        assertFalse(result.isSuccess, "Expected compilation failure when calling @Cascade outside context")
+        assertTrue(
+            result.errors.any { it.message.contains("@Cascade functions can only be invoked") },
+            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `calling @Cascade function from another @Cascade function compiles cleanly`() {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.fir
+
+            import io.cascade.runtime.Cascade
+
+            @Cascade
+            fun leafValue(): Int = 42
+
+            @Cascade
+            fun parentValue(): Int = leafValue() + 1
+            """.trimIndent()
+        )
+
+        assertTrue(result.isSuccess, "Expected compilation success, got errors: ${result.errors}")
+    }
+
+    @Test
+    fun `calling @Cascade function inside cascade block compiles cleanly`() {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.fir
+
+            import io.cascade.runtime.Cascade
+            import io.cascade.runtime.cascade
+
+            @Cascade
+            fun leafValue(): Int = 42
+
+            suspend fun entryPoint(): Int = cascade {
+                leafValue()
+            }
+            """.trimIndent()
+        )
+
+        assertTrue(result.isSuccess, "Expected compilation success inside cascade { ... }, got errors: ${result.errors}")
+    }
+
+    @Test
+    fun `catching Exception inside @Cascade fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.fir
+
+            import io.cascade.runtime.Cascade
+
+            @Cascade
+            fun unsafeCatch(): Int {
+                return try {
+                    10
+                } catch (e: Exception) {
+                    0
+                }
+            }
+            """.trimIndent()
+        )
+
+        assertFalse(result.isSuccess, "Expected compilation failure when catching Exception inside @Cascade")
+        assertTrue(
+            result.errors.any { it.message.contains("swallow coroutine cancellation") },
+            "Expected CANCELLATION_SWALLOWED_IN_CASCADE error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `using raw withTimeout inside @Cascade fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.fir
+
+            import io.cascade.runtime.Cascade
+            import kotlinx.coroutines.withTimeout
+
+            @Cascade
+            suspend fun unsafeTimeout(): Int = withTimeout(100) {
+                42
+            }
+            """.trimIndent()
+        )
+
+        assertFalse(result.isSuccess, "Expected compilation failure when using raw withTimeout inside @Cascade")
+        assertTrue(
+            result.errors.any { it.message.contains("withTimeoutOrNull") },
+            "Expected RAW_WITH_TIMEOUT_IN_CASCADE error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `using Flow toList inside @Cascade fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.fir
+
+            import io.cascade.runtime.Cascade
+            import kotlinx.coroutines.flow.Flow
+            import kotlinx.coroutines.flow.toList
+
+            @Cascade
+            suspend fun unsafeToList(flow: Flow<Int>): List<Int> = flow.toList()
+            """.trimIndent()
+        )
+
+        assertFalse(result.isSuccess, "Expected compilation failure when using Flow.toList() inside @Cascade")
+        assertTrue(
+            result.errors.any { it.message.contains("awaitCollectToList") },
+            "Expected BLOCKING_TO_LIST_IN_CASCADE error, got: ${result.errors}"
+        )
+    }
+}
