@@ -21,6 +21,7 @@ import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.typeWith
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
+import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -42,6 +43,12 @@ internal class CascadeSignatureLowering(
 
     private val graphContextType by lazy {
         builtinsFinder.findClass(graphContextClassId)?.typeWith()
+    }
+
+    private val currentGraphContextSymbol by lazy {
+        builtinsFinder.findFunctions(
+            CallableId(FqName("io.cascade.runtime"), Name.identifier("currentGraphContext"))
+        ).firstOrNull()
     }
 
     fun lower(moduleFragment: IrModuleFragment) {
@@ -98,7 +105,24 @@ internal class CascadeSignatureLowering(
             override fun visitCall(expression: IrCall): IrExpression {
                 val visited = super.visitCall(expression) as IrCall
                 val originalParamCount = transformed[visited.symbol] ?: return visited
-                val currentContext = contextStack.lastOrNull() ?: return visited
+                val currentContext = contextStack.lastOrNull()
+                val contextExpr: IrExpression = if (currentContext != null) {
+                    IrGetValueImpl(
+                        UNDEFINED_OFFSET,
+                        UNDEFINED_OFFSET,
+                        currentContext.type,
+                        currentContext.symbol
+                    )
+                } else {
+                    val getterSym = currentGraphContextSymbol ?: return visited
+                    IrCallImpl(
+                        startOffset = UNDEFINED_OFFSET,
+                        endOffset = UNDEFINED_OFFSET,
+                        type = ctxType,
+                        symbol = getterSym,
+                        typeArgumentsCount = 0
+                    )
+                }
 
                 val callSiteKey = (visited.startOffset * 31) xor visited.symbol.owner.name.asString().hashCode()
 
@@ -118,12 +142,7 @@ internal class CascadeSignatureLowering(
                 for (i in 0 until originalParamCount) {
                     rewritten.arguments[i] = visited.arguments[i]
                 }
-                rewritten.arguments[originalParamCount] = IrGetValueImpl(
-                    UNDEFINED_OFFSET,
-                    UNDEFINED_OFFSET,
-                    currentContext.type,
-                    currentContext.symbol
-                )
+                rewritten.arguments[originalParamCount] = contextExpr
                 rewritten.arguments[originalParamCount + 1] = IrConstImpl.int(
                     UNDEFINED_OFFSET,
                     UNDEFINED_OFFSET,

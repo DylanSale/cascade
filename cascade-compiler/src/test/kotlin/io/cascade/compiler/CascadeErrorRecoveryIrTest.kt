@@ -5,6 +5,7 @@ import io.cascade.runtime.GraphContext
 import io.cascade.runtime.StreamCursor
 import io.cascade.runtime.StreamTicket
 import io.cascade.runtime.cascade
+import io.cascade.runtime.cascadeWithContext
 import io.cascade.runtime.lazyValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -68,7 +69,7 @@ class CascadeErrorRecoveryIrTest {
         val instance = cls.getField("INSTANCE").get(null)
 
         runBlocking {
-            val recovered = cascade { ctx ->
+            val recovered = cascadeWithContext { ctx ->
                 val primary = ctx.lazyValue<Int>(1, "primary") {
                     delay(20)
                     throw IllegalArgumentException("primary-bad")
@@ -120,7 +121,7 @@ class CascadeErrorRecoveryIrTest {
             val log = GatedEvictingLog<Int>()
             val released = AtomicBoolean(false)
             val err = runCatching {
-                cascade { ctx ->
+                cascadeWithContext { ctx ->
                     val tid = log.registerTicket(0)
                     log.append(10)
                     val ticket = object : StreamTicket<Int> {

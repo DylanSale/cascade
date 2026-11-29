@@ -18,7 +18,8 @@ class CascadeStreamSideTapIrTest {
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.WarmStream
             import io.cascade.runtime.cascade
-            import io.cascade.runtime.lazyValue
+import io.cascade.runtime.cascadeWithContext
+            import io.cascade.runtime.rememberNode
             import io.cascade.runtime.warmStream
             import kotlinx.coroutines.CoroutineStart
             import kotlinx.coroutines.coroutineScope
@@ -62,14 +63,14 @@ class CascadeStreamSideTapIrTest {
                     out
                 }
 
-                suspend fun run(emitMetrics: Boolean, skipMetrics: Int = 0): List<String> = cascade { ctx ->
+                suspend fun run(emitMetrics: Boolean, skipMetrics: Int = 0): List<String> = cascade {
                     val orders = warmStream { emit ->
                         for (i in 1..5) {
                             delay(2)
                             emit(i * 10)
                         }
                     }
-                    val pricing = ctx.lazyValue(key = 1, location = "OrderSideTap.pricing") {
+                    val pricing = rememberNode(key = 1, location = "OrderSideTap.pricing") {
                         pricingCalls.incrementAndGet()
                         delay(5)
                         0.1

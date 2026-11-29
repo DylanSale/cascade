@@ -44,7 +44,7 @@ class CascadePerformanceBenchmarkTest {
     // -------------------------------------------------------------------------
     @Test
     fun `Micro 1 - LazyValue hot cache hit latency and allocation`() = runBlocking {
-        cascade { ctx ->
+        cascadeWithContext { ctx ->
             val node = ctx.lazyValue(key = 1, location = "hot-hit") { 42 }
             assertEquals(42, node.await())
 
@@ -79,7 +79,7 @@ class CascadePerformanceBenchmarkTest {
     // -------------------------------------------------------------------------
     @Test
     fun `Micro 2 - MemoSlot hot cache hit latency and allocation`() = runBlocking {
-        cascade { ctx ->
+        cascadeWithContext { ctx ->
             val key = MemoizeKey("bench.fn", listOf("alpha", 123))
             val ownerSlot = ctx.acquireMemoSlot(key)
             ctx.completeMemoSlot(ownerSlot, 99)
@@ -122,7 +122,7 @@ class CascadePerformanceBenchmarkTest {
     fun `Micro 3 - WarmStream O(1) structural skip over 100k items`() = runBlocking {
         // Warmup
         repeat(20) {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val src = RandomAccessSource(100_000) { idx -> idx * 2 }
                 src.skip(99_990).take(10).awaitCollectToList(ctx)
             }
@@ -132,7 +132,7 @@ class CascadePerformanceBenchmarkTest {
         val allocBefore = currentThreadAllocatedBytes()
         lateinit var result: List<Int>
         val elapsedNs = measureNanoTime {
-            result = cascade { ctx ->
+            result = cascadeWithContext { ctx ->
                 val src = RandomAccessSource(100_000) { idx ->
                     fetches.incrementAndGet()
                     idx * 2
@@ -228,7 +228,7 @@ class CascadePerformanceBenchmarkTest {
 
             // Cascade hoisted Phase-1 prefetch + Phase-2 await
             val cascadeNs = measureNanoTime {
-                val total = cascade { ctx ->
+                val total = cascadeWithContext { ctx ->
                     val nodes = List(fanOut) { i ->
                         ctx.lazyValue(key = i, location = "rpc-$i") {
                             delay(rpcLatencyMs)
@@ -267,7 +267,7 @@ class CascadePerformanceBenchmarkTest {
         runBlocking(Dispatchers.Default) {
             // Warmup
             repeat(20) { r ->
-                cascade { ctx ->
+                cascadeWithContext { ctx ->
                     val a = ctx.lazyValue(1, "a") { r + 1 }
                     val b = ctx.lazyValue(2, "b") { r + 2 }
                     a.prefetch(ctx); b.prefetch(ctx); ctx.sealBlueprints()
@@ -281,7 +281,7 @@ class CascadePerformanceBenchmarkTest {
                 val results = coroutineScope {
                     List(requestCount) { reqId ->
                         async(Dispatchers.Default) {
-                            cascade { ctx ->
+                            cascadeWithContext { ctx ->
                                 val n1 = ctx.lazyValue(1, "n1") { reqId + 1 }
                                 val n2 = ctx.lazyValue(2, "n2") { reqId * 2 }
                                 val n3 = ctx.lazyValue(3, "n3") { reqId + 3 }

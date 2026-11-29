@@ -40,7 +40,7 @@ class CascadeRuntimePropertyTest {
             val fetchedRight = BitSet(size)
             val transformCalls = AtomicInteger(0)
 
-            val (fused, separate, zippedFused, zippedSeparate) = cascade { ctx ->
+            val (fused, separate, zippedFused, zippedSeparate) = cascadeWithContext { ctx ->
                 val left = randomAccessStream(size) { i ->
                     fetchedLeft.set(i)
                     i
@@ -108,7 +108,7 @@ class CascadeRuntimePropertyTest {
             var finalWindow = -1
             val results = Array<List<Int>>(consumerCount) { emptyList() }
 
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val bp = ctx.memoizeStream(key = 1, location = "PropLog.kt:1") {
                     warmStream { emit ->
                         for (i in 0 until itemCount) {
@@ -166,7 +166,7 @@ class CascadeRuntimePropertyTest {
             var finalWindow = -1
             var auditOut = -1
 
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val bp = ctx.memoizeStream(key = 10, location = "PropGate.kt:1") {
                     warmStream { emit ->
                         for (i in 0 until streamSize) emit(i)
@@ -229,7 +229,7 @@ class CascadeRuntimePropertyTest {
             val batchInvocations = AtomicInteger(0)
             val seenBatchKeys = CopyOnWriteArrayList<List<String>>()
 
-            val results = cascade { ctx ->
+            val results = cascadeWithContext { ctx ->
                 val batcher = ctx.batchQueue<String, String>(
                     groupName = "propBatch",
                     windowMs = 5L
@@ -265,7 +265,7 @@ class CascadeRuntimePropertyTest {
             val computeCalls = AtomicInteger(0)
             val deadBranchCalls = AtomicInteger(0)
 
-            val results = cascade { ctx ->
+            val results = cascadeWithContext { ctx ->
                 // Unpulled dead node
                 ctx.node(key = 999, location = "Dead.kt:1") {
                     deadBranchCalls.incrementAndGet()

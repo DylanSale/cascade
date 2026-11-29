@@ -18,7 +18,7 @@ class ProductionFeaturesTest {
     fun `memoize caches output per unique input permutation within a GraphContext`() = runTest {
         val executions = AtomicInteger(0)
 
-        val (first, second, third) = cascade { context ->
+        val (first, second, third) = cascadeWithContext { context ->
             suspend fun evaluateSafety(text: String, level: Int): String {
                 val memoKey = MemoizeKey("evaluateSafety", listOf(text, level))
                 return context.memoize(memoKey) {
@@ -45,7 +45,7 @@ class ProductionFeaturesTest {
         val batchInvocations = AtomicInteger(0)
         val batchSizes = mutableListOf<Int>()
 
-        val results = cascade { context ->
+        val results = cascadeWithContext { context ->
             val batcher = context.batchQueue<String, String>(
                 groupName = "spannerProducts",
                 windowMs = 5L
@@ -71,7 +71,7 @@ class ProductionFeaturesTest {
     @Test
     fun `cascade stacktrace captures dependency chain on node failure`() = runTest {
         val error = assertFailsWith<CascadeExecutionException> {
-            cascade { context ->
+            cascadeWithContext { context ->
                 val leaf = context.node(key = 100, location = "LeafRpc.kt:42") {
                     delay(5)
                     error("Downstream timeout")

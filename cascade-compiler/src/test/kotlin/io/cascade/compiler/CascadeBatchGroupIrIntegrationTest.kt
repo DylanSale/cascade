@@ -20,6 +20,8 @@ class CascadeBatchGroupIrIntegrationTest {
             import io.cascade.runtime.BatchGroup
             import io.cascade.runtime.Cascade
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import kotlinx.coroutines.async
             import kotlinx.coroutines.awaitAll
             import java.util.concurrent.CopyOnWriteArrayList
@@ -37,7 +39,7 @@ class CascadeBatchGroupIrIntegrationTest {
                     return ids.associateWith { id -> "Product-${'$'}id" }
                 }
 
-                suspend fun execute(): List<String> = cascade { ctx ->
+                suspend fun execute(): List<String> = cascadeWithContext { ctx ->
                     val d1 = ctx.coroutineScope.async { fetchProductBatch(listOf("p1")).getValue("p1") }
                     val d2 = ctx.coroutineScope.async { fetchProductBatch(listOf("p2")).getValue("p2") }
                     val d3 = ctx.coroutineScope.async { fetchProductBatch(listOf("p3")).getValue("p3") }

@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
@@ -330,9 +331,31 @@ internal class DefaultGraphContext(
 }
 
 /**
- * Root entry point DSL for executing Cascade DAG pipelines.
+ * Root entry point DSL for executing Cascade DAG pipelines with an implicit [GraphContext].
+ * Construct nodes and streams inside [block] using built-in `@Cascade` functions such as
+ * [rememberNode] and [rememberStream].
  */
 public suspend fun <T> cascade(
+    stallThresholdMs: Long? = null,
+    onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
+    block: @Cascade suspend () -> T
+): T = coroutineScope {
+    val context = DefaultGraphContext(
+        coroutineScope = this,
+        stallThresholdMs = stallThresholdMs,
+        onStall = onStall
+    )
+    withContext(CascadeContextElement(context)) {
+        block()
+    }
+}
+
+/**
+ * Low-level entry point exposing the underlying [GraphContext] explicitly for internal tests
+ * and custom runtime integrations.
+ */
+@InternalCascadeApi
+public suspend fun <T> cascadeWithContext(
     stallThresholdMs: Long? = null,
     onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
     block: suspend (GraphContext) -> T
@@ -342,5 +365,7 @@ public suspend fun <T> cascade(
         stallThresholdMs = stallThresholdMs,
         onStall = onStall
     )
-    block(context)
+    withContext(CascadeContextElement(context)) {
+        block(context)
+    }
 }

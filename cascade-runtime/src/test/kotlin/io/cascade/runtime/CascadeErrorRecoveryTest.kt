@@ -49,7 +49,7 @@ class CascadeErrorRecoveryTest {
     @Test
     fun `BatchGroupScheduler partial result map succeeds for present keys and fails only missing keys`() =
         runBlocking(Dispatchers.Default) {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val scheduler = ctx.batchQueue<Int, String>(groupName = "partial-batch", windowMs = 10L) { keys ->
                     // Deliberately omit key 2
                     keys.filter { it != 2 }.associateWith { "ok-$it" }
@@ -138,7 +138,7 @@ class CascadeErrorRecoveryTest {
     @Test
     fun `MemoSlot owner cancellation evicts slot so subsequent live caller recovers`() =
         runBlocking(Dispatchers.Default) {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val key = MemoizeKey("recover.fn", listOf("x"))
                 val attempts = AtomicInteger(0)
 
@@ -226,7 +226,7 @@ class CascadeErrorRecoveryTest {
     fun `Nested 3-level CascadeExecutionException preserves full trace without double-wrapping`() =
         runBlocking {
             val caught = runCatching {
-                cascade { ctx ->
+                cascadeWithContext { ctx ->
                     ctx.withTraceFrame("root") {
                         ctx.withTraceFrame("mid") {
                             ctx.withTraceFrame("leaf") {

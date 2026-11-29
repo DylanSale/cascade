@@ -26,7 +26,7 @@ class CascadeEdgeCaseRuntimeTest {
         // B fails in 5ms, A fails in 40ms. Phase-1 prefetches both; Phase-2 awaits A then B.
         // Sequential semantics require A's exception to be observed first.
         val caught = runCatching {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val a = ctx.lazyValue<Int>(key = 1, location = "rpcA") {
                     delay(40)
                     throw IllegalStateException("A_FAILED")
@@ -57,7 +57,7 @@ class CascadeEdgeCaseRuntimeTest {
         val executions = AtomicInteger(0)
         val errors = mutableListOf<Throwable?>()
         runCatching {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val failing = ctx.lazyValue<Int>(key = 1, location = "failOnce") {
                     delay(15)
                     executions.incrementAndGet()
@@ -88,7 +88,7 @@ class CascadeEdgeCaseRuntimeTest {
         val gateReleased = AtomicBoolean(false)
 
         val job = launch(Dispatchers.Default) {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val tid = log.registerTicket(0)
                 val ticket = object : StreamTicket<Int> {
                     override fun openCursor(context: GraphContext): StreamCursor<Int> = error("unused")
@@ -173,7 +173,7 @@ class CascadeEdgeCaseRuntimeTest {
             Arb.int(0..15)
         ) { lenA, lenB, takeN ->
             // 1. Verify uneven zip + take produces exact expected prefix
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val sA = ctx.memoizeStream(1, "sA") {
                     RandomAccessSource(lenA) { it }
                 }

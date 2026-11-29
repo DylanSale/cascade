@@ -22,6 +22,8 @@ class CascadeTier3IrIntegrationTest {
             import io.cascade.runtime.StreamTicket
             import io.cascade.runtime.WarmStreamBlueprint
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import io.cascade.runtime.warmStream
             import java.util.concurrent.atomic.AtomicInteger
 
@@ -50,7 +52,7 @@ class CascadeTier3IrIntegrationTest {
                     return auditResult
                 }
 
-                suspend fun execute(): Int = cascade { ctx ->
+                suspend fun execute(): Int = cascadeWithContext { ctx ->
                     val blueprint = ctx.memoizeStream(key = 100, location = "Tier3False.kt:1") {
                         warmStream { emit ->
                             for (i in 0 until 500) emit(i)
@@ -108,6 +110,8 @@ class CascadeTier3IrIntegrationTest {
             import io.cascade.runtime.StreamTicket
             import io.cascade.runtime.WarmStreamBlueprint
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import io.cascade.runtime.warmStream
             import kotlinx.coroutines.delay
             import java.util.concurrent.atomic.AtomicInteger
@@ -138,7 +142,7 @@ class CascadeTier3IrIntegrationTest {
                     return auditResult
                 }
 
-                suspend fun execute(): Int = cascade { ctx ->
+                suspend fun execute(): Int = cascadeWithContext { ctx ->
                     val blueprint = ctx.memoizeStream(key = 200, location = "Tier3True.kt:1") {
                         warmStream { emit ->
                             for (i in 0 until 200) {

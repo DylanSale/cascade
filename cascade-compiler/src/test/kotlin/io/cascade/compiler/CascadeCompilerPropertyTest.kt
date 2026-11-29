@@ -27,6 +27,8 @@ class CascadeCompilerPropertyTest {
             import io.cascade.runtime.Cascade
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import kotlinx.coroutines.delay
             import java.util.concurrent.atomic.AtomicInteger
 
@@ -71,7 +73,7 @@ class CascadeCompilerPropertyTest {
                     delayA: Long,
                     delayB: Long,
                     branchDelay: Long
-                ): Int = cascade { ctx ->
+                ): Int = cascadeWithContext { ctx ->
                     val nA = ctx.node(key = 1, location = "Prop.kt:1") { delay(delayA); 10 }
                     val nB = ctx.node(key = 2, location = "Prop.kt:2") { delay(delayB); 20 }
                     val p = ctx.node(key = 3, location = "Prop.kt:3") {

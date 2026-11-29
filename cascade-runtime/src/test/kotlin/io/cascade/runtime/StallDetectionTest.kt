@@ -15,7 +15,7 @@ class StallDetectionTest {
     fun `stall detector fires callback with CascadeStackTrace when a node exceeds threshold`() = runTest {
         val stalls = CopyOnWriteArrayList<CascadeStackTrace>()
 
-        val result = cascade(
+        val result = cascadeWithContext(
             stallThresholdMs = 50L,
             onStall = { trace, _ -> stalls.add(trace) }
         ) { context ->
@@ -39,7 +39,7 @@ class StallDetectionTest {
     fun `stall detector does not fire when node finishes within threshold`() = runTest {
         val stalls = CopyOnWriteArrayList<CascadeStackTrace>()
 
-        val result = cascade(
+        val result = cascadeWithContext(
             stallThresholdMs = 200L,
             onStall = { trace, _ -> stalls.add(trace) }
         ) { context ->

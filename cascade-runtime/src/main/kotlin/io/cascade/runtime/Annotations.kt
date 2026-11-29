@@ -19,13 +19,13 @@ package io.cascade.runtime
 public annotation class InternalCascadeApi
 
 /**
- * Marks a suspend function as a Cascade DAG node.
+ * Marks a suspend function or suspend lambda type as a Cascade DAG computation.
  * The Cascade K2 compiler plugin automatically transforms @Cascade functions to:
  * - Inject a hidden `$context: GraphContext` and `$key: Int` parameter.
  * - Hoist independent `.await()` / `.collect()` demands into a parallel Phase-1 Demand Header.
  * - Enforce structured concurrency safety rules and call-graph coloring.
  */
-@Target(AnnotationTarget.FUNCTION)
+@Target(AnnotationTarget.FUNCTION, AnnotationTarget.TYPE)
 @Retention(AnnotationRetention.BINARY)
 public annotation class Cascade
 

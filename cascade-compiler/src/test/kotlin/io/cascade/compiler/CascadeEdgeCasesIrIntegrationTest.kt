@@ -20,6 +20,8 @@ class CascadeEdgeCasesIrIntegrationTest {
             import io.cascade.runtime.Cascade
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import kotlinx.coroutines.delay
             import java.util.concurrent.atomic.AtomicInteger
 
@@ -39,7 +41,7 @@ class CascadeEdgeCasesIrIntegrationTest {
                     }
                 }
 
-                suspend fun execute(limit: Int): String = cascade { ctx ->
+                suspend fun execute(limit: Int): String = cascadeWithContext { ctx ->
                     val footer = ctx.node(key = 1, location = "Impure.kt:1") {
                         delay(150)
                         "footer-ok"
@@ -78,6 +80,8 @@ class CascadeEdgeCasesIrIntegrationTest {
             import io.cascade.runtime.StreamTicket
             import io.cascade.runtime.WarmStreamBlueprint
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import io.cascade.runtime.warmStream
             import java.util.concurrent.atomic.AtomicInteger
 
@@ -98,7 +102,7 @@ class CascadeEdgeCasesIrIntegrationTest {
                     }
                 }
 
-                suspend fun execute(): Int = cascade { ctx ->
+                suspend fun execute(): Int = cascadeWithContext { ctx ->
                     val bp = ctx.memoizeStream(key = 10, location = "Neg.kt:1") {
                         warmStream { emit -> for (i in 0 until 50) emit(i) }
                     }
@@ -144,6 +148,8 @@ class CascadeEdgeCasesIrIntegrationTest {
             import io.cascade.runtime.StreamTicket
             import io.cascade.runtime.WarmStreamBlueprint
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import io.cascade.runtime.warmStream
             import kotlinx.coroutines.delay
             import java.util.concurrent.atomic.AtomicInteger
@@ -170,7 +176,7 @@ class CascadeEdgeCasesIrIntegrationTest {
                     }
                 }
 
-                suspend fun execute(): Int = cascade { ctx ->
+                suspend fun execute(): Int = cascadeWithContext { ctx ->
                     val bp = ctx.memoizeStream(key = 20, location = "Comp.kt:1") {
                         warmStream { emit ->
                             for (i in 0 until 100) {
@@ -223,6 +229,8 @@ class CascadeEdgeCasesIrIntegrationTest {
             import io.cascade.runtime.Cascade
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import kotlinx.coroutines.delay
             import java.util.concurrent.atomic.AtomicInteger
 
@@ -244,7 +252,7 @@ class CascadeEdgeCasesIrIntegrationTest {
                     }
                 }
 
-                suspend fun execute(usePrimary: Boolean): String = cascade { ctx ->
+                suspend fun execute(usePrimary: Boolean): String = cascadeWithContext { ctx ->
                     val p = ctx.node(key = 30, location = "Branch.kt:1") {
                         primaryCalls.incrementAndGet()
                         delay(80)
@@ -300,6 +308,8 @@ class CascadeEdgeCasesIrIntegrationTest {
             import io.cascade.runtime.Cascade
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import kotlinx.coroutines.delay
 
             class LocalValTier2Sample {
@@ -314,7 +324,7 @@ class CascadeEdgeCasesIrIntegrationTest {
                     }
                 }
 
-                suspend fun execute(mode: Int): String = cascade { ctx ->
+                suspend fun execute(mode: Int): String = cascadeWithContext { ctx ->
                     val footer = ctx.node(key = 40, location = "LocalVal.kt:1") {
                         delay(150)
                         "local-val-ok"

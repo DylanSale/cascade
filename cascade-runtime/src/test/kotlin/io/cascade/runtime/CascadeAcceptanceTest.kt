@@ -20,7 +20,7 @@ class CascadeAcceptanceTest {
     fun `test 1 - dead branch pruning skips unpulled secondary return values`() = runTest {
         val expensiveCalls = AtomicInteger(0)
 
-        val result = cascade { context ->
+        val result = cascadeWithContext { context ->
             val primaryNode = context.node(key = 1, location = "Test1.kt:1") {
                 delay(10)
                 "primary-ok"
@@ -44,7 +44,7 @@ class CascadeAcceptanceTest {
     @Test
     fun `test 2 - applicative parallel hoisting executes independent prefetches concurrently`() = runTest {
         val startTime = currentTime
-        val result = cascade { context ->
+        val result = cascadeWithContext { context ->
             val rpcA = context.node(key = 10, location = "Test2.kt:1") {
                 delay(100)
                 "A"
@@ -81,7 +81,7 @@ class CascadeAcceptanceTest {
         var maxWindowObserved = 0
         var receivedCount = 0
 
-        cascade { context ->
+        cascadeWithContext { context ->
             val blueprint = context.memoizeStream(key = 20, location = "Test3.kt:1") {
                 warmStream { emit ->
                     for (i in 0 until itemCount) {
@@ -119,7 +119,7 @@ class CascadeAcceptanceTest {
         val includeFooter = true
         val startTime = currentTime
 
-        val (itemsCount, footer) = cascade { context ->
+        val (itemsCount, footer) = cascadeWithContext { context ->
             val blueprint = context.memoizeStream(key = 30, location = "Test4.kt:1") {
                 warmStream { emit ->
                     streamExecutions.incrementAndGet()
@@ -174,7 +174,7 @@ class CascadeAcceptanceTest {
         var peakWindowDuringLoop = 0
         var windowAfterRelease = -1
 
-        cascade { context ->
+        cascadeWithContext { context ->
             val blueprint = context.memoizeStream(key = 40, location = "Test5.kt:1") {
                 warmStream { emit ->
                     for (i in 0 until 1_000) {
@@ -237,7 +237,7 @@ class CascadeAcceptanceTest {
         var auditCount = 0
         var finalWindowSize = -1
 
-        cascade { context ->
+        cascadeWithContext { context ->
             val blueprint = context.memoizeStream(key = 50, location = "Test6.kt:1") {
                 warmStream { emit ->
                     for (i in 0 until 1_000) {
@@ -302,7 +302,7 @@ class CascadeAcceptanceTest {
         val fetchedB = BitSet(10_000)
         val transformCalls = AtomicInteger(0)
 
-        val collected = cascade { context ->
+        val collected = cascadeWithContext { context ->
             val streamA = randomAccessStream(10_000) { index ->
                 fetchedA.set(index)
                 index
@@ -346,7 +346,7 @@ class CascadeAcceptanceTest {
         val pricingCalls = AtomicInteger(0)
         val metricCalls = AtomicInteger(0)
 
-        val results = cascade { context ->
+        val results = cascadeWithContext { context ->
             val rawTokens = context.memoizeStream(key = 60, location = "Test8a.kt:1") {
                 warmStream { emit ->
                     for (i in 0 until 10) emit("t$i")
@@ -382,7 +382,7 @@ class CascadeAcceptanceTest {
         val pricingStartTime = AtomicInteger(-1)
         val startTime = currentTime
 
-        val (results, metrics) = cascade { context ->
+        val (results, metrics) = cascadeWithContext { context ->
             val rawTokens = context.memoizeStream(key = 70, location = "Test8b.kt:1") {
                 warmStream { emit ->
                     for (i in 0 until 10) {

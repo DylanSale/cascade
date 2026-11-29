@@ -3,6 +3,7 @@ package io.cascade.compiler
 import io.cascade.runtime.GraphContext
 import io.cascade.runtime.LazyValue
 import io.cascade.runtime.cascade
+import io.cascade.runtime.cascadeWithContext
 import io.cascade.runtime.lazyValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -62,7 +63,7 @@ class CascadeControlFlowAndErrorTest {
 
         runBlocking {
             val rpcCalls = AtomicInteger(0)
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val rpc = ctx.lazyValue(key = 1, location = "rpc") {
                     rpcCalls.incrementAndGet()
                     42
@@ -106,7 +107,7 @@ class CascadeControlFlowAndErrorTest {
         val instance = cls.getField("INSTANCE").get(null)
 
         runBlocking {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val expensiveCalls = AtomicInteger(0)
                 val expensive = ctx.lazyValue(key = 10, location = "expensive") {
                     expensiveCalls.incrementAndGet()
@@ -165,7 +166,7 @@ class CascadeControlFlowAndErrorTest {
         val instance = cls.getField("INSTANCE").get(null)
 
         runBlocking {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val loopCalls = AtomicInteger(0)
                 val item = ctx.lazyValue(key = 20, location = "loopItem") {
                     loopCalls.incrementAndGet()
@@ -239,7 +240,7 @@ class CascadeControlFlowAndErrorTest {
         val failCount = cls.getMethod("getFailCount").invoke(instance) as AtomicInteger
 
         runBlocking(Dispatchers.Default) {
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 // 1. Thundering herd: 32 concurrent callers with same key execute body EXACTLY once
                 val vals = coroutineScope {
                     List(32) {

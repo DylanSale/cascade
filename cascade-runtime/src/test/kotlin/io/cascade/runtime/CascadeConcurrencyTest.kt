@@ -92,7 +92,7 @@ class CascadeConcurrencyTest {
         runBlocking(Dispatchers.Default) {
             repeat(50) { round ->
                 val invocations = AtomicInteger(0)
-                cascade { ctx ->
+                cascadeWithContext { ctx ->
                     val shared = ctx.lazyValue(key = round, location = "hammer-$round") {
                         invocations.incrementAndGet()
                         delay(1)
@@ -243,7 +243,7 @@ class CascadeConcurrencyTest {
             // 1. Duplicate key coalescing + multi-window back-to-back flush
             val batchCalls = AtomicInteger(0)
             val totalKeysSent = AtomicInteger(0)
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val scheduler = ctx.batchQueue<Int, String>(groupName = "hammer-batch", windowMs = 10L) { keys ->
                     batchCalls.incrementAndGet()
                     totalKeysSent.addAndGet(keys.size)
@@ -279,7 +279,7 @@ class CascadeConcurrencyTest {
 
             // 2. Partial/failing batch isolates failure without poisoning subsequent batches
             val shouldFail = AtomicBoolean(true)
-            cascade { ctx ->
+            cascadeWithContext { ctx ->
                 val scheduler = ctx.batchQueue<Int, String>(groupName = "fail-batch", windowMs = 5L) { keys ->
                     if (shouldFail.get()) {
                         throw IllegalStateException("BATCH_DOWN")

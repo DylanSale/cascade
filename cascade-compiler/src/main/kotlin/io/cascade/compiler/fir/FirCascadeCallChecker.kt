@@ -13,7 +13,10 @@ import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 
 internal val CASCADE_ANNOTATION_CLASS_ID = ClassId.topLevel(FqName("io.cascade.runtime.Cascade"))
-internal val CASCADE_ENTRY_FQ_NAME = FqName("io.cascade.runtime.cascade")
+internal val CASCADE_ENTRY_FQ_NAMES = setOf(
+    FqName("io.cascade.runtime.cascade"),
+    FqName("io.cascade.runtime.cascadeWithContext")
+)
 
 /**
  * Enforces that @Cascade functions can only be invoked from other @Cascade functions
@@ -32,7 +35,7 @@ internal object FirCascadeCallChecker : FirFunctionCallChecker(MppCheckerKind.Co
                 ?.calleeReference
                 ?.toResolvedCallableSymbol()
                 ?.callableId
-                ?.asSingleFqName() == CASCADE_ENTRY_FQ_NAME
+                ?.asSingleFqName() in CASCADE_ENTRY_FQ_NAMES
         }
 
         if (!isInsideCascade) {

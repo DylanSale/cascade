@@ -83,19 +83,15 @@ suspend fun conditionalEnrich(
 ## 4. `WarmStream` Composition & O(1) `skip`
 
 ```kotlin
-suspend fun fetchPage(): List<String> = cascade { ctx ->
-    val ids = ctx.memoizeStream(key = 1, location = "ids") {
-        RandomAccessSource(size = 100_000) { idx -> "item-$idx" }
-    }
-    val scores = ctx.memoizeStream(key = 2, location = "scores") {
-        RandomAccessSource(size = 100_000) { idx -> idx * 10 }
-    }
+suspend fun fetchPage(): List<String> = cascade {
+    val ids = rememberRandomAccessStream(size = 100_000, key = "ids") { idx -> "item-$idx" }
+    val scores = rememberRandomAccessStream(size = 100_000, key = "scores") { idx -> idx * 10 }
 
     // Pushes skip(99_990) down in O(1) — fetches only 10 elements from each source
     ids.zip(scores) { id, score -> "$id:$score" }
         .skip(99_990)
         .take(10)
-        .awaitCollectToList(ctx)
+        .collectToList()
 }
 ```
 

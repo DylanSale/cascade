@@ -23,6 +23,8 @@ class CascadeNestedIntegrationTest {
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.Memoize
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import kotlinx.coroutines.async
             import kotlinx.coroutines.awaitAll
             import kotlinx.coroutines.coroutineScope
@@ -79,7 +81,7 @@ class CascadeNestedIntegrationTest {
                 suspend fun execute(
                     ids: List<String>,
                     includeSummary: Boolean
-                ): Pair<List<String>, String> = cascade { ctx ->
+                ): Pair<List<String>, String> = cascadeWithContext { ctx ->
                     val summaryNode = ctx.node(key = 500, location = "Nested.kt:1") {
                         summaryCalls.incrementAndGet()
                         delay(30)
@@ -151,6 +153,8 @@ class CascadeNestedIntegrationTest {
             import io.cascade.runtime.StreamTicket
             import io.cascade.runtime.WarmStreamBlueprint
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import io.cascade.runtime.warmStream
             import kotlinx.coroutines.delay
             import java.util.concurrent.atomic.AtomicInteger
@@ -183,7 +187,7 @@ class CascadeNestedIntegrationTest {
                     return innerStreamProcessor(blueprint, auditNode)
                 }
 
-                suspend fun execute(): Int = cascade { ctx ->
+                suspend fun execute(): Int = cascadeWithContext { ctx ->
                     val bp = ctx.memoizeStream(key = 600, location = "NestedTier3.kt:1") {
                         warmStream { emit ->
                             for (i in 0 until 80) {

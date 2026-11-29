@@ -2,6 +2,7 @@ package io.cascade.compiler
 
 import io.cascade.runtime.LazyValue
 import io.cascade.runtime.cascade
+import io.cascade.runtime.cascadeWithContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.currentTime
@@ -23,6 +24,8 @@ class CascadeIrIntegrationTest {
             import io.cascade.runtime.Cascade
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import kotlinx.coroutines.delay
 
             class ParallelHoistSample {
@@ -36,7 +39,7 @@ class CascadeIrIntegrationTest {
                     return "${'$'}a+${'$'}b"
                 }
 
-                suspend fun execute(): String = cascade { ctx ->
+                suspend fun execute(): String = cascadeWithContext { ctx ->
                     val rpcA = ctx.node(key = 1, location = "IrTest.kt:1") {
                         delay(100)
                         "A"
@@ -81,6 +84,8 @@ class CascadeIrIntegrationTest {
             import io.cascade.runtime.Cascade
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.cascade
+            import io.cascade.runtime.cascadeWithContext
+import io.cascade.runtime.cascadeWithContext
             import kotlinx.coroutines.delay
             import java.util.concurrent.atomic.AtomicInteger
 
@@ -100,7 +105,7 @@ class CascadeIrIntegrationTest {
                     return footer
                 }
 
-                suspend fun execute(includeFooter: Boolean): String = cascade { ctx ->
+                suspend fun execute(includeFooter: Boolean): String = cascadeWithContext { ctx ->
                     val footerNode = ctx.node(key = 10, location = "Tier2.kt:1") {
                         footerCalls.incrementAndGet()
                         delay(150)
