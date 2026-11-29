@@ -26,6 +26,9 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val INVALID_BATCH_GROUP_SIGNATURE by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT
     )
+    val MONADIC_NODE_DECLARATION_IN_CASCADE by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT
+    )
 
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
@@ -55,6 +58,10 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         map.put(
             CascadeDiagnostics.INVALID_BATCH_GROUP_SIGNATURE,
             "@BatchGroup functions must be annotated with @Cascade and have shape 'suspend fun(List<K>): Map<K, V>'."
+        )
+        map.put(
+            CascadeDiagnostics.MONADIC_NODE_DECLARATION_IN_CASCADE,
+            "Monadic node/stream creation is not allowed: declare cascadeValue/cascadeStream in the static Tier-1/2 header before any .await() or data-dependent branch."
         )
     }
 }

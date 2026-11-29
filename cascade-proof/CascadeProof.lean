@@ -635,6 +635,13 @@ def gateBalanced (g : GateProtocol) : Bool :=
 def noVarDataRace (readInPhase1 mutatedInPhase2 : List VarId) : Bool :=
   readInPhase1.all (fun v => !mutatedInPhase2.contains v)
 
+/-- Applicative discipline check:
+1. No dynamic node/stream declarations occur after suspension (`dynamicNodesAfterSuspend.isEmpty`).
+2. Every awaited node is statically hoisted into Phase 1 or reserved via a Tier-3 `ValueGate`
+   (`allDemandsAccounted = true`), preventing silent fallback to monadic sequential execution. -/
+def isApplicative (dynamicNodesAfterSuspend : List NodeId) (allDemandsAccounted : Bool) : Bool :=
+  dynamicNodesAfterSuspend.isEmpty && allDemandsAccounted
+
 structure LoweringObligation where
   numVars : Nat
   beforeProg : Prog
@@ -644,6 +651,8 @@ structure LoweringObligation where
   gateObligations : List GateProtocol := []
   phase1ReadVars : List VarId := []
   phase2MutatedVars : List VarId := []
+  dynamicNodesAfterSuspend : List NodeId := []
+  allDemandsAccounted : Bool := true
   deriving Repr, DecidableEq
 
 /-- Decode a bitmask `mask : Nat` into a boolean environment `VarId → Bool`. -/
@@ -673,14 +682,16 @@ def verifyLowering (obl : LoweringObligation) : Bool :=
   checkAllMasks obl (2 ^ obl.numVars) &&
   obl.latchGuards.all isPositiveConj &&
   obl.gateObligations.all gateBalanced &&
-  noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars
+  noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars &&
+  isApplicative obl.dynamicNodesAfterSuspend obl.allDemandsAccounted
 
-/-- Formal semantic & concurrency equivalence proposition for a concrete `LoweringObligation`. -/
+/-- Formal semantic, concurrency, and applicative-DAG equivalence proposition for a concrete `LoweringObligation`. -/
 def SemanticallyEquivalent (obl : LoweringObligation) : Prop :=
   (∀ mask, mask < 2 ^ obl.numVars → checkMask obl mask = true) ∧
   (∀ g ∈ obl.latchGuards, isPositiveConj g = true) ∧
   (∀ gp ∈ obl.gateObligations, gateBalanced gp = true) ∧
-  noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars = true
+  noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars = true ∧
+  isApplicative obl.dynamicNodesAfterSuspend obl.allDemandsAccounted = true
 
 private theorem checkAllMasks_sound (obl : LoweringObligation) :
     ∀ n, checkAllMasks obl n = true → ∀ m, m < n → checkMask obl m = true := by
@@ -703,7 +714,7 @@ input valuations, all Tier-3 latch guards are safe positive conjunctions, and ev
 theorem verifyLowering_sound {obl : LoweringObligation}
     (h : verifyLowering obl = true) : SemanticallyEquivalent obl := by
   simp only [verifyLowering, Bool.and_eq_true, List.all_eq_true] at h
-  exact ⟨checkAllMasks_sound obl (2 ^ obl.numVars) h.1.1.1, h.1.1.2, h.1.2, h.2⟩
+  exact ⟨checkAllMasks_sound obl (2 ^ obl.numVars) h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
 
 /-- Custom Lean 4 tactic used in generated `-Pcascade:verifyIr=true` proof certificates. -/
 macro "cascade_verify" : tactic =>

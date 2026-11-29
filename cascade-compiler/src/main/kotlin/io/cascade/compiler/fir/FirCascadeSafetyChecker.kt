@@ -6,29 +6,40 @@ import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
 import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirNamedFunctionChecker
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirBlockChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
 import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
+import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
 import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
 import org.jetbrains.kotlin.fir.expressions.FirBlock
+import org.jetbrains.kotlin.fir.expressions.FirDoWhileLoop
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
+import org.jetbrains.kotlin.fir.expressions.FirLoop
+import org.jetbrains.kotlin.fir.expressions.FirPropertyAccessExpression
 import org.jetbrains.kotlin.fir.expressions.FirThrowExpression
 import org.jetbrains.kotlin.fir.expressions.FirTryExpression
 import org.jetbrains.kotlin.fir.expressions.FirTypeOperatorCall
+import org.jetbrains.kotlin.fir.expressions.FirWhenExpression
+import org.jetbrains.kotlin.fir.expressions.FirWhileLoop
 import org.jetbrains.kotlin.fir.references.toResolvedCallableSymbol
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
+import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.name.StandardClassIds
 
 /**
- * Coroutine footgun & signature guardrails inside @Cascade functions and `cascade { ... }` lambdas:
+ * Coroutine footgun, signature, and applicative-DAG guardrails inside @Cascade functions
+ * and `cascade { ... }` lambdas:
  * - Bans catching Exception/Throwable/RuntimeException/IllegalStateException without rethrowing CancellationException
  * - Bans raw withTimeout in favor of withTimeoutOrNull
  * - Bans Flow.toList() in favor of collectToList()
  * - Requires `@Cascade` functions to be `suspend`
  * - Requires `@BatchGroup` functions to have `@Cascade` and shape `suspend fun(List<K>): Map<K, V>`
+ * - Enforces static Tier-1/2 node/stream declarations: rejects monadic `cascadeValue`/`cascadeStream`
+ *   creation after `.await()`/`.collect()` demands, inside data-dependent branches, or inside loops.
  */
 internal object FirCascadeSafetyChecker {
     private val dangerousCatchTypes = setOf(
@@ -46,6 +57,20 @@ internal object FirCascadeSafetyChecker {
         "kotlin.coroutines.cancellation.CancellationException",
         "kotlinx.coroutines.CancellationException",
         "java.util.concurrent.CancellationException"
+    )
+
+    private val nodeBuilderFqNames = setOf(
+        "io.cascade.runtime.cascadeValue",
+        "io.cascade.runtime.cascadeStream",
+        "io.cascade.runtime.cascadeRandomAccessStream"
+    )
+
+    private val demandCallFqNames = setOf(
+        "io.cascade.runtime.LazyValue.await",
+        "io.cascade.runtime.collectToList",
+        "io.cascade.runtime.awaitCollectToList",
+        "io.cascade.runtime.awaitAll",
+        "io.cascade.runtime.ValueGate.openAndAwait"
     )
 
     private fun blockRethrowsCancellationException(block: FirBlock): Boolean {
@@ -122,6 +147,191 @@ internal object FirCascadeSafetyChecker {
                     reporter.reportOn(declaration.source, CascadeDiagnostics.INVALID_BATCH_GROUP_SIGNATURE)
                 }
             }
+        }
+    }
+
+    /**
+     * Enforces static applicative DAG construction (Tier 1 & Tier 2):
+     * - `cascadeValue` / `cascadeStream` / `cascadeRandomAccessStream` must be declared in the
+     *   static header before any `.await()` / `.collect()` / `@Cascade` demand call.
+     * - Conditional declarations are allowed ONLY inside Tier-2 branches whose conditions depend
+     *   solely on immutable pre-suspension values (never mutable `var`s or post-demand results).
+     * - Loop-body declarations inside `while`/`do-while` loops are rejected as monadic.
+     */
+    object BlockChecker : FirBlockChecker(MppCheckerKind.Common) {
+        context(context: CheckerContext, reporter: DiagnosticReporter)
+        override fun check(expression: FirBlock) {
+            if (!isInsideCascadeContext(context)) return
+
+            var seenDemand = false
+            val mutableVars = mutableSetOf<Name>()
+            val postDemandVars = mutableSetOf<Name>()
+
+            for (stmt in expression.statements) {
+                if (stmt is FirProperty && stmt.isVar) {
+                    mutableVars.add(stmt.name)
+                }
+
+                // 1. Check any builder calls inside this statement
+                reportMonadicBuilders(
+                    element = stmt,
+                    seenDemand = seenDemand,
+                    mutableVars = mutableVars,
+                    postDemandVars = postDemandVars,
+                    inDynamicControlFlow = false,
+                    context = context,
+                    reporter = reporter
+                )
+
+                // 2. Check if this statement introduces a demand / suspension point
+                if (containsDemandCall(stmt, context)) {
+                    seenDemand = true
+                    if (stmt is FirProperty) {
+                        postDemandVars.add(stmt.name)
+                    }
+                }
+            }
+        }
+
+        private fun reportMonadicBuilders(
+            element: FirElement,
+            seenDemand: Boolean,
+            mutableVars: Set<Name>,
+            postDemandVars: Set<Name>,
+            inDynamicControlFlow: Boolean,
+            context: CheckerContext,
+            reporter: DiagnosticReporter
+        ) {
+            element.accept(object : FirVisitorVoid() {
+                override fun visitElement(element: FirElement) {
+                    element.acceptChildren(this)
+                }
+
+                override fun visitWhileLoop(whileLoop: FirWhileLoop) {
+                    reportMonadicBuilders(
+                        whileLoop.block,
+                        seenDemand = true,
+                        mutableVars = mutableVars,
+                        postDemandVars = postDemandVars,
+                        inDynamicControlFlow = true,
+                        context = context,
+                        reporter = reporter
+                    )
+                }
+
+                override fun visitDoWhileLoop(doWhileLoop: FirDoWhileLoop) {
+                    reportMonadicBuilders(
+                        doWhileLoop.block,
+                        seenDemand = true,
+                        mutableVars = mutableVars,
+                        postDemandVars = postDemandVars,
+                        inDynamicControlFlow = true,
+                        context = context,
+                        reporter = reporter
+                    )
+                }
+
+                override fun visitWhenExpression(whenExpression: FirWhenExpression) {
+                    val subjectDynamic = whenExpression.subjectVariable?.initializer?.let {
+                        isDataDependentExpr(it, mutableVars, postDemandVars, context)
+                    } ?: false
+                    for (branch in whenExpression.branches) {
+                        val condDynamic = subjectDynamic ||
+                            isDataDependentExpr(branch.condition, mutableVars, postDemandVars, context)
+                        reportMonadicBuilders(
+                            branch.result,
+                            seenDemand = seenDemand,
+                            mutableVars = mutableVars,
+                            postDemandVars = postDemandVars,
+                            inDynamicControlFlow = inDynamicControlFlow || condDynamic,
+                            context = context,
+                            reporter = reporter
+                        )
+                    }
+                }
+
+                override fun visitFunctionCall(functionCall: FirFunctionCall) {
+                    val fq = functionCall.calleeReference.toResolvedCallableSymbol()
+                        ?.callableId?.asSingleFqName()?.asString()
+                    if (fq in nodeBuilderFqNames) {
+                        if (seenDemand || inDynamicControlFlow) {
+                            context(context, reporter) {
+                                reporter.reportOn(
+                                    functionCall.source,
+                                    CascadeDiagnostics.MONADIC_NODE_DECLARATION_IN_CASCADE
+                                )
+                            }
+                        }
+                        // Do not descend into the lazy lambda body passed to cascadeValue { ... }
+                        return
+                    }
+                    super.visitFunctionCall(functionCall)
+                }
+            })
+        }
+
+        private fun isDataDependentExpr(
+            expr: FirElement,
+            mutableVars: Set<Name>,
+            postDemandVars: Set<Name>,
+            context: CheckerContext
+        ): Boolean {
+            var dynamic = false
+            expr.accept(object : FirVisitorVoid() {
+                override fun visitElement(element: FirElement) {
+                    if (!dynamic) element.acceptChildren(this)
+                }
+
+                override fun visitPropertyAccessExpression(propertyAccessExpression: FirPropertyAccessExpression) {
+                    val name = propertyAccessExpression.calleeReference.toResolvedCallableSymbol()?.callableId?.callableName
+                    if (name != null && (name in mutableVars || name in postDemandVars)) {
+                        dynamic = true
+                    }
+                    super.visitPropertyAccessExpression(propertyAccessExpression)
+                }
+
+                override fun visitFunctionCall(functionCall: FirFunctionCall) {
+                    if (isDemandCall(functionCall, context)) {
+                        dynamic = true
+                    }
+                    super.visitFunctionCall(functionCall)
+                }
+            })
+            return dynamic
+        }
+
+        private fun containsDemandCall(element: FirElement, context: CheckerContext): Boolean {
+            var found = false
+            element.accept(object : FirVisitorVoid() {
+                override fun visitElement(element: FirElement) {
+                    if (!found) element.acceptChildren(this)
+                }
+
+                override fun visitFunctionCall(functionCall: FirFunctionCall) {
+                    val fq = functionCall.calleeReference.toResolvedCallableSymbol()
+                        ?.callableId?.asSingleFqName()?.asString()
+                    if (fq in nodeBuilderFqNames) {
+                        // Static node/stream builder registration is NOT a demand suspension
+                        return
+                    }
+                    if (isDemandCall(functionCall, context)) {
+                        found = true
+                        return
+                    }
+                    super.visitFunctionCall(functionCall)
+                }
+            })
+            return found
+        }
+
+        private fun isDemandCall(functionCall: FirFunctionCall, context: CheckerContext): Boolean {
+            val sym = functionCall.calleeReference.toResolvedCallableSymbol() ?: return false
+            val fq = sym.callableId?.asSingleFqName()?.asString() ?: return false
+            if (fq in nodeBuilderFqNames) return false
+            if (fq in demandCallFqNames) return true
+            if (sym.callableId?.callableName?.asString() == "collect") return true
+            if (sym.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)) return true
+            return false
         }
     }
 }

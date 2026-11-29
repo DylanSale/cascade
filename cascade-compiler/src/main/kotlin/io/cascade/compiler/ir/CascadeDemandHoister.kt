@@ -571,6 +571,12 @@ internal class CascadeDemandHoister(
         return super.visitFunction(declaration)
     }
 
+    private val staticBuilderFqNames = setOf(
+        FqName("io.cascade.runtime.cascadeValue"),
+        FqName("io.cascade.runtime.cascadeStream"),
+        FqName("io.cascade.runtime.cascadeRandomAccessStream")
+    )
+
     private fun containsSuspendCall(element: IrElement): Boolean {
         var found = false
         element.accept(object : IrVisitorVoid() {
@@ -578,8 +584,14 @@ internal class CascadeDemandHoister(
                 if (!found) element.acceptChildrenVoid(this)
             }
 
+            override fun visitFunctionExpression(expression: IrFunctionExpression) {
+                // Do not descend into the lazy lambda body passed to cascadeValue { ... }
+            }
+
             override fun visitCall(expression: IrCall) {
-                if (expression.symbol.owner.isSuspend) {
+                if (expression.symbol.owner.isSuspend &&
+                    expression.symbol.owner.fqNameWhenAvailable !in staticBuilderFqNames
+                ) {
                     found = true
                     return
                 }
@@ -976,6 +988,10 @@ internal class CascadeDemandHoister(
         condition.accept(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
                 element.acceptChildrenVoid(this)
+            }
+
+            override fun visitFunctionExpression(expression: IrFunctionExpression) {
+                // Lazy node bodies passed to cascadeValue { ... } do not execute during Phase-1 registration
             }
 
             override fun visitGetValue(expression: IrGetValue) {

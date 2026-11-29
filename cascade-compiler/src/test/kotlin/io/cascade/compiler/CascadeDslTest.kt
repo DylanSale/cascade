@@ -52,12 +52,11 @@ class CascadeDslTest {
                         nodeACalls.incrementAndGet()
                         999
                     }
-                    val sum = combine(a, b) + aAgain.await()
-
                     val stream = cascadeRandomAccessStream(size = 1_000, key = "nums") { idx ->
                         streamFetches.incrementAndGet()
                         idx * 3
                     }
+                    val sum = combine(a, b) + aAgain.await()
                     val tail = stream.skip(997).collectToList()
                     sum to tail
                 }

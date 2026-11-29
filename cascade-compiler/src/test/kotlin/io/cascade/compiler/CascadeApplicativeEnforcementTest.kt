@@ -1,0 +1,233 @@
+package io.cascade.compiler
+
+import io.cascade.compiler.ir.CascadeIrVerifier
+import io.cascade.compiler.ir.LeanProg
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import java.io.File
+import kotlin.system.measureTimeMillis
+
+class CascadeApplicativeEnforcementTest {
+
+    private val leanBinary: String
+        get() = System.getProperty("cascade.lean.binary") ?: "lean"
+
+    private val leanProofDir: String
+        get() = System.getProperty("cascade.lean.proof.dir")
+            ?: File("../cascade-proof").canonicalPath
+
+    @Test
+    fun `Tier-1 local cascadeValue declarations inside @Cascade method auto-hoist in parallel and pass verifyIr`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+                import io.cascade.runtime.cascade
+                import io.cascade.runtime.cascadeValue
+                import kotlinx.coroutines.delay
+
+                object LocalCascadeValueHoist {
+                    @Cascade
+                    suspend fun computeParallel(): Int {
+                        val a = cascadeValue("a") {
+                            delay(50)
+                            15
+                        }
+                        val b = cascadeValue("b") {
+                            delay(50)
+                            27
+                        }
+                        return a.await() + b.await()
+                    }
+
+                    suspend fun run(): Int = cascade {
+                        computeParallel()
+                    }
+                }
+            """.trimIndent(),
+            fileName = "LocalCascadeValueHoist.kt",
+            verifyIr = true,
+            optInInternalApi = false
+        )
+        assertTrue(result.isSuccess, "Expected Tier-1 local cascadeValue to compile & pass verifyIr, got: ${result.errors}")
+
+        val cls = result.loadClass("test.app.LocalCascadeValueHoist")
+        val instance = cls.getField("INSTANCE").get(null)
+        val runMethod = cls.getMethod("run", kotlin.coroutines.Continuation::class.java)
+
+        runBlocking {
+            var sum = 0
+            val elapsedMs = measureTimeMillis {
+                sum = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Int> { cont ->
+                    runMethod.invoke(instance, cont)
+                }
+            }
+            assertEquals(42, sum)
+            assertTrue(elapsedMs < 90, "Local cascadeValue nodes inside @Cascade method must hoist in parallel, took ${elapsedMs}ms")
+        }
+    }
+
+    @Test
+    fun `Tier-2 input-parameterized conditional cascadeValue declaration compiles cleanly`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+                import io.cascade.runtime.cascadeValue
+
+                object Tier2StaticDecl {
+                    @Cascade
+                    suspend fun load(includeExtra: Boolean): Int {
+                        return if (includeExtra) {
+                            val extra = cascadeValue("extra") { 99 }
+                            extra.await()
+                        } else {
+                            0
+                        }
+                    }
+                }
+            """.trimIndent(),
+            fileName = "Tier2StaticDecl.kt",
+            optInInternalApi = false
+        )
+        assertTrue(result.isSuccess, "Tier-2 input-parameterized cascadeValue must compile cleanly: ${result.errors}")
+    }
+
+    @Test
+    fun `Monadic cascadeValue declared after await fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+                import io.cascade.runtime.LazyValue
+                import io.cascade.runtime.cascadeValue
+
+                object MonadicPostAwait {
+                    @Cascade
+                    suspend fun bad(first: LazyValue<Int>): Int {
+                        val v = first.await()
+                        val second = cascadeValue("dyn") { v + 1 }
+                        return second.await()
+                    }
+                }
+            """.trimIndent(),
+            fileName = "MonadicPostAwait.kt",
+            optInInternalApi = false
+        )
+        assertFalse(result.isSuccess, "Declaring cascadeValue after .await() must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
+            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `Monadic cascadeStream declared inside data-dependent branch fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+                import io.cascade.runtime.LazyValue
+                import io.cascade.runtime.cascadeStream
+                import io.cascade.runtime.collectToList
+                import io.cascade.runtime.warmStream
+
+                object MonadicDataDependentBranch {
+                    @Cascade
+                    suspend fun bad(flagNode: LazyValue<Boolean>): List<Int> {
+                        if (flagNode.await()) {
+                            val s = cascadeStream("dyn-s") { warmStream { emit -> emit(1) } }
+                            return s.collectToList()
+                        }
+                        return emptyList()
+                    }
+                }
+            """.trimIndent(),
+            fileName = "MonadicDataDependentBranch.kt",
+            optInInternalApi = false
+        )
+        assertFalse(result.isSuccess, "Declaring cascadeStream inside data-dependent branch must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
+            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `Monadic cascadeValue inside while loop fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+                import io.cascade.runtime.cascadeValue
+
+                object MonadicWhileLoop {
+                    @Cascade
+                    suspend fun bad(limit: Int): Int {
+                        var i = 0
+                        var sum = 0
+                        while (i < limit) {
+                            val n = cascadeValue("loop") { i }
+                            sum += n.await()
+                            i++
+                        }
+                        return sum
+                    }
+                }
+            """.trimIndent(),
+            fileName = "MonadicWhileLoop.kt",
+            optInInternalApi = false
+        )
+        assertFalse(result.isSuccess, "Declaring cascadeValue inside while loop must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
+            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `Lean 4 verifyIr rejects silent fallback to monadic sequential execution and post-suspend node creation`() {
+        val verifier = CascadeIrVerifier(leanBinary, leanProofDir)
+        val prog = LeanProg.AwaitNode(0)
+
+        // 1. Reject unhoisted / un-gated monadic fallback (`allDemandsAccounted = false`)
+        val monadicFallbackCert = verifier.emitCertificate(
+            fnName = "monadicFallback",
+            numVars = 0,
+            beforeProg = prog,
+            phase1 = emptyList(),
+            afterProg = prog,
+            latchGuards = emptyList(),
+            allDemandsAccounted = false
+        )
+        val ex1 = assertThrows(IllegalStateException::class.java) {
+            verifier.runLeanCheck("monadicFallback", monadicFallbackCert)
+        }
+        assertTrue(ex1.message?.contains("Lean 4 verifyIr failed") == true)
+
+        // 2. Reject dynamic node creation after suspension (`dynamicNodesAfterSuspend = [1]`)
+        val dynamicDeclCert = verifier.emitCertificate(
+            fnName = "dynamicNodeAfterSuspend",
+            numVars = 0,
+            beforeProg = prog,
+            phase1 = emptyList(),
+            afterProg = prog,
+            latchGuards = emptyList(),
+            dynamicNodesAfterSuspend = listOf(1),
+            allDemandsAccounted = true
+        )
+        val ex2 = assertThrows(IllegalStateException::class.java) {
+            verifier.runLeanCheck("dynamicNodeAfterSuspend", dynamicDeclCert)
+        }
+        assertTrue(ex2.message?.contains("Lean 4 verifyIr failed") == true)
+    }
+}

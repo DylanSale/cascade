@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrElseBranch
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
@@ -102,6 +103,11 @@ internal class CascadeIrVerifier(
     private val valueGateEarlyPrefetchFqName = FqName("io.cascade.runtime.ValueGate.triggerEarlyPrefetch")
     private val valueGateReleaseFqName = FqName("io.cascade.runtime.ValueGate.releaseUnused")
     private val sealBlueprintsFqName = FqName("io.cascade.runtime.GraphContext.sealBlueprints")
+    private val builderFqNames = setOf(
+        FqName("io.cascade.runtime.cascadeValue"),
+        FqName("io.cascade.runtime.cascadeStream"),
+        FqName("io.cascade.runtime.cascadeRandomAccessStream")
+    )
 
     private val snapshots = mutableMapOf<IrFunction, FunctionSnapshot>()
 
@@ -184,7 +190,21 @@ internal class CascadeIrVerifier(
             collectMutatedVars(stmt, snap.varIds, phase2MutatedVars)
         }
 
+        val dynamicNodesAfterSuspend = mutableListOf<Int>()
+        for (stmt in phase2Stmts) {
+            collectDynamicBuilders(stmt, dynamicNodesAfterSuspend)
+        }
+
         val afterProg = extractStmtList(phase2Stmts, snap.nodeIds, snap.varIds, condVarAliases, gateVarToNodeId)
+        val hoistedOrGatedNodes = phase1.map {
+            when (it) {
+                is LeanPrefetch.Uncond -> it.nodeId
+                is LeanPrefetch.Guarded -> it.nodeId
+            }
+        }.toSet() + gateVarToNodeId.values.toSet()
+        val awaitedInAfter = collectAwaitedNodes(afterProg)
+        val allDemandsAccounted = awaitedInAfter.all { it in hoistedOrGatedNodes }
+
         val leanSource = emitCertificate(
             fnName = snap.fnName,
             numVars = snap.varIds.size,
@@ -194,7 +214,9 @@ internal class CascadeIrVerifier(
             latchGuards = latchGuards,
             gateObligations = gateObligations,
             phase1ReadVars = phase1ReadVars.sorted(),
-            phase2MutatedVars = phase2MutatedVars.sorted()
+            phase2MutatedVars = phase2MutatedVars.sorted(),
+            dynamicNodesAfterSuspend = dynamicNodesAfterSuspend,
+            allDemandsAccounted = allDemandsAccounted
         )
         runLeanCheck(snap.fnName, leanSource)
     }
@@ -234,6 +256,28 @@ internal class CascadeIrVerifier(
     }
 
 
+
+
+    private fun collectDynamicBuilders(element: IrElement, out: MutableList<Int>) {
+        element.accept(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                element.acceptChildrenVoid(this)
+            }
+            override fun visitCall(expression: IrCall) {
+                if (expression.symbol.owner.fqNameWhenAvailable in builderFqNames) {
+                    out.add(out.size)
+                }
+                super.visitCall(expression)
+            }
+        }, null)
+    }
+
+    private fun collectAwaitedNodes(prog: LeanProg): Set<Int> = when (prog) {
+        LeanProg.Noop, LeanProg.EarlyReturn -> emptySet()
+        is LeanProg.AwaitNode -> setOf(prog.nodeId)
+        is LeanProg.Seq -> collectAwaitedNodes(prog.p1) + collectAwaitedNodes(prog.p2)
+        is LeanProg.Ite -> collectAwaitedNodes(prog.t) + collectAwaitedNodes(prog.f)
+    }
 
     private fun collectBExprVars(expr: LeanBExpr, out: MutableSet<Int>) {
         when (expr) {
@@ -357,6 +401,7 @@ internal class CascadeIrVerifier(
     ): LeanProg {
         return when (element) {
             is IrBlockBody -> extractStmtList(element.statements, nodeIds, varIds, condAliases, gateMap)
+            is IrFunctionExpression -> LeanProg.Noop
             is IrTry -> extractProg(element.tryResult, nodeIds, varIds, condAliases, gateMap)
             is IrReturn -> combineSeq(extractProg(element.value, nodeIds, varIds, condAliases, gateMap), LeanProg.EarlyReturn)
             is IrWhen -> {
@@ -472,7 +517,9 @@ internal class CascadeIrVerifier(
         latchGuards: List<LeanBExpr>,
         gateObligations: List<LeanGateProtocol> = emptyList(),
         phase1ReadVars: List<Int> = emptyList(),
-        phase2MutatedVars: List<Int> = emptyList()
+        phase2MutatedVars: List<Int> = emptyList(),
+        dynamicNodesAfterSuspend: List<Int> = emptyList(),
+        allDemandsAccounted: Boolean = true
     ): String {
         val safeName = fnName.replace(Regex("[^A-Za-z0-9_]"), "_")
         val phase1List = phase1.joinToString(", ") { it.toLean() }
@@ -492,7 +539,9 @@ internal class CascadeIrVerifier(
               latchGuards := [$latchList],
               gateObligations := [$gateList],
               phase1ReadVars := [$readVarsList],
-              phase2MutatedVars := [$mutatedVarsList]
+              phase2MutatedVars := [$mutatedVarsList],
+              dynamicNodesAfterSuspend := [${dynamicNodesAfterSuspend.joinToString(", ")}],
+              allDemandsAccounted := $allDemandsAccounted
             }
 
             theorem verify_$safeName : SemanticallyEquivalent obl_$safeName := by
