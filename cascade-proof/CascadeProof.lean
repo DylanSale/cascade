@@ -639,8 +639,11 @@ def noVarDataRace (readInPhase1 mutatedInPhase2 : List VarId) : Bool :=
 1. No dynamic node/stream declarations occur after suspension (`dynamicNodesAfterSuspend.isEmpty`).
 2. Every awaited node is statically hoisted into Phase 1 or reserved via a Tier-3 `ValueGate`
    (`allDemandsAccounted = true`), preventing silent fallback to monadic sequential execution. -/
-def isApplicative (dynamicNodesAfterSuspend : List NodeId) (allDemandsAccounted : Bool) : Bool :=
-  dynamicNodesAfterSuspend.isEmpty && allDemandsAccounted
+def isApplicative
+    (dynamicNodesAfterSuspend : List NodeId)
+    (dynamicCascadeCalls : List NodeId)
+    (allDemandsAccounted : Bool) : Bool :=
+  dynamicNodesAfterSuspend.isEmpty && dynamicCascadeCalls.isEmpty && allDemandsAccounted
 
 structure LoweringObligation where
   numVars : Nat
@@ -652,6 +655,7 @@ structure LoweringObligation where
   phase1ReadVars : List VarId := []
   phase2MutatedVars : List VarId := []
   dynamicNodesAfterSuspend : List NodeId := []
+  dynamicCascadeCalls : List NodeId := []
   allDemandsAccounted : Bool := true
   deriving Repr, DecidableEq
 
@@ -683,7 +687,7 @@ def verifyLowering (obl : LoweringObligation) : Bool :=
   obl.latchGuards.all isPositiveConj &&
   obl.gateObligations.all gateBalanced &&
   noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars &&
-  isApplicative obl.dynamicNodesAfterSuspend obl.allDemandsAccounted
+  isApplicative obl.dynamicNodesAfterSuspend obl.dynamicCascadeCalls obl.allDemandsAccounted
 
 /-- Formal semantic, concurrency, and applicative-DAG equivalence proposition for a concrete `LoweringObligation`. -/
 def SemanticallyEquivalent (obl : LoweringObligation) : Prop :=
@@ -691,7 +695,7 @@ def SemanticallyEquivalent (obl : LoweringObligation) : Prop :=
   (∀ g ∈ obl.latchGuards, isPositiveConj g = true) ∧
   (∀ gp ∈ obl.gateObligations, gateBalanced gp = true) ∧
   noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars = true ∧
-  isApplicative obl.dynamicNodesAfterSuspend obl.allDemandsAccounted = true
+  isApplicative obl.dynamicNodesAfterSuspend obl.dynamicCascadeCalls obl.allDemandsAccounted = true
 
 private theorem checkAllMasks_sound (obl : LoweringObligation) :
     ∀ n, checkAllMasks obl n = true → ∀ m, m < n → checkMask obl m = true := by

@@ -29,6 +29,9 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val MONADIC_NODE_DECLARATION_IN_CASCADE by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT
     )
+    val DYNAMIC_CASCADE_CALL_IN_TIER3 by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT
+    )
 
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
@@ -62,6 +65,10 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         map.put(
             CascadeDiagnostics.MONADIC_NODE_DECLARATION_IN_CASCADE,
             "Monadic node/stream creation is not allowed: declare cascadeValue/cascadeStream in the static Tier-1/2 header before any .await() or data-dependent branch."
+        )
+        map.put(
+            CascadeDiagnostics.DYNAMIC_CASCADE_CALL_IN_TIER3,
+            "Dynamic @Cascade calls are not allowed inside data-dependent branches or loops: keep the @Cascade call graph static (Tier 1/2) or pre-declare a LazyValue for Tier-3 ValueGate."
         )
     }
 }

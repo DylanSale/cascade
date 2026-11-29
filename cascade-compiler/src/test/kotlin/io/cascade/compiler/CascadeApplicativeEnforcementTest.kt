@@ -230,4 +230,120 @@ class CascadeApplicativeEnforcementTest {
         }
         assertTrue(ex2.message?.contains("Lean 4 verifyIr failed") == true)
     }
+
+    @Test
+    fun `Dynamic @Cascade call inside data-dependent Tier-3 branch fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+                import io.cascade.runtime.LazyValue
+
+                object DynamicTier3Call {
+                    @Cascade
+                    suspend fun childSubgraph(): Int = 42
+
+                    @Cascade
+                    suspend fun bad(flagNode: LazyValue<Boolean>): Int {
+                        val flag = flagNode.await()
+                        return if (flag) {
+                            childSubgraph()
+                        } else {
+                            0
+                        }
+                    }
+                }
+            """.trimIndent(),
+            fileName = "DynamicTier3Call.kt",
+            optInInternalApi = false
+        )
+        assertFalse(result.isSuccess, "Calling @Cascade function inside data-dependent Tier-3 branch must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Dynamic @Cascade calls are not allowed") },
+            "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `Dynamic @Cascade call inside while loop fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+
+                object DynamicLoopCall {
+                    @Cascade
+                    suspend fun childSubgraph(): Int = 1
+
+                    @Cascade
+                    suspend fun bad(limit: Int): Int {
+                        var i = 0
+                        var sum = 0
+                        while (i < limit) {
+                            sum += childSubgraph()
+                            i++
+                        }
+                        return sum
+                    }
+                }
+            """.trimIndent(),
+            fileName = "DynamicLoopCall.kt",
+            optInInternalApi = false
+        )
+        assertFalse(result.isSuccess, "Calling @Cascade function inside while loop must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Dynamic @Cascade calls are not allowed") },
+            "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `Static Tier-2 input-parameterized @Cascade call compiles cleanly`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+
+                object StaticTier2Call {
+                    @Cascade
+                    suspend fun childSubgraph(): Int = 42
+
+                    @Cascade
+                    suspend fun good(includeChild: Boolean): Int {
+                        return if (includeChild) {
+                            childSubgraph()
+                        } else {
+                            0
+                        }
+                    }
+                }
+            """.trimIndent(),
+            fileName = "StaticTier2Call.kt",
+            optInInternalApi = false
+        )
+        assertTrue(result.isSuccess, "Static Tier-2 @Cascade call must compile cleanly, got: ${result.errors}")
+    }
+
+    @Test
+    fun `Lean 4 verifyIr rejects dynamic @Cascade calls in Tier-3`() {
+        val verifier = CascadeIrVerifier(leanBinary, leanProofDir)
+        val prog = LeanProg.AwaitNode(0)
+        val cert = verifier.emitCertificate(
+            fnName = "dynamicTier3CascadeCall",
+            numVars = 0,
+            beforeProg = prog,
+            phase1 = emptyList(),
+            afterProg = prog,
+            latchGuards = emptyList(),
+            dynamicCascadeCalls = listOf(0),
+            allDemandsAccounted = true
+        )
+        val ex = assertThrows(IllegalStateException::class.java) {
+            verifier.runLeanCheck("dynamicTier3CascadeCall", cert)
+        }
+        assertTrue(ex.message?.contains("Lean 4 verifyIr failed") == true)
+    }
 }

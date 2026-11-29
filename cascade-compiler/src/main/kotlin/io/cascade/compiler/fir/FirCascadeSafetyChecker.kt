@@ -24,6 +24,7 @@ import org.jetbrains.kotlin.fir.expressions.FirTypeOperatorCall
 import org.jetbrains.kotlin.fir.expressions.FirWhenExpression
 import org.jetbrains.kotlin.fir.expressions.FirWhileLoop
 import org.jetbrains.kotlin.fir.references.toResolvedCallableSymbol
+import org.jetbrains.kotlin.fir.references.toResolvedVariableSymbol
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
@@ -251,8 +252,8 @@ internal object FirCascadeSafetyChecker {
                 }
 
                 override fun visitFunctionCall(functionCall: FirFunctionCall) {
-                    val fq = functionCall.calleeReference.toResolvedCallableSymbol()
-                        ?.callableId?.asSingleFqName()?.asString()
+                    val sym = functionCall.calleeReference.toResolvedCallableSymbol()
+                    val fq = sym?.callableId?.asSingleFqName()?.asString()
                     if (fq in nodeBuilderFqNames) {
                         if (seenDemand || inDynamicControlFlow) {
                             context(context, reporter) {
@@ -264,6 +265,18 @@ internal object FirCascadeSafetyChecker {
                         }
                         // Do not descend into the lazy lambda body passed to cascadeValue { ... }
                         return
+                    }
+                    if (inDynamicControlFlow &&
+                        sym != null &&
+                        sym.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session) &&
+                        fq !in demandCallFqNames
+                    ) {
+                        context(context, reporter) {
+                            reporter.reportOn(
+                                functionCall.source,
+                                CascadeDiagnostics.DYNAMIC_CASCADE_CALL_IN_TIER3
+                            )
+                        }
                     }
                     super.visitFunctionCall(functionCall)
                 }
@@ -283,7 +296,7 @@ internal object FirCascadeSafetyChecker {
                 }
 
                 override fun visitPropertyAccessExpression(propertyAccessExpression: FirPropertyAccessExpression) {
-                    val name = propertyAccessExpression.calleeReference.toResolvedCallableSymbol()?.callableId?.callableName
+                    val name = propertyAccessExpression.calleeReference.toResolvedVariableSymbol()?.name
                     if (name != null && (name in mutableVars || name in postDemandVars)) {
                         dynamic = true
                     }

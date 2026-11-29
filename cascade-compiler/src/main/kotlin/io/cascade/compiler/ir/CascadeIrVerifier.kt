@@ -11,6 +11,7 @@ import org.jetbrains.kotlin.ir.expressions.IrElseBranch
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrLoop
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
@@ -191,8 +192,10 @@ internal class CascadeIrVerifier(
         }
 
         val dynamicNodesAfterSuspend = mutableListOf<Int>()
+        val dynamicCascadeCalls = mutableListOf<Int>()
         for (stmt in phase2Stmts) {
             collectDynamicBuilders(stmt, dynamicNodesAfterSuspend)
+            collectDynamicCascadeCalls(stmt, dynamicCascadeCalls)
         }
 
         val afterProg = extractStmtList(phase2Stmts, snap.nodeIds, snap.varIds, condVarAliases, gateVarToNodeId)
@@ -216,6 +219,7 @@ internal class CascadeIrVerifier(
             phase1ReadVars = phase1ReadVars.sorted(),
             phase2MutatedVars = phase2MutatedVars.sorted(),
             dynamicNodesAfterSuspend = dynamicNodesAfterSuspend,
+            dynamicCascadeCalls = dynamicCascadeCalls,
             allDemandsAccounted = allDemandsAccounted
         )
         runLeanCheck(snap.fnName, leanSource)
@@ -257,6 +261,37 @@ internal class CascadeIrVerifier(
 
 
 
+
+
+    private val allowedRuntimeDemands = setOf(
+        FqName("io.cascade.runtime.collectToList"),
+        FqName("io.cascade.runtime.awaitAll")
+    )
+
+    private fun collectDynamicCascadeCalls(element: IrElement, out: MutableList<Int>) {
+        var dynamicDepth = 0
+        element.accept(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                element.acceptChildrenVoid(this)
+            }
+            override fun visitFunctionExpression(expression: IrFunctionExpression) {}
+            override fun visitLoop(loop: IrLoop) {
+                dynamicDepth++
+                try { super.visitLoop(loop) } finally { dynamicDepth-- }
+            }
+            override fun visitCall(expression: IrCall) {
+                val owner = expression.symbol.owner
+                if (dynamicDepth > 0 &&
+                    owner.hasAnnotation(cascadeFqName) &&
+                    owner.fqNameWhenAvailable !in builderFqNames &&
+                    owner.fqNameWhenAvailable !in allowedRuntimeDemands
+                ) {
+                    out.add(out.size)
+                }
+                super.visitCall(expression)
+            }
+        }, null)
+    }
 
     private fun collectDynamicBuilders(element: IrElement, out: MutableList<Int>) {
         element.accept(object : IrVisitorVoid() {
@@ -519,6 +554,7 @@ internal class CascadeIrVerifier(
         phase1ReadVars: List<Int> = emptyList(),
         phase2MutatedVars: List<Int> = emptyList(),
         dynamicNodesAfterSuspend: List<Int> = emptyList(),
+        dynamicCascadeCalls: List<Int> = emptyList(),
         allDemandsAccounted: Boolean = true
     ): String {
         val safeName = fnName.replace(Regex("[^A-Za-z0-9_]"), "_")
@@ -541,6 +577,7 @@ internal class CascadeIrVerifier(
               phase1ReadVars := [$readVarsList],
               phase2MutatedVars := [$mutatedVarsList],
               dynamicNodesAfterSuspend := [${dynamicNodesAfterSuspend.joinToString(", ")}],
+              dynamicCascadeCalls := [${dynamicCascadeCalls.joinToString(", ")}],
               allDemandsAccounted := $allDemandsAccounted
             }
 
