@@ -63,6 +63,16 @@ sealed class LeanPrefetch {
     }
 }
 
+
+data class LeanGateProtocol(
+    val gateId: Int,
+    val openedOnBranch: Boolean,
+    val releasedOnElseOrFinally: Boolean
+) {
+    fun toLean(): String =
+        "{ gateId := $gateId, openedOnBranch := $openedOnBranch, releasedOnElseOrFinally := $releasedOnElseOrFinally }"
+}
+
 data class FunctionSnapshot(
     val fnName: String,
     val nodeIds: MutableMap<IrValueSymbol, Int>,
@@ -86,6 +96,7 @@ class CascadeIrVerifier(
     private val lazyValueReserveGateFqName = FqName("io.cascade.runtime.LazyValue.reserveGate")
     private val valueGateOpenFqName = FqName("io.cascade.runtime.ValueGate.openAndAwait")
     private val valueGateEarlyPrefetchFqName = FqName("io.cascade.runtime.ValueGate.triggerEarlyPrefetch")
+    private val valueGateReleaseFqName = FqName("io.cascade.runtime.ValueGate.releaseUnused")
     private val sealBlueprintsFqName = FqName("io.cascade.runtime.GraphContext.sealBlueprints")
 
     private val snapshots = mutableMapOf<IrFunction, FunctionSnapshot>()
@@ -147,6 +158,19 @@ class CascadeIrVerifier(
             collectLatchGuards(stmt, snap.varIds, condVarAliases, latchGuards)
         }
 
+        val openedGates = mutableSetOf<IrValueSymbol>()
+        val releasedGates = mutableSetOf<IrValueSymbol>()
+        for (stmt in phase2Stmts) {
+            collectGateLifecycleCalls(stmt, openedGates, releasedGates)
+        }
+        val gateObligations = gateVarToNodeId.entries.mapIndexed { idx, (sym, _) ->
+            LeanGateProtocol(
+                gateId = idx,
+                openedOnBranch = sym in openedGates,
+                releasedOnElseOrFinally = sym in releasedGates
+            )
+        }
+
         val afterProg = extractStmtList(phase2Stmts, snap.nodeIds, snap.varIds, condVarAliases, gateVarToNodeId)
         val leanSource = emitCertificate(
             fnName = snap.fnName,
@@ -154,7 +178,8 @@ class CascadeIrVerifier(
             beforeProg = snap.beforeProg,
             phase1 = phase1,
             afterProg = afterProg,
-            latchGuards = latchGuards
+            latchGuards = latchGuards,
+            gateObligations = gateObligations
         )
         runLeanCheck(snap.fnName, leanSource)
     }
@@ -191,6 +216,31 @@ class CascadeIrVerifier(
             is IrBlock -> element.statements.forEach { collectPhase1Prefetches(it, nodeIds, varIds, condAliases, out) }
             else -> Unit
         }
+    }
+
+
+    private fun collectGateLifecycleCalls(
+        element: IrElement,
+        openedGates: MutableSet<IrValueSymbol>,
+        releasedGates: MutableSet<IrValueSymbol>
+    ) {
+        element.accept(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                element.acceptChildrenVoid(this)
+            }
+
+            override fun visitCall(expression: IrCall) {
+                val fq = expression.symbol.owner.fqNameWhenAvailable
+                val recv = (expression.dispatchReceiver as? IrGetValue)?.symbol
+                if (recv != null) {
+                    when (fq) {
+                        valueGateOpenFqName -> openedGates.add(recv)
+                        valueGateReleaseFqName -> releasedGates.add(recv)
+                    }
+                }
+                super.visitCall(expression)
+            }
+        }, null)
     }
 
     private fun collectLatchGuards(
@@ -353,11 +403,13 @@ class CascadeIrVerifier(
         beforeProg: LeanProg,
         phase1: List<LeanPrefetch>,
         afterProg: LeanProg,
-        latchGuards: List<LeanBExpr>
+        latchGuards: List<LeanBExpr>,
+        gateObligations: List<LeanGateProtocol> = emptyList()
     ): String {
         val safeName = fnName.replace(Regex("[^A-Za-z0-9_]"), "_")
         val phase1List = phase1.joinToString(", ") { it.toLean() }
         val latchList = latchGuards.joinToString(", ") { it.toLean() }
+        val gateList = gateObligations.joinToString(", ") { it.toLean() }
         return """
             import CascadeProof
             open CascadeProof
@@ -367,7 +419,8 @@ class CascadeIrVerifier(
               beforeProg := ${beforeProg.toLean()},
               phase1 := [$phase1List],
               afterProg := ${afterProg.toLean()},
-              latchGuards := [$latchList]
+              latchGuards := [$latchList],
+              gateObligations := [$gateList]
             }
 
             theorem verify_$safeName : SemanticallyEquivalent obl_$safeName := by

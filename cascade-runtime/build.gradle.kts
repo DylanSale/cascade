@@ -18,6 +18,7 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.kotest.property)
+    testImplementation(libs.lincheck)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 

@@ -2,6 +2,7 @@ package io.cascade.compiler
 
 import io.cascade.compiler.ir.CascadeIrVerifier
 import io.cascade.compiler.ir.LeanBExpr
+import io.cascade.compiler.ir.LeanGateProtocol
 import io.cascade.compiler.ir.LeanPrefetch
 import io.cascade.compiler.ir.LeanProg
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -187,6 +188,31 @@ class CascadeLeanVerifyIrTest {
         assertTrue(
             ex.message?.contains("Lean 4 verifyIr failed") == true,
             "Expected Lean 4 rejection message, got: ${ex.message}"
+        )
+    }
+
+    @Test
+    fun `verifyIr rejects leaked ValueGate missing releaseUnused path`() {
+        val verifier = CascadeIrVerifier(leanBinary, leanProofDir)
+        val prog = LeanProg.AwaitNode(0)
+        val buggyCertificate = verifier.emitCertificate(
+            fnName = "buggyLeakedGate",
+            numVars = 1,
+            beforeProg = prog,
+            phase1 = emptyList(),
+            afterProg = prog,
+            latchGuards = emptyList(),
+            gateObligations = listOf(
+                LeanGateProtocol(gateId = 0, openedOnBranch = true, releasedOnElseOrFinally = false)
+            )
+        )
+
+        val ex = assertThrows(IllegalStateException::class.java) {
+            verifier.runLeanCheck("buggyLeakedGate", buggyCertificate)
+        }
+        assertTrue(
+            ex.message?.contains("Lean 4 verifyIr failed") == true,
+            "Expected Lean 4 rejection for leaked ValueGate, got: ${ex.message}"
         )
     }
 }

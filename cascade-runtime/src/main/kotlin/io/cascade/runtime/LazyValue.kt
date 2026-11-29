@@ -4,7 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Lazy, memoized single-value node in the Cascade DAG.
@@ -108,29 +108,38 @@ internal class LazyValueImpl<T>(
     }
 }
 
+/**
+ * Atomic lifecycle states of a [ValueGate], matching `GateState` in `CascadeProof.lean` 1-to-1.
+ */
+private enum class GateState {
+    RESERVED,
+    OPENED,
+    RELEASED
+}
+
 internal class ValueGateImpl<T>(
     private val node: LazyValueImpl<T>,
     private val context: GraphContext,
     private val tickets: List<StreamTicket<*>>
 ) : ValueGate<T> {
 
-    private val released = AtomicBoolean(false)
-    private val opened = AtomicBoolean(false)
+    private val state = AtomicReference(GateState.RESERVED)
 
     override fun triggerEarlyPrefetch() {
-        if (!released.get()) {
-            opened.set(true)
+        if (state.compareAndSet(GateState.RESERVED, GateState.OPENED) || state.get() == GateState.OPENED) {
             node.prefetch(context)
         }
     }
 
     override suspend fun openAndAwait(): T {
-        opened.set(true)
+        if (!state.compareAndSet(GateState.RESERVED, GateState.OPENED) && state.get() != GateState.OPENED) {
+            throw IllegalStateException("Cannot open a ValueGate that has already been released")
+        }
         return node.prefetch(context).await()
     }
 
     override suspend fun releaseUnused() {
-        if (!opened.get() && released.compareAndSet(false, true)) {
+        if (state.compareAndSet(GateState.RESERVED, GateState.RELEASED)) {
             for (ticket in tickets) {
                 ticket.release()
             }

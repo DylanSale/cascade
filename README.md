@@ -10,7 +10,8 @@ Standalone Kotlin K2 compiler plugin and coroutine runtime that transforms seque
 - **Kotlinx Coroutines**: `1.11.0`
 - **JUnit Jupiter**: `6.1.3`
 - **Kotest Property**: `6.2.7`
-- **Lean**: `4.36.0` (formal verification & `verifyIr` translation validation)
+- **Lean**: `4.36.0` (formal verification, concurrency soundness & `verifyIr` translation validation)
+- **Lincheck**: `3.7` (JVM interleaving model checking on JUnit 6 + JVM 25)
 
 ## Modules
 
