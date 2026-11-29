@@ -123,7 +123,7 @@ class CascadeApplicativeEnforcementTest {
         )
         assertFalse(result.isSuccess, "Declaring cascadeValue after .await() must fail compilation")
         assertTrue(
-            result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
+            result.errors.any { it.message.contains("must be defined at the top of the function or have no dependencies on dynamic values") },
             "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}",
         )
     }
@@ -142,9 +142,10 @@ class CascadeApplicativeEnforcementTest {
 
                 object MonadicDataDependentBranch {
                     @Cascade
-                    suspend fun bad(flagNode: LazyValue<Boolean>): List<Int> {
-                        if (flagNode.await()) {
-                            val s = cascadeStream("dyn-s") { warmStream { emit -> emit(1) } }
+                    suspend fun bad(flagNode: LazyValue<Boolean>): List<Boolean> {
+                        val flag = flagNode.await()
+                        if (flag) {
+                            val s = cascadeStream("dyn-s") { warmStream { emit -> emit(flag) } }
                             return s.collectToList()
                         }
                         return emptyList()
@@ -156,7 +157,7 @@ class CascadeApplicativeEnforcementTest {
         )
         assertFalse(result.isSuccess, "Declaring cascadeStream inside data-dependent branch must fail compilation")
         assertTrue(
-            result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
+            result.errors.any { it.message.contains("must be defined at the top of the function or have no dependencies on dynamic values") },
             "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}",
         )
     }
@@ -189,7 +190,7 @@ class CascadeApplicativeEnforcementTest {
         )
         assertFalse(result.isSuccess, "Declaring cascadeValue inside while loop must fail compilation")
         assertTrue(
-            result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
+            result.errors.any { it.message.contains("must be defined at the top of the function or have no dependencies on dynamic values") },
             "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}",
         )
     }
@@ -260,7 +261,7 @@ class CascadeApplicativeEnforcementTest {
         )
         assertFalse(result.isSuccess, "Calling @Cascade function inside data-dependent Tier-3 branch must fail compilation")
         assertTrue(
-            result.errors.any { it.message.contains("Dynamic @Cascade calls are not allowed") },
+            result.errors.any { it.message.contains("@Cascade functions cannot be called inside data-dependent branches or loops") },
             "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}",
         )
     }
@@ -294,7 +295,7 @@ class CascadeApplicativeEnforcementTest {
         )
         assertFalse(result.isSuccess, "Calling @Cascade function inside while loop must fail compilation")
         assertTrue(
-            result.errors.any { it.message.contains("Dynamic @Cascade calls are not allowed") },
+            result.errors.any { it.message.contains("@Cascade functions cannot be called inside data-dependent branches or loops") },
             "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}",
         )
     }
@@ -376,7 +377,7 @@ class CascadeApplicativeEnforcementTest {
         )
         assertFalse(result.isSuccess, "Dynamic @Cascade call in else branch of data-dependent if must fail compilation")
         assertTrue(
-            result.errors.any { it.message.contains("Dynamic @Cascade calls are not allowed") },
+            result.errors.any { it.message.contains("@Cascade functions cannot be called inside data-dependent branches or loops") },
             "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}",
         )
     }
@@ -425,6 +426,61 @@ class CascadeApplicativeEnforcementTest {
             }
             assertEquals(42, sum)
             assertTrue(elapsedMs < 90, "Tier-2 b.await() inside cascade lambda should overlap with a.await(), took ${elapsedMs}ms")
+        }
+    }
+
+    @Test
+    fun `Data-independent cascadeValue declared after await hoists to Phase 1, runs in parallel, and passes verifyIr`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+                import io.cascade.runtime.LazyValue
+                import io.cascade.runtime.cascade
+                import io.cascade.runtime.cascadeValue
+                import kotlinx.coroutines.delay
+
+                object IndependentPostAwaitHoist {
+                    @Cascade
+                    suspend fun compute(first: LazyValue<Int>, offset: Int): Int {
+                        val v = first.await()
+                        // Declared syntactically AFTER first.await(), but only depends on immutable `offset`!
+                        val second = cascadeValue("second") {
+                            delay(50)
+                            offset + 27
+                        }
+                        return v + second.await()
+                    }
+
+                    suspend fun run(): Int = cascade {
+                        val first = cascadeValue("first") {
+                            delay(50)
+                            10
+                        }
+                        compute(first, 5)
+                    }
+                }
+            """.trimIndent(),
+            fileName = "IndependentPostAwaitHoist.kt",
+            verifyIr = true,
+            optInInternalApi = false,
+        )
+        assertTrue(result.isSuccess, "Data-independent post-await cascadeValue must hoist & pass verifyIr, got: ${result.errors}")
+
+        val cls = result.loadClass("test.app.IndependentPostAwaitHoist")
+        val instance = cls.getField("INSTANCE").get(null)
+        val runMethod = cls.getMethod("run", kotlin.coroutines.Continuation::class.java)
+
+        runBlocking {
+            var sum = 0
+            val elapsedMs = measureTimeMillis {
+                sum = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Int> { cont ->
+                    runMethod.invoke(instance, cont)
+                }
+            }
+            assertEquals(42, sum)
+            assertTrue(elapsedMs < 90, "Hoisted post-await cascadeValue (50ms) must overlap with first (50ms), took ${elapsedMs}ms")
         }
     }
 }

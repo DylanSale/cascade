@@ -64,11 +64,11 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         )
         map.put(
             CascadeDiagnostics.MONADIC_NODE_DECLARATION_IN_CASCADE,
-            "Monadic node/stream creation is not allowed: declare cascadeValue/cascadeStream in the static Tier-1/2 header before any .await() or data-dependent branch.",
+            "cascadeValue/cascadeStream nodes must be defined at the top of the function or have no dependencies on dynamic values (such as mutable vars or results of .await()).",
         )
         map.put(
             CascadeDiagnostics.DYNAMIC_CASCADE_CALL_IN_TIER3,
-            "Dynamic @Cascade calls are not allowed inside data-dependent branches or loops: keep the @Cascade call graph static (Tier 1/2) or pre-declare a LazyValue for Tier-3 ValueGate.",
+            "@Cascade functions cannot be called inside data-dependent branches or loops: move the call to the top level or an input-only branch, or pre-declare a LazyValue with cascadeValue() and await it in the branch.",
         )
     }
 }

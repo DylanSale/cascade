@@ -389,6 +389,27 @@ internal class CascadeDemandHoister(
             }
         }
 
+        // Hoist any data-independent `val x = cascadeValue/cascadeStream(...)` declared later in the block
+        // up into the Phase-1 static header so its `.await()` can prefetch in parallel.
+        var scanIdx = phase1InsertIndex
+        while (scanIdx < body.statements.size) {
+            val stmt = body.statements[scanIdx]
+            val init = (stmt as? IrVariable)?.takeIf { !it.isVar }?.initializer as? IrCall
+            if (stmt is IrVariable &&
+                init != null &&
+                init.symbol.owner.fqNameWhenAvailable in staticBuilderFqNames &&
+                isIndependentBuilderCall(init, immutableSymbols)
+            ) {
+                body.statements.removeAt(scanIdx)
+                body.statements.add(phase1InsertIndex, stmt)
+                immutableSymbols.add(stmt.symbol)
+                phase1InsertIndex++
+                scanIdx++
+            } else {
+                scanIdx++
+            }
+        }
+
         val demands = mutableListOf<DiscoveredDemand>()
         val streamCollects = mutableListOf<DiscoveredStreamCollect>()
 
@@ -625,6 +646,39 @@ internal class CascadeDemandHoister(
         }
 
         return super.visitFunction(declaration)
+    }
+
+    private fun isIndependentBuilderCall(call: IrCall, immutableSymbols: Set<IrValueSymbol>): Boolean {
+        val localDeclared = mutableSetOf<IrValueSymbol>()
+        var independent = true
+        call.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    if (independent) element.acceptChildrenVoid(this)
+                }
+
+                override fun visitFunction(declaration: IrFunction) {
+                    declaration.parameters.forEach { localDeclared.add(it.symbol) }
+                    super.visitFunction(declaration)
+                }
+
+                override fun visitVariable(declaration: IrVariable) {
+                    localDeclared.add(declaration.symbol)
+                    super.visitVariable(declaration)
+                }
+
+                override fun visitGetValue(expression: IrGetValue) {
+                    val sym = expression.symbol
+                    if (sym in localDeclared) return
+                    val owner = sym.owner
+                    if ((owner is IrVariable && owner.isVar) || sym !in immutableSymbols) {
+                        independent = false
+                    }
+                }
+            },
+            null,
+        )
+        return independent
     }
 
     private val staticBuilderFqNames = setOf(

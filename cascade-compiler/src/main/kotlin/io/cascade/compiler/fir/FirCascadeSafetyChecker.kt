@@ -185,6 +185,7 @@ internal object FirCascadeSafetyChecker {
                     mutableVars = mutableVars,
                     postDemandVars = postDemandVars,
                     inDynamicControlFlow = false,
+                    inLoop = false,
                     context = context,
                     reporter = reporter,
                 )
@@ -205,6 +206,7 @@ internal object FirCascadeSafetyChecker {
             mutableVars: Set<FirVariableSymbol<*>>,
             postDemandVars: Set<FirVariableSymbol<*>>,
             inDynamicControlFlow: Boolean,
+            inLoop: Boolean,
             context: CheckerContext,
             reporter: DiagnosticReporter,
         ) {
@@ -220,6 +222,7 @@ internal object FirCascadeSafetyChecker {
                         mutableVars = mutableVars,
                         postDemandVars = postDemandVars,
                         inDynamicControlFlow = true,
+                        inLoop = true,
                         context = context,
                         reporter = reporter,
                     )
@@ -232,6 +235,7 @@ internal object FirCascadeSafetyChecker {
                         mutableVars = mutableVars,
                         postDemandVars = postDemandVars,
                         inDynamicControlFlow = true,
+                        inLoop = true,
                         context = context,
                         reporter = reporter,
                     )
@@ -254,6 +258,7 @@ internal object FirCascadeSafetyChecker {
                             mutableVars = mutableVars,
                             postDemandVars = postDemandVars,
                             inDynamicControlFlow = inDynamicControlFlow || condDynamic,
+                            inLoop = inLoop,
                             context = context,
                             reporter = reporter,
                         )
@@ -264,7 +269,13 @@ internal object FirCascadeSafetyChecker {
                     val sym = functionCall.calleeReference.toResolvedCallableSymbol()
                     val fq = sym?.callableId?.asSingleFqName()?.asString()
                     if (fq in nodeBuilderFqNames) {
-                        if (seenDemand || inDynamicControlFlow) {
+                        val capturesDynamic = isDataDependentExpr(
+                            functionCall,
+                            mutableVars,
+                            postDemandVars,
+                            context,
+                        )
+                        if (inLoop || ((seenDemand || inDynamicControlFlow) && capturesDynamic)) {
                             context(context, reporter) {
                                 reporter.reportOn(
                                     functionCall.source,
