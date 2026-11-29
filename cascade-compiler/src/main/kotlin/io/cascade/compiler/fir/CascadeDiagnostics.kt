@@ -32,6 +32,9 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val DYNAMIC_CASCADE_CALL_IN_TIER3 by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT,
     )
+    val RECURSIVE_CASCADE_CALL by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
 
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
@@ -69,6 +72,10 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         map.put(
             CascadeDiagnostics.DYNAMIC_CASCADE_CALL_IN_TIER3,
             "@Cascade functions cannot be called inside data-dependent branches or loops: move the call to the top level or an input-only branch, or pre-declare a LazyValue with cascadeValue() and await it in the branch.",
+        )
+        map.put(
+            CascadeDiagnostics.RECURSIVE_CASCADE_CALL,
+            "Recursive or mutually recursive @Cascade calls are not allowed: Cascade requires a finite acyclic call graph.",
         )
     }
 }

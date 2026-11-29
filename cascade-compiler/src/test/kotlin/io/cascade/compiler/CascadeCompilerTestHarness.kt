@@ -52,11 +52,13 @@ object CascadeCompilerTestHarness {
         leanProofDir: String? = System.getProperty("cascade.lean.proof.dir"),
         optInInternalApi: Boolean = true,
         extraClasspath: List<String> = emptyList(),
+        extraSources: Map<String, String> = emptyMap(),
     ): CompilationResult {
         val tempDir = Files.createTempDirectory("cascade-compiler-test").toFile()
         val srcDir = File(tempDir, "src").apply { mkdirs() }
         val outDir = File(tempDir, "out").apply { mkdirs() }
         val srcFile = File(srcDir, fileName).apply { writeText(sourceCode) }
+        val extraFiles = extraSources.map { (name, code) -> File(srcDir, name).apply { writeText(code) } }
 
         val collected = mutableListOf<CompilationMessage>()
         val collector = object : MessageCollector {
@@ -79,7 +81,7 @@ object CascadeCompilerTestHarness {
             ?: File(CascadePluginRegistrar::class.java.protectionDomain.codeSource.location.toURI()).absolutePath
 
         val args = K2JVMCompilerArguments().apply {
-            freeArgs = listOf(srcFile.absolutePath)
+            freeArgs = listOf(srcFile.absolutePath) + extraFiles.map { it.absolutePath }
             destination = outDir.absolutePath
             classpath = (extraClasspath + System.getProperty("java.class.path")).joinToString(File.pathSeparator)
             noStdlib = true

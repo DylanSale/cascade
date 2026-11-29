@@ -5,10 +5,12 @@ import org.jetbrains.kotlin.diagnostics.reportOn
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
 import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
+import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirFileChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirNamedFunctionChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirBlockChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
+import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
 import org.jetbrains.kotlin.fir.declarations.FirProperty
@@ -26,6 +28,7 @@ import org.jetbrains.kotlin.fir.expressions.FirWhenExpression
 import org.jetbrains.kotlin.fir.expressions.FirWhileLoop
 import org.jetbrains.kotlin.fir.references.toResolvedCallableSymbol
 import org.jetbrains.kotlin.fir.references.toResolvedVariableSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirVariableSymbol
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneType
@@ -365,6 +368,80 @@ internal object FirCascadeSafetyChecker {
             if (sym.callableId?.callableName?.asString() == "collect") return true
             if (sym.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)) return true
             return false
+        }
+    }
+
+    /**
+     * Detects direct (`f -> f`) and same-file mutual (`f -> g -> f`) recursion among
+     * `@Cascade` functions via 3-color DFS over the file's call graph.
+     */
+    object FileChecker : FirFileChecker(MppCheckerKind.Common) {
+        context(context: CheckerContext, reporter: DiagnosticReporter)
+        override fun check(declaration: FirFile) {
+            val cascadeFns = mutableMapOf<FirNamedFunctionSymbol, FirNamedFunction>()
+            declaration.accept(object : FirVisitorVoid() {
+                override fun visitElement(element: FirElement) {
+                    element.acceptChildren(this)
+                }
+
+                override fun visitNamedFunction(namedFunction: FirNamedFunction) {
+                    if (namedFunction.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)) {
+                        cascadeFns[namedFunction.symbol] = namedFunction
+                    }
+                    super.visitNamedFunction(namedFunction)
+                }
+            })
+            if (cascadeFns.isEmpty()) return
+
+            // Build adjacency list: caller -> list of (callee, callExpression)
+            val edges = mutableMapOf<FirNamedFunctionSymbol, MutableList<Pair<FirNamedFunctionSymbol, FirFunctionCall>>>()
+            for ((callerSym, callerFn) in cascadeFns) {
+                val out = mutableListOf<Pair<FirNamedFunctionSymbol, FirFunctionCall>>()
+                callerFn.body?.accept(object : FirVisitorVoid() {
+                    override fun visitElement(element: FirElement) {
+                        element.acceptChildren(this)
+                    }
+
+                    override fun visitNamedFunction(namedFunction: FirNamedFunction) {
+                        // Local named functions are checked separately if annotated
+                    }
+
+                    override fun visitFunctionCall(functionCall: FirFunctionCall) {
+                        val callee = functionCall.calleeReference.toResolvedCallableSymbol() as? FirNamedFunctionSymbol
+                        if (callee != null && callee in cascadeFns) {
+                            out.add(callee to functionCall)
+                        }
+                        super.visitFunctionCall(functionCall)
+                    }
+                })
+                edges[callerSym] = out
+            }
+
+            // 3-color DFS: 0 = unvisited, 1 = visiting (on stack), 2 = done
+            val color = mutableMapOf<FirNamedFunctionSymbol, Int>()
+            val reportedCalls = mutableSetOf<FirFunctionCall>()
+
+            fun dfs(node: FirNamedFunctionSymbol) {
+                color[node] = 1
+                for ((callee, callExpr) in edges[node].orEmpty()) {
+                    when (color[callee] ?: 0) {
+                        1 -> {
+                            if (reportedCalls.add(callExpr)) {
+                                reporter.reportOn(callExpr.source, CascadeDiagnostics.RECURSIVE_CASCADE_CALL)
+                            }
+                        }
+
+                        0 -> dfs(callee)
+                    }
+                }
+                color[node] = 2
+            }
+
+            for (fnSym in cascadeFns.keys) {
+                if ((color[fnSym] ?: 0) == 0) {
+                    dfs(fnSym)
+                }
+            }
         }
     }
 }

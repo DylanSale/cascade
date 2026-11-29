@@ -642,8 +642,12 @@ def noVarDataRace (readInPhase1 mutatedInPhase2 : List VarId) : Bool :=
 def isApplicative
     (dynamicNodesAfterSuspend : List NodeId)
     (dynamicCascadeCalls : List NodeId)
-    (allDemandsAccounted : Bool) : Bool :=
-  dynamicNodesAfterSuspend.isEmpty && dynamicCascadeCalls.isEmpty && allDemandsAccounted
+    (allDemandsAccounted : Bool)
+    (acyclicCallGraph : Bool) : Bool :=
+  dynamicNodesAfterSuspend.isEmpty &&
+  dynamicCascadeCalls.isEmpty &&
+  allDemandsAccounted &&
+  acyclicCallGraph
 
 structure LoweringObligation where
   numVars : Nat
@@ -657,6 +661,7 @@ structure LoweringObligation where
   dynamicNodesAfterSuspend : List NodeId := []
   dynamicCascadeCalls : List NodeId := []
   allDemandsAccounted : Bool := true
+  acyclicCallGraph : Bool := true
   deriving Repr, DecidableEq
 
 /-- Decode a bitmask `mask : Nat` into a boolean environment `VarId → Bool`. -/
@@ -687,7 +692,7 @@ def verifyLowering (obl : LoweringObligation) : Bool :=
   obl.latchGuards.all isPositiveConj &&
   obl.gateObligations.all gateBalanced &&
   noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars &&
-  isApplicative obl.dynamicNodesAfterSuspend obl.dynamicCascadeCalls obl.allDemandsAccounted
+  isApplicative obl.dynamicNodesAfterSuspend obl.dynamicCascadeCalls obl.allDemandsAccounted obl.acyclicCallGraph
 
 /-- Formal semantic, concurrency, and applicative-DAG equivalence proposition for a concrete `LoweringObligation`. -/
 def SemanticallyEquivalent (obl : LoweringObligation) : Prop :=
@@ -695,7 +700,7 @@ def SemanticallyEquivalent (obl : LoweringObligation) : Prop :=
   (∀ g ∈ obl.latchGuards, isPositiveConj g = true) ∧
   (∀ gp ∈ obl.gateObligations, gateBalanced gp = true) ∧
   noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars = true ∧
-  isApplicative obl.dynamicNodesAfterSuspend obl.dynamicCascadeCalls obl.allDemandsAccounted = true
+  isApplicative obl.dynamicNodesAfterSuspend obl.dynamicCascadeCalls obl.allDemandsAccounted obl.acyclicCallGraph = true
 
 private theorem checkAllMasks_sound (obl : LoweringObligation) :
     ∀ n, checkAllMasks obl n = true → ∀ m, m < n → checkMask obl m = true := by

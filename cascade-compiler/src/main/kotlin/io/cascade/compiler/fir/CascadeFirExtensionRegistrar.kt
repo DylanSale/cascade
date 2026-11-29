@@ -2,6 +2,7 @@ package io.cascade.compiler.fir
 
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.DeclarationCheckers
+import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirFileChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirNamedFunctionChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.ExpressionCheckers
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirBlockChecker
@@ -33,6 +34,9 @@ internal class CascadeFirCheckersExtension(session: FirSession) : FirAdditionalC
     override val declarationCheckers: DeclarationCheckers = object : DeclarationCheckers() {
         override val namedFunctionCheckers: Set<FirNamedFunctionChecker> = setOf(
             FirCascadeSafetyChecker.FunctionChecker,
+        )
+        override val fileCheckers: Set<FirFileChecker> = setOf(
+            FirCascadeSafetyChecker.FileChecker,
         )
     }
 }

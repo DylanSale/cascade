@@ -598,4 +598,141 @@ class CascadeApplicativeEnforcementTest {
             "Expected node dependency error, got: ${badInStream.errors}",
         )
     }
+
+    @Test
+    fun `Direct recursive @Cascade function fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.rec
+
+                import io.cascade.runtime.Cascade
+
+                object DirectRec {
+                    @Cascade
+                    suspend fun fact(n: Int): Int {
+                        if (n <= 1) return 1
+                        return n * fact(n - 1)
+                    }
+                }
+            """.trimIndent(),
+            fileName = "DirectRec.kt",
+            optInInternalApi = false,
+        )
+        assertFalse(result.isSuccess, "Direct recursive @Cascade call must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Recursive or mutually recursive @Cascade calls are not allowed") },
+            "Expected RECURSIVE_CASCADE_CALL error, got: ${result.errors}",
+        )
+    }
+
+    @Test
+    fun `Mutually recursive @Cascade functions in same file fail compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.rec
+
+                import io.cascade.runtime.Cascade
+
+                object MutualRec {
+                    @Cascade
+                    suspend fun a(n: Int): Int = if (n <= 0) 0 else b(n - 1)
+
+                    @Cascade
+                    suspend fun b(n: Int): Int = if (n <= 0) 1 else c(n - 1)
+
+                    @Cascade
+                    suspend fun c(n: Int): Int = if (n <= 0) 2 else a(n - 1)
+                }
+            """.trimIndent(),
+            fileName = "MutualRec.kt",
+            optInInternalApi = false,
+        )
+        assertFalse(result.isSuccess, "Mutually recursive @Cascade calls must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Recursive or mutually recursive @Cascade calls are not allowed") },
+            "Expected RECURSIVE_CASCADE_CALL error, got: ${result.errors}",
+        )
+    }
+
+    @Test
+    fun `Cross-file mutually recursive @Cascade functions fail compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.rec
+
+                import io.cascade.runtime.Cascade
+
+                object FileAlpha {
+                    @Cascade
+                    suspend fun alpha(n: Int): Int = if (n <= 0) 0 else FileBeta.beta(n - 1)
+                }
+            """.trimIndent(),
+            fileName = "FileAlpha.kt",
+            optInInternalApi = false,
+            extraSources = mapOf(
+                "FileBeta.kt" to """
+                    package test.rec
+
+                    import io.cascade.runtime.Cascade
+
+                    object FileBeta {
+                        @Cascade
+                        suspend fun beta(n: Int): Int = if (n <= 0) 1 else FileAlpha.alpha(n - 1)
+                    }
+                """.trimIndent(),
+            ),
+        )
+        assertFalse(result.isSuccess, "Cross-file mutually recursive @Cascade calls must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Recursive or mutually recursive @Cascade calls are not allowed") },
+            "Expected cross-file cycle error, got: ${result.errors}",
+        )
+    }
+
+    @Test
+    fun `Acyclic diamond @Cascade call graph compiles cleanly`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.rec
+
+                import io.cascade.runtime.Cascade
+
+                object AcyclicDiamond {
+                    @Cascade
+                    suspend fun sharedLeaf(): Int = 10
+
+                    @Cascade
+                    suspend fun left(): Int = sharedLeaf() + 1
+
+                    @Cascade
+                    suspend fun right(): Int = sharedLeaf() + 2
+
+                    @Cascade
+                    suspend fun root(): Int = left() + right()
+                }
+            """.trimIndent(),
+            fileName = "AcyclicDiamond.kt",
+            optInInternalApi = false,
+        )
+        assertTrue(result.isSuccess, "Acyclic diamond DAG must NOT be flagged as recursive: ${result.errors}")
+    }
+
+    @Test
+    fun `Lean 4 verifyIr rejects cyclic @Cascade call graph`() {
+        val verifier = CascadeIrVerifier(leanBinary, leanProofDir)
+        val prog = LeanProg.AwaitNode(0)
+        val cert = verifier.emitCertificate(
+            fnName = "cyclicCallGraph",
+            numVars = 0,
+            beforeProg = prog,
+            phase1 = emptyList(),
+            afterProg = prog,
+            latchGuards = emptyList(),
+            acyclicCallGraph = false,
+        )
+        val ex = assertThrows(IllegalStateException::class.java) {
+            verifier.runLeanCheck("cyclicCallGraph", cert)
+        }
+        assertTrue(ex.message?.contains("Lean 4 verifyIr failed") == true)
+    }
 }

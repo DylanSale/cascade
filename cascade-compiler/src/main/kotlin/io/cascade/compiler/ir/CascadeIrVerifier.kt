@@ -631,6 +631,7 @@ internal class CascadeIrVerifier(
         dynamicNodesAfterSuspend: List<Int> = emptyList(),
         dynamicCascadeCalls: List<Int> = emptyList(),
         allDemandsAccounted: Boolean = true,
+        acyclicCallGraph: Boolean = true,
     ): String {
         val safeName = fnName.replace(Regex("[^A-Za-z0-9_]"), "_")
         val phase1List = phase1.joinToString(", ") { it.toLean() }
@@ -653,7 +654,8 @@ internal class CascadeIrVerifier(
               phase2MutatedVars := [$mutatedVarsList],
               dynamicNodesAfterSuspend := [${dynamicNodesAfterSuspend.joinToString(", ")}],
               dynamicCascadeCalls := [${dynamicCascadeCalls.joinToString(", ")}],
-              allDemandsAccounted := $allDemandsAccounted
+              allDemandsAccounted := $allDemandsAccounted,
+              acyclicCallGraph := $acyclicCallGraph
             }
 
             theorem verify_$safeName : SemanticallyEquivalent obl_$safeName := by
