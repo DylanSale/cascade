@@ -32,7 +32,7 @@ internal val CASCADE_ENTRY_FQ_NAMES = setOf(
  * - a `cascade { ... }` / `cascadeWithContext { ... }` call.
  */
 @OptIn(SymbolInternals::class)
-internal fun isInsideCascadeContext(context: CheckerContext): Boolean {
+internal fun isInsideCascadeContext(context: CheckerContext, currentCall: FirFunctionCall? = null): Boolean {
     val inAnnotatedDecl = context.containingDeclarations.any { decl ->
         when (decl) {
             is FirAnonymousFunctionSymbol -> {
@@ -51,6 +51,7 @@ internal fun isInsideCascadeContext(context: CheckerContext): Boolean {
 
     return context.callsOrAssignments.any { call ->
         val fnCall = call as? FirFunctionCall ?: return@any false
+        if (fnCall === currentCall) return@any false
         val callee = fnCall.calleeReference.toResolvedCallableSymbol() ?: return@any false
         if (callee.callableId?.asSingleFqName() in CASCADE_ENTRY_FQ_NAMES) return@any true
         // Support custom user higher-order helpers taking a `@Cascade` lambda parameter!
@@ -72,7 +73,7 @@ internal object FirCascadeCallChecker : FirFunctionCallChecker(MppCheckerKind.Co
         val calleeSymbol = expression.calleeReference.toResolvedCallableSymbol() ?: return
         if (!calleeSymbol.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)) return
 
-        if (!isInsideCascadeContext(context)) {
+        if (!isInsideCascadeContext(context, expression)) {
             reporter.reportOn(expression.source, CascadeDiagnostics.CASCADE_CALL_OUTSIDE_CONTEXT)
         }
     }

@@ -182,10 +182,14 @@ internal class CascadeDemandHoister(
         builtinsFinder.findFunctions(CallableId(FqName("io.cascade.runtime"), Name.identifier("currentGraphContext"))).firstOrNull()
     }
 
-    private val cascadeEntryFqName = FqName("io.cascade.runtime.cascade")
+    private val cascadeLambdaEntryFqNames = setOf(
+        FqName("io.cascade.runtime.cascade"),
+        FqName("io.cascade.runtime.cascadeValue"),
+        FqName("io.cascade.runtime.cascadeRandomAccessStream"),
+    )
 
     override fun visitCall(expression: IrCall): IrExpression {
-        if (expression.symbol.owner.fqNameWhenAvailable == cascadeEntryFqName) {
+        if (expression.symbol.owner.fqNameWhenAvailable in cascadeLambdaEntryFqNames) {
             val lambdaExpr = expression.arguments.filterIsInstance<IrFunctionExpression>().lastOrNull()
             if (lambdaExpr != null) {
                 hoistCascadeLambda(lambdaExpr.function)
@@ -200,7 +204,8 @@ internal class CascadeDemandHoister(
         val getCtxFn = currentGraphContextSymbol ?: return
         val ctxClass = builtinsFinder.findClass(graphContextClassId) ?: return
 
-        // Find top-level local LazyValue vals initialized before first .await() and hoist their prefetches!
+        // Seed immutable symbols with lambda params + pre-await local vals
+        val immutableSyms: MutableSet<IrValueSymbol> = lambdaFn.parameters.map { it.symbol }.toMutableSet()
         val localVals = mutableSetOf<IrValueSymbol>()
         var firstAwaitStmtIdx = -1
         for ((idx, stmt) in body.statements.withIndex()) {
@@ -210,9 +215,32 @@ internal class CascadeDemandHoister(
             }
             if (stmt is IrVariable && !stmt.isVar) {
                 localVals.add(stmt.symbol)
+                immutableSyms.add(stmt.symbol)
             }
         }
-        if (firstAwaitStmtIdx < 0 || localVals.isEmpty()) return
+        if (firstAwaitStmtIdx < 0) return
+
+        // Hoist any data-independent post-await `val x = cascadeValue/cascadeStream(...)` up before firstAwaitStmtIdx
+        var scanIdx = firstAwaitStmtIdx
+        while (scanIdx < body.statements.size) {
+            val stmt = body.statements[scanIdx]
+            val init = (stmt as? IrVariable)?.takeIf { !it.isVar }?.initializer as? IrCall
+            if (stmt is IrVariable &&
+                init != null &&
+                init.symbol.owner.fqNameWhenAvailable in staticBuilderFqNames &&
+                isIndependentBuilderCall(init, immutableSyms)
+            ) {
+                body.statements.removeAt(scanIdx)
+                body.statements.add(firstAwaitStmtIdx, stmt)
+                localVals.add(stmt.symbol)
+                immutableSyms.add(stmt.symbol)
+                firstAwaitStmtIdx++
+                scanIdx++
+            } else {
+                scanIdx++
+            }
+        }
+        if (localVals.isEmpty()) return
 
         val awaitedReceivers = mutableListOf<Pair<IrExpression?, IrValueSymbol>>()
         val seenRecv = mutableSetOf<IrValueSymbol>()

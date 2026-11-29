@@ -483,4 +483,119 @@ class CascadeApplicativeEnforcementTest {
             assertTrue(elapsedMs < 90, "Hoisted post-await cascadeValue (50ms) must overlap with first (50ms), took ${elapsedMs}ms")
         }
     }
+
+    @Test
+    fun `Data-independent post-await cascadeValue inside cascade and cascadeValue lambdas hoists in parallel`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.cascade
+                import io.cascade.runtime.cascadeValue
+                import kotlinx.coroutines.delay
+
+                object NestedLambdaHoist {
+                    suspend fun run(): Int = cascade {
+                        val outer = cascadeValue("outer") {
+                            val a = cascadeValue("inner-a") {
+                                delay(50)
+                                12
+                            }
+                            val v = a.await()
+                            // Data-independent node declared after a.await() INSIDE cascadeValue lambda!
+                            val b = cascadeValue("inner-b") {
+                                delay(50)
+                                30
+                            }
+                            v + b.await()
+                        }
+                        outer.await()
+                    }
+                }
+            """.trimIndent(),
+            fileName = "NestedLambdaHoist.kt",
+            optInInternalApi = false,
+        )
+        assertTrue(result.isSuccess, "Expected nested cascadeValue lambda hoisting to compile, got: ${result.errors}")
+
+        val cls = result.loadClass("test.app.NestedLambdaHoist")
+        val instance = cls.getField("INSTANCE").get(null)
+        val runMethod = cls.getMethod("run", kotlin.coroutines.Continuation::class.java)
+
+        runBlocking {
+            var sum = 0
+            val elapsedMs = measureTimeMillis {
+                sum = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Int> { cont ->
+                    runMethod.invoke(instance, cont)
+                }
+            }
+            assertEquals(42, sum)
+            assertTrue(elapsedMs < 90, "inner-a & inner-b (50ms each) inside cascadeValue lambda must hoist in parallel, took ${elapsedMs}ms")
+        }
+    }
+
+    @Test
+    fun `Data-dependent cascadeValue inside cascadeValue and cascadeRandomAccessStream lambdas fails compilation`() {
+        val badInValue = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.cascade
+                import io.cascade.runtime.cascadeValue
+
+                object BadInsideCascadeValue {
+                    suspend fun bad(): Int = cascade {
+                        val outer = cascadeValue("outer") {
+                            val a = cascadeValue("a") { 10 }
+                            val v = a.await()
+                            val dyn = cascadeValue("dyn") { v + 1 }
+                            dyn.await()
+                        }
+                        outer.await()
+                    }
+                }
+            """.trimIndent(),
+            fileName = "BadInsideCascadeValue.kt",
+            optInInternalApi = false,
+        )
+        assertFalse(badInValue.isSuccess, "Data-dependent cascadeValue inside cascadeValue lambda must fail compilation")
+        assertTrue(
+            badInValue.errors.any {
+                it.message.contains("must be defined at the top of the function or have no dependencies on dynamic values")
+            },
+            "Expected node dependency error, got: ${badInValue.errors}",
+        )
+
+        val badInStream = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.cascade
+                import io.cascade.runtime.cascadeRandomAccessStream
+                import io.cascade.runtime.cascadeValue
+                import io.cascade.runtime.collectToList
+
+                object BadInsideCascadeStream {
+                    suspend fun bad(): List<Int> = cascade {
+                        val s = cascadeRandomAccessStream(size = 3, key = "s") { idx ->
+                            val a = cascadeValue("a") { idx }
+                            val v = a.await()
+                            val dyn = cascadeValue("dyn") { v * 2 }
+                            dyn.await()
+                        }
+                        s.collectToList()
+                    }
+                }
+            """.trimIndent(),
+            fileName = "BadInsideCascadeStream.kt",
+            optInInternalApi = false,
+        )
+        assertFalse(badInStream.isSuccess, "Data-dependent cascadeValue inside cascadeRandomAccessStream lambda must fail compilation")
+        assertTrue(
+            badInStream.errors.any {
+                it.message.contains("must be defined at the top of the function or have no dependencies on dynamic values")
+            },
+            "Expected node dependency error, got: ${badInStream.errors}",
+        )
+    }
 }

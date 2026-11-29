@@ -99,7 +99,7 @@ internal class LazyValueImpl<T>(
                 dep.prefetch(context)
             }
         }
-        context.coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+        context.coroutineScope.launch(CascadeContextElement(context), start = CoroutineStart.UNDISPATCHED) {
             val fullLoc = (traceForJob + location).joinToString(" -> ")
             try {
                 val value = context.withTraceFrame(fullLoc) {

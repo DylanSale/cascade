@@ -38,7 +38,7 @@ public suspend fun currentGraphContext(): GraphContext = coroutineContext[Cascad
 public suspend fun <T> cascadeValue(
     key: Any? = null,
     location: String = "cascadeValue",
-    block: suspend () -> T,
+    block: @Cascade suspend () -> T,
 ): LazyValue<T> {
     val ctx = currentGraphContext()
     val nodeKey = key?.hashCode() ?: (0x4000_0000 xor unkeyedNodeSeq.incrementAndGet())
@@ -69,7 +69,7 @@ public suspend fun <T> cascadeRandomAccessStream(
     size: Int,
     @Suppress("UNUSED_PARAMETER") key: Any? = null,
     @Suppress("UNUSED_PARAMETER") location: String = "cascadeRandomAccessStream",
-    fetch: suspend (Int) -> T,
+    fetch: @Cascade suspend (Int) -> T,
 ): WarmStream<T> {
     @OptIn(InternalCascadeApi::class)
     currentGraphContext() // verifies active cascade context
