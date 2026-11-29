@@ -6,7 +6,7 @@ Standalone Kotlin K2 compiler plugin and coroutine runtime that transforms seque
 
 - **Gradle**: `9.9.3` (wrapper included)
 - **Kotlin**: `2.4.21` (K2 FIR + IR)
-- **JVM Toolchain**: `25`
+- **JVM Toolchain**: `25` (emitting `JVM_21` bytecode for library consumers)
 - **Kotlinx Coroutines**: `1.11.0`
 - **JUnit Jupiter**: `6.1.3`
 - **Kotest Property**: `6.2.7`
@@ -17,8 +17,7 @@ Standalone Kotlin K2 compiler plugin and coroutine runtime that transforms seque
 
 - **`:cascade-runtime`**: Core annotations (`@Cascade`, `@Memoize`, `@BatchGroup`), `GraphContext`, `LazyValue<T>`, `ValueGate<T>`, `WarmStream<T>`, `GatedEvictingLog<T>`, `StreamCursor<T>`, `RandomAccessSource<T>`, `SideTap`, `BatchGroupScheduler`, `CascadeStackTrace`, stall detection watchdog, and `cascade { ... }` entry point DSL.
 - **`:cascade-compiler`**: Kotlin K2 compiler plugin (`CascadePluginRegistrar`) featuring:
-  - **FIR Checkers**: `FirCascadeCallChecker` (`@Cascade` call-graph coloring) and `FirCascadeSafetyChecker` (bans swallowing `CancellationException`, raw `withTimeout`, and `Flow.toList()`).
-  - **FIR Descriptor Generator**: `FirCascadeDescriptorGenerator` (DI-agnostic extension hook for future `cascade-metro` / Dagger adapters).
+  - **FIR Checkers**: `FirCascadeCallChecker` (`@Cascade` call-graph coloring + custom `@Cascade` helpers) and `FirCascadeSafetyChecker` (bans swallowing `CancellationException`, raw `withTimeout`, `Flow.toList()`, non-`suspend` `@Cascade`, malformed `@BatchGroup`, and monadic/dynamic Tier-3 node declarations or `@Cascade` calls).
   - **IR Lowering**: `CascadeSignatureLowering` (intrinsic `$context` & `$key` injection), `CascadeDemandHoister` (Tier-1 unconditional prefetch hoisting, Tier-2 loop-invariant conditional hoisting with single-evaluation condition caching, Tier-3 `ValueGate` reservation + monotonic latch early-prefetch injection + `else`/`finally` buffer flush), `CascadeMemoizeLowering` (per-request `@Memoize` slot caching), and `CascadeBatchGroupLowering` (automatic `@BatchGroup` coalescing).
   - **Formal Translation Validation (`verifyIr`)**: `CascadeIrVerifier` snapshots each `@Cascade` function before and after IR lowering, emits a Lean 4 proof obligation, and invokes Lean 4 with the `cascade_verify` tactic to machine-check functional equivalence at compile time.
 - **`:cascade-gradle-plugin`**: Gradle plugin (`id("io.cascade")`) implementing `KotlinCompilerPluginSupportPlugin` for drop-in project integration, exposing `cascade { verifyIr.set(true) }`.

@@ -18,32 +18,31 @@ import kotlin.system.measureTimeMillis
 class CascadeRuntimeReviewFixesTest {
 
     @Test
-    fun `A1 - CascadeTraceElement survives coroutine thread switches across dispatchers`() =
-        runBlocking(Dispatchers.Default) {
-            val caught = runCatching {
-                cascadeWithContext { ctx ->
-                    ctx.withTraceFrame("outer") {
-                        withContext(Dispatchers.IO) {
-                            delay(10)
-                            ctx.withTraceFrame("middle") {
-                                withContext(Dispatchers.Default) {
-                                    delay(10)
-                                    ctx.withTraceFrame("inner") {
-                                        throw IllegalArgumentException("switched-thread-boom")
-                                    }
+    fun `A1 - CascadeTraceElement survives coroutine thread switches across dispatchers`() = runBlocking(Dispatchers.Default) {
+        val caught = runCatching {
+            cascadeWithContext { ctx ->
+                ctx.withTraceFrame("outer") {
+                    withContext(Dispatchers.IO) {
+                        delay(10)
+                        ctx.withTraceFrame("middle") {
+                            withContext(Dispatchers.Default) {
+                                delay(10)
+                                ctx.withTraceFrame("inner") {
+                                    throw IllegalArgumentException("switched-thread-boom")
                                 }
                             }
                         }
                     }
                 }
-            }.exceptionOrNull()
+            }
+        }.exceptionOrNull()
 
-            assertTrue(caught is CascadeExecutionException, "Expected CascadeExecutionException, got: $caught")
-            val formatted = (caught as CascadeExecutionException).cascadeTrace.format()
-            assertTrue(formatted.contains("outer"), "Trace lost 'outer' across thread switch: $formatted")
-            assertTrue(formatted.contains("middle"), "Trace lost 'middle' across thread switch: $formatted")
-            assertTrue(formatted.contains("inner"), "Trace lost 'inner' across thread switch: $formatted")
-        }
+        assertTrue(caught is CascadeExecutionException, "Expected CascadeExecutionException, got: $caught")
+        val formatted = (caught as CascadeExecutionException).cascadeTrace.format()
+        assertTrue(formatted.contains("outer"), "Trace lost 'outer' across thread switch: $formatted")
+        assertTrue(formatted.contains("middle"), "Trace lost 'middle' across thread switch: $formatted")
+        assertTrue(formatted.contains("inner"), "Trace lost 'inner' across thread switch: $formatted")
+    }
 
     @Test
     fun `A3 - WarmStream collect fallback reuses active CascadeContextElement`() = runBlocking {
@@ -84,6 +83,7 @@ class CascadeRuntimeReviewFixesTest {
             // omitting `key` must allocate distinct keys instead of colliding on identityHashCode.
             val a = cascadeValue { 10 }
             val b = cascadeValue { 20 }
+
             // Helper invoked twice with the exact same non-capturing lambda
             suspend fun makeCounter(): LazyValue<Int> = cascadeValue { callCount.incrementAndGet() }
             val c1 = makeCounter()
@@ -95,74 +95,71 @@ class CascadeRuntimeReviewFixesTest {
     }
 
     @Test
-    fun `Dynamic fan-out Collection LazyValue awaitAll runs in parallel and preserves order`() =
-        runBlocking(Dispatchers.Default) {
-            lateinit var values: List<Int>
-            val elapsedMs = measureTimeMillis {
-                values = cascade {
-                    val nodes = (1..6).map { i ->
-                        cascadeValue(key = "dyn-$i") {
-                            delay(40)
-                            i * 10
-                        }
+    fun `Dynamic fan-out Collection LazyValue awaitAll runs in parallel and preserves order`() = runBlocking(Dispatchers.Default) {
+        lateinit var values: List<Int>
+        val elapsedMs = measureTimeMillis {
+            values = cascade {
+                val nodes = (1..6).map { i ->
+                    cascadeValue(key = "dyn-$i") {
+                        delay(40)
+                        i * 10
                     }
-                    nodes.awaitAll()
                 }
+                nodes.awaitAll()
             }
-            assertEquals(listOf(10, 20, 30, 40, 50, 60), values)
-            assertTrue(elapsedMs < 130, "6x 40ms nodes should overlap via awaitAll(), took ${elapsedMs}ms")
         }
+        assertEquals(listOf(10, 20, 30, 40, 50, 60), values)
+        assertTrue(elapsedMs < 130, "6x 40ms nodes should overlap via awaitAll(), took ${elapsedMs}ms")
+    }
 
     @Test
-    fun `withTimeoutOrNull around slow LazyValue recovers cleanly without cancelling sibling`() =
-        runBlocking(Dispatchers.Default) {
-            val result = cascade {
-                val slow = cascadeValue(key = "slow") {
-                    delay(500)
-                    "too-slow"
-                }
-                val fast = cascadeValue(key = "fast") {
-                    delay(10)
-                    "fast-ok"
-                }
-                val timedOut = withTimeoutOrNull(30) { slow.await() }
-                assertNull(timedOut)
-                fast.await()
+    fun `withTimeoutOrNull around slow LazyValue recovers cleanly without cancelling sibling`() = runBlocking(Dispatchers.Default) {
+        val result = cascade {
+            val slow = cascadeValue(key = "slow") {
+                delay(500)
+                "too-slow"
             }
-            assertEquals("fast-ok", result)
+            val fast = cascadeValue(key = "fast") {
+                delay(10)
+                "fast-ok"
+            }
+            val timedOut = withTimeoutOrNull(30) { slow.await() }
+            assertNull(timedOut)
+            fast.await()
         }
+        assertEquals("fast-ok", result)
+    }
 
     @Test
-    fun `E5 - tapWith failure in tapStream does not crash primary resultStream`() =
-        runBlocking(Dispatchers.Default) {
-            var tapError: Throwable? = null
-            val primaryItems = cascade {
-                val failingDep = cascadeValue<Double>(key = "bad-dep") {
-                    throw IllegalStateException("telemetry-down")
-                }
-                val source = warmStream { emit ->
-                    emit("a")
-                    emit("b")
-                    emit("c")
-                }
-                val (resultStream, tapStream) = source.tapWith(failingDep) { item, _, _, rate ->
-                    "$item:$rate"
-                }
-                coroutineScope {
-                    val tapJob = launch(start = CoroutineStart.UNDISPATCHED) {
-                        tapError = runCatching {
-                            tapStream.collect { /* sink */ }
-                        }.exceptionOrNull()
-                    }
-                    val collected = mutableListOf<String>()
-                    resultStream.collect { collected.add(it) }
-                    tapJob.join()
-                    collected
-                }
+    fun `E5 - tapWith failure in tapStream does not crash primary resultStream`() = runBlocking(Dispatchers.Default) {
+        var tapError: Throwable? = null
+        val primaryItems = cascade {
+            val failingDep = cascadeValue<Double>(key = "bad-dep") {
+                throw IllegalStateException("telemetry-down")
             }
-
-            assertEquals(listOf("a", "b", "c"), primaryItems, "Primary resultStream must complete despite tap failure")
-            val root = (tapError as? CascadeExecutionException)?.cause ?: tapError
-            assertTrue(root is IllegalStateException && root.message == "telemetry-down")
+            val source = warmStream { emit ->
+                emit("a")
+                emit("b")
+                emit("c")
+            }
+            val (resultStream, tapStream) = source.tapWith(failingDep) { item, _, _, rate ->
+                "$item:$rate"
+            }
+            coroutineScope {
+                val tapJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    tapError = runCatching {
+                        tapStream.collect { /* sink */ }
+                    }.exceptionOrNull()
+                }
+                val collected = mutableListOf<String>()
+                resultStream.collect { collected.add(it) }
+                tapJob.join()
+                collected
+            }
         }
+
+        assertEquals(listOf("a", "b", "c"), primaryItems, "Primary resultStream must complete despite tap failure")
+        val root = (tapError as? CascadeExecutionException)?.cause ?: tapError
+        assertTrue(root is IllegalStateException && root.message == "telemetry-down")
+    }
 }

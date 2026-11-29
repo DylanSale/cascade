@@ -23,8 +23,8 @@ public class CascadePluginRegistrar : CompilerPluginRegistrar() {
             CascadeIrGenerationExtension(
                 verifyIr = verifyIr,
                 leanBinary = leanBinary,
-                leanProofDir = leanProofDir
-            )
+                leanProofDir = leanProofDir,
+            ),
         )
     }
 }

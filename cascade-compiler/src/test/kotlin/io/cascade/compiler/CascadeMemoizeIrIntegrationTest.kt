@@ -37,7 +37,7 @@ class CascadeMemoizeIrIntegrationTest {
                 }
             }
             """.trimIndent(),
-            fileName = "MemoizeSample.kt"
+            fileName = "MemoizeSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")

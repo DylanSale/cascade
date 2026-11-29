@@ -88,7 +88,7 @@ public interface StreamTicket<out T> {
  */
 public data class InstrumentedStreamPair<out T, out M>(
     public val resultStream: WarmStream<T>,
-    public val tapStream: WarmStream<M>
+    public val tapStream: WarmStream<M>,
 )
 
 /**
@@ -99,25 +99,20 @@ public sealed interface WarmStream<out T> : Flow<T> {
     @InternalCascadeApi
     public fun openCursor(context: GraphContext): StreamCursor<T>
 
-    public fun <R> map(transform: suspend (T) -> R): WarmStream<R> =
-        MappedWarmStream(this, transform)
+    public fun <R> map(transform: suspend (T) -> R): WarmStream<R> = MappedWarmStream(this, transform)
 
-    public fun <B, R> zip(other: WarmStream<B>, combine: suspend (T, B) -> R): WarmStream<R> =
-        ZipWarmStream(this, other, combine)
+    public fun <B, R> zip(other: WarmStream<B>, combine: suspend (T, B) -> R): WarmStream<R> = ZipWarmStream(this, other, combine)
 
-    public fun skip(count: Int): WarmStream<T> =
-        if (count <= 0) this else SkippedWarmStream(this, count)
+    public fun skip(count: Int): WarmStream<T> = if (count <= 0) this else SkippedWarmStream(this, count)
 
-    public fun take(count: Int): WarmStream<T> =
-        TakeWarmStream(this, count)
+    public fun take(count: Int): WarmStream<T> = TakeWarmStream(this, count)
 
     public fun <M, D> tapWith(
         dependency: LazyValue<D>,
-        computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M
-    ): InstrumentedStreamPair<T, M> =
-        InstrumentedStreamPairImpl(this, dependency, computeMetric).let {
-            InstrumentedStreamPair(it.resultStream, it.tapStream)
-        }
+        computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M,
+    ): InstrumentedStreamPair<T, M> = InstrumentedStreamPairImpl(this, dependency, computeMetric).let {
+        InstrumentedStreamPair(it.resultStream, it.tapStream)
+    }
 
     @OptIn(InternalCascadeApi::class)
     public override suspend fun collect(collector: FlowCollector<T>) {
@@ -302,7 +297,7 @@ public class GatedEvictingLog<T> {
 public class WarmStreamBlueprint<T>(
     private val context: GraphContext,
     private val location: String,
-    private val factory: () -> WarmStream<T>
+    private val factory: () -> WarmStream<T>,
 ) : WarmStream<T> {
 
     private val log = GatedEvictingLog<T>()
@@ -411,7 +406,7 @@ public class WarmStreamBlueprint<T>(
 
 @OptIn(InternalCascadeApi::class)
 internal class ProducerWarmStream<T>(
-    private val producer: suspend (emit: suspend (T) -> Unit) -> Unit
+    private val producer: suspend (emit: suspend (T) -> Unit) -> Unit,
 ) : WarmStream<T> {
 
     public override fun openCursor(context: GraphContext): StreamCursor<T> {
@@ -456,8 +451,7 @@ internal class ProducerWarmStream<T>(
     }
 }
 
-public fun <T> warmStream(producer: suspend (emit: suspend (T) -> Unit) -> Unit): WarmStream<T> =
-    ProducerWarmStream(producer)
+public fun <T> warmStream(producer: suspend (emit: suspend (T) -> Unit) -> Unit): WarmStream<T> = ProducerWarmStream(producer)
 
 /**
  * Random-access stream supporting true O(1) index skipping.
@@ -465,7 +459,7 @@ public fun <T> warmStream(producer: suspend (emit: suspend (T) -> Unit) -> Unit)
 @InternalCascadeApi
 public class RandomAccessSource<T>(
     private val size: Int,
-    private val fetch: suspend (Int) -> T
+    private val fetch: suspend (Int) -> T,
 ) : WarmStream<T> {
 
     override fun openCursor(context: GraphContext): StreamCursor<T> = object : StreamCursor<T> {
@@ -492,17 +486,15 @@ public class RandomAccessSource<T>(
 }
 
 @OptIn(InternalCascadeApi::class)
-public fun <T> randomAccessStream(size: Int, fetch: suspend (Int) -> T): WarmStream<T> =
-    RandomAccessSource(size, fetch)
+public fun <T> randomAccessStream(size: Int, fetch: suspend (Int) -> T): WarmStream<T> = RandomAccessSource(size, fetch)
 
 @OptIn(InternalCascadeApi::class)
 internal class MappedWarmStream<T, R>(
     private val upstream: WarmStream<T>,
-    private val transform: suspend (T) -> R
+    private val transform: suspend (T) -> R,
 ) : WarmStream<R> {
 
-    override fun skip(count: Int): WarmStream<R> =
-        if (count <= 0) this else MappedWarmStream(upstream.skip(count), transform)
+    override fun skip(count: Int): WarmStream<R> = if (count <= 0) this else MappedWarmStream(upstream.skip(count), transform)
 
     override fun openCursor(context: GraphContext): StreamCursor<R> {
         val upCursor = upstream.openCursor(context)
@@ -521,11 +513,10 @@ internal class MappedWarmStream<T, R>(
 internal class ZipWarmStream<A, B, R>(
     private val left: WarmStream<A>,
     private val right: WarmStream<B>,
-    private val combine: suspend (A, B) -> R
+    private val combine: suspend (A, B) -> R,
 ) : WarmStream<R> {
 
-    override fun skip(count: Int): WarmStream<R> =
-        if (count <= 0) this else ZipWarmStream(left.skip(count), right.skip(count), combine)
+    override fun skip(count: Int): WarmStream<R> = if (count <= 0) this else ZipWarmStream(left.skip(count), right.skip(count), combine)
 
     override fun openCursor(context: GraphContext): StreamCursor<R> {
         val leftCursor = left.openCursor(context)
@@ -555,11 +546,10 @@ internal class ZipWarmStream<A, B, R>(
 @OptIn(InternalCascadeApi::class)
 internal class SkippedWarmStream<T>(
     private val upstream: WarmStream<T>,
-    private val skipCount: Int
+    private val skipCount: Int,
 ) : WarmStream<T> {
 
-    override fun skip(count: Int): WarmStream<T> =
-        if (count <= 0) this else SkippedWarmStream(upstream, skipCount + count)
+    override fun skip(count: Int): WarmStream<T> = if (count <= 0) this else SkippedWarmStream(upstream, skipCount + count)
 
     public override fun openCursor(context: GraphContext): StreamCursor<T> {
         val upCursor = upstream.openCursor(context)
@@ -586,7 +576,7 @@ internal class SkippedWarmStream<T>(
 @OptIn(InternalCascadeApi::class)
 internal class TakeWarmStream<T>(
     private val upstream: WarmStream<T>,
-    private val limit: Int
+    private val limit: Int,
 ) : WarmStream<T> {
 
     public override fun openCursor(context: GraphContext): StreamCursor<T> {
@@ -614,7 +604,7 @@ internal class TakeWarmStream<T>(
 internal class InstrumentedStreamPairImpl<T, M, D>(
     private val upstream: WarmStream<T>,
     private val lazyDependency: LazyValue<D>,
-    private val computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M
+    private val computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M,
 ) {
     private val metricLog = GatedEvictingLog<Triple<T, Int, Long>>()
     private val tapOpened = AtomicInteger(0)

@@ -67,7 +67,7 @@ class CascadeDslTest {
         val result = CascadeCompilerTestHarness.compile(
             sourceCode = source,
             fileName = "ComposeStyleSample.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Expected compilation success, got: ${result.errors}")
 
@@ -78,7 +78,7 @@ class CascadeDslTest {
         val instance = cls.getDeclaredConstructor(
             AtomicInteger::class.java,
             AtomicInteger::class.java,
-            AtomicInteger::class.java
+            AtomicInteger::class.java,
         ).newInstance(aCalls, bCalls, fetches)
         val runMethod = cls.getMethod("runPipeline", kotlin.coroutines.Continuation::class.java)
 
@@ -117,12 +117,12 @@ class CascadeDslTest {
         val result = CascadeCompilerTestHarness.compile(
             sourceCode = source,
             fileName = "IllegalRememberOutsideCascade.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(result.isSuccess, "Expected compilation failure when calling cascadeValue/cascadeStream outside cascade")
         assertTrue(
             result.errors.size >= 2,
-            "Expected errors for both cascadeValue and cascadeStream outside @Cascade, got: ${result.errors}"
+            "Expected errors for both cascadeValue and cascadeStream outside @Cascade, got: ${result.errors}",
         )
     }
 }

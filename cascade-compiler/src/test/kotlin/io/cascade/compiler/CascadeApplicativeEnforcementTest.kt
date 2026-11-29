@@ -52,7 +52,7 @@ class CascadeApplicativeEnforcementTest {
             """.trimIndent(),
             fileName = "LocalCascadeValueHoist.kt",
             verifyIr = true,
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Expected Tier-1 local cascadeValue to compile & pass verifyIr, got: ${result.errors}")
 
@@ -94,7 +94,7 @@ class CascadeApplicativeEnforcementTest {
                 }
             """.trimIndent(),
             fileName = "Tier2StaticDecl.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Tier-2 input-parameterized cascadeValue must compile cleanly: ${result.errors}")
     }
@@ -119,12 +119,12 @@ class CascadeApplicativeEnforcementTest {
                 }
             """.trimIndent(),
             fileName = "MonadicPostAwait.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(result.isSuccess, "Declaring cascadeValue after .await() must fail compilation")
         assertTrue(
             result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
-            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}"
+            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}",
         )
     }
 
@@ -152,12 +152,12 @@ class CascadeApplicativeEnforcementTest {
                 }
             """.trimIndent(),
             fileName = "MonadicDataDependentBranch.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(result.isSuccess, "Declaring cascadeStream inside data-dependent branch must fail compilation")
         assertTrue(
             result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
-            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}"
+            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}",
         )
     }
 
@@ -185,12 +185,12 @@ class CascadeApplicativeEnforcementTest {
                 }
             """.trimIndent(),
             fileName = "MonadicWhileLoop.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(result.isSuccess, "Declaring cascadeValue inside while loop must fail compilation")
         assertTrue(
             result.errors.any { it.message.contains("Monadic node/stream creation is not allowed") },
-            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}"
+            "Expected MONADIC_NODE_DECLARATION_IN_CASCADE error, got: ${result.errors}",
         )
     }
 
@@ -207,7 +207,7 @@ class CascadeApplicativeEnforcementTest {
             phase1 = emptyList(),
             afterProg = prog,
             latchGuards = emptyList(),
-            allDemandsAccounted = false
+            allDemandsAccounted = false,
         )
         val ex1 = assertThrows(IllegalStateException::class.java) {
             verifier.runLeanCheck("monadicFallback", monadicFallbackCert)
@@ -223,7 +223,7 @@ class CascadeApplicativeEnforcementTest {
             afterProg = prog,
             latchGuards = emptyList(),
             dynamicNodesAfterSuspend = listOf(1),
-            allDemandsAccounted = true
+            allDemandsAccounted = true,
         )
         val ex2 = assertThrows(IllegalStateException::class.java) {
             verifier.runLeanCheck("dynamicNodeAfterSuspend", dynamicDeclCert)
@@ -256,12 +256,12 @@ class CascadeApplicativeEnforcementTest {
                 }
             """.trimIndent(),
             fileName = "DynamicTier3Call.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(result.isSuccess, "Calling @Cascade function inside data-dependent Tier-3 branch must fail compilation")
         assertTrue(
             result.errors.any { it.message.contains("Dynamic @Cascade calls are not allowed") },
-            "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}"
+            "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}",
         )
     }
 
@@ -290,12 +290,12 @@ class CascadeApplicativeEnforcementTest {
                 }
             """.trimIndent(),
             fileName = "DynamicLoopCall.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(result.isSuccess, "Calling @Cascade function inside while loop must fail compilation")
         assertTrue(
             result.errors.any { it.message.contains("Dynamic @Cascade calls are not allowed") },
-            "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}"
+            "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}",
         )
     }
 
@@ -322,7 +322,7 @@ class CascadeApplicativeEnforcementTest {
                 }
             """.trimIndent(),
             fileName = "StaticTier2Call.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Static Tier-2 @Cascade call must compile cleanly, got: ${result.errors}")
     }
@@ -339,11 +339,92 @@ class CascadeApplicativeEnforcementTest {
             afterProg = prog,
             latchGuards = emptyList(),
             dynamicCascadeCalls = listOf(0),
-            allDemandsAccounted = true
+            allDemandsAccounted = true,
         )
         val ex = assertThrows(IllegalStateException::class.java) {
             verifier.runLeanCheck("dynamicTier3CascadeCall", cert)
         }
         assertTrue(ex.message?.contains("Lean 4 verifyIr failed") == true)
+    }
+
+    @Test
+    fun `Dynamic @Cascade call inside else branch of data-dependent Tier-3 if fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.Cascade
+                import io.cascade.runtime.LazyValue
+
+                object DynamicElseBranchCall {
+                    @Cascade
+                    suspend fun fallbackSubgraph(): Int = 99
+
+                    @Cascade
+                    suspend fun bad(flagNode: LazyValue<Boolean>): Int {
+                        val flag = flagNode.await()
+                        return if (flag) {
+                            1
+                        } else {
+                            fallbackSubgraph()
+                        }
+                    }
+                }
+            """.trimIndent(),
+            fileName = "DynamicElseBranchCall.kt",
+            optInInternalApi = false,
+        )
+        assertFalse(result.isSuccess, "Dynamic @Cascade call in else branch of data-dependent if must fail compilation")
+        assertTrue(
+            result.errors.any { it.message.contains("Dynamic @Cascade calls are not allowed") },
+            "Expected DYNAMIC_CASCADE_CALL_IN_TIER3 error, got: ${result.errors}",
+        )
+    }
+
+    @Test
+    fun `Tier-2 conditional await inside direct cascade lambda hoists in parallel`() {
+        val result = CascadeCompilerTestHarness.compile(
+            sourceCode = """
+                package test.app
+
+                import io.cascade.runtime.cascade
+                import io.cascade.runtime.cascadeValue
+                import kotlinx.coroutines.delay
+
+                object LambdaTier2Hoist {
+                    suspend fun run(includeB: Boolean): Int = cascade {
+                        val a = cascadeValue("a") {
+                            delay(50)
+                            10
+                        }
+                        val b = cascadeValue("b") {
+                            delay(50)
+                            32
+                        }
+                        val first = a.await()
+                        val second = if (includeB) b.await() else 0
+                        first + second
+                    }
+                }
+            """.trimIndent(),
+            fileName = "LambdaTier2Hoist.kt",
+            optInInternalApi = false,
+        )
+        assertTrue(result.isSuccess, "Tier-2 inside direct cascade lambda failed: ${result.errors}")
+
+        val cls = result.loadClass("test.app.LambdaTier2Hoist")
+        val instance = cls.getField("INSTANCE").get(null)
+        val runMethod = cls.getMethod("run", Boolean::class.javaPrimitiveType, kotlin.coroutines.Continuation::class.java)
+
+        runBlocking {
+            var sum = 0
+            val elapsedMs = measureTimeMillis {
+                sum = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Int> { cont ->
+                    runMethod.invoke(instance, true, cont)
+                }
+            }
+            assertEquals(42, sum)
+            assertTrue(elapsedMs < 90, "Tier-2 b.await() inside cascade lambda should overlap with a.await(), took ${elapsedMs}ms")
+        }
     }
 }

@@ -52,7 +52,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "ParallelHoistSample.kt"
+            fileName = "ParallelHoistSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
@@ -71,7 +71,7 @@ import io.cascade.runtime.cascadeWithContext
         assertEquals(
             100L,
             elapsed,
-            "IR must inject intrinsic \$context and hoist rpcA.prefetch(\$context) & rpcB.prefetch(\$context) so virtual time is 100ms"
+            "IR must inject intrinsic \$context and hoist rpcA.prefetch(\$context) & rpcB.prefetch(\$context) so virtual time is 100ms",
         )
     }
 
@@ -115,7 +115,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "Tier2HoistSample.kt"
+            fileName = "Tier2HoistSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
@@ -124,7 +124,7 @@ import io.cascade.runtime.cascadeWithContext
         val executeMethod = clazz.getMethod(
             "execute",
             Boolean::class.javaPrimitiveType,
-            kotlin.coroutines.Continuation::class.java
+            kotlin.coroutines.Continuation::class.java,
         )
 
         // Case A: includeFooter = true -> footerNode (150ms) overlaps with 200ms primary work

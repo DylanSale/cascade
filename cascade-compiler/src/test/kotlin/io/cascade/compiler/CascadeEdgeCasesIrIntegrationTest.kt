@@ -50,7 +50,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "ImpureConditionSample.kt"
+            fileName = "ImpureConditionSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
@@ -120,7 +120,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "NegatedTier3Sample.kt"
+            fileName = "NegatedTier3Sample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
@@ -199,7 +199,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "CompoundLatchSample.kt"
+            fileName = "CompoundLatchSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
@@ -267,7 +267,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "IfElseBranchSample.kt"
+            fileName = "IfElseBranchSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
@@ -333,7 +333,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "LocalValTier2Sample.kt"
+            fileName = "LocalValTier2Sample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")

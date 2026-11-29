@@ -27,7 +27,7 @@ class CascadeCompilerReviewFixesTest {
                 }
             """.trimIndent(),
             fileName = "LibModuleA.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(modA.isSuccess, "Module A failed: ${modA.errors}")
 
@@ -50,7 +50,7 @@ class CascadeCompilerReviewFixesTest {
             """.trimIndent(),
             fileName = "AppModuleB.kt",
             optInInternalApi = false,
-            extraClasspath = listOf(modA.outputDir.absolutePath)
+            extraClasspath = listOf(modA.outputDir.absolutePath),
         )
         assertTrue(modB.isSuccess, "Module B failed: ${modB.errors}")
 
@@ -91,7 +91,7 @@ class CascadeCompilerReviewFixesTest {
                 }
             """.trimIndent(),
             fileName = "DirectLambdaHoist.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
 
@@ -140,7 +140,7 @@ class CascadeCompilerReviewFixesTest {
                 }
             """.trimIndent(),
             fileName = "TwoUnnamedBatches.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
 
@@ -171,7 +171,7 @@ class CascadeCompilerReviewFixesTest {
                 }
             """.trimIndent(),
             fileName = "BadLambdaSafety.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(badLambda.isSuccess, "withTimeout inside cascade { ... } lambda must fail compilation")
 
@@ -193,7 +193,7 @@ class CascadeCompilerReviewFixesTest {
                 }
             """.trimIndent(),
             fileName = "GoodRethrowCatch.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(goodRethrow.isSuccess, "Catching Exception while rethrowing CancellationException should compile: ${goodRethrow.errors}")
     }
@@ -210,7 +210,7 @@ class CascadeCompilerReviewFixesTest {
                 fun notSuspend(): Int = 1
             """.trimIndent(),
             fileName = "NonSuspendCascade.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(nonSuspend.isSuccess, "Non-suspend @Cascade must be rejected by FIR")
         assertTrue(nonSuspend.errors.any { it.message.contains("suspend") })
@@ -227,7 +227,7 @@ class CascadeCompilerReviewFixesTest {
                 suspend fun wrongShape(id: Int): String = id.toString()
             """.trimIndent(),
             fileName = "BadBatchShape.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertFalse(badBatch.isSuccess, "Malformed @BatchGroup signature must be rejected by FIR")
         assertTrue(badBatch.errors.any { it.message.contains("BatchGroup") })
@@ -267,7 +267,7 @@ class CascadeCompilerReviewFixesTest {
                 }
             """.trimIndent(),
             fileName = "PolyAndHelperApp.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Polymorphic @Cascade + custom helper failed: ${result.errors}")
 

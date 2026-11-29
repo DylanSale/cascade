@@ -64,7 +64,7 @@ class CascadePerformanceBenchmarkTest {
 
             println(
                 "[BENCH][Micro-1 LazyValue.await hot hit] %.1f ns/op | %.1f B/op | sink=%d"
-                    .format(nsPerOp, bytesPerOp, sink)
+                    .format(nsPerOp, bytesPerOp, sink),
             )
             assertTrue(nsPerOp < 500.0, "LazyValue hot hit exceeded 500 ns/op goal: $nsPerOp ns/op")
             if (allocBefore >= 0) {
@@ -105,7 +105,7 @@ class CascadePerformanceBenchmarkTest {
 
             println(
                 "[BENCH][Micro-2 MemoSlot hot hit] %.1f ns/op | %.1f B/op | sink=%d"
-                    .format(nsPerOp, bytesPerOp, sink)
+                    .format(nsPerOp, bytesPerOp, sink),
             )
             assertTrue(nsPerOp < 1000.0, "MemoSlot hot hit exceeded 1000 ns/op goal: $nsPerOp ns/op")
             if (allocBefore >= 0) {
@@ -146,7 +146,7 @@ class CascadePerformanceBenchmarkTest {
 
         println(
             "[BENCH][Micro-3 WarmStream skip(99_990).take(10)] %.3f ms | fetches=%d | %.1f KB alloc"
-                .format(elapsedMs, fetches.get(), allocKb)
+                .format(elapsedMs, fetches.get(), allocKb),
         )
         assertEquals((99_990 until 100_000).map { it * 2 }, result)
         assertEquals(10, fetches.get(), "O(1) skip must fetch only the 10 requested elements")
@@ -197,7 +197,7 @@ class CascadePerformanceBenchmarkTest {
 
         println(
             "[BENCH][Micro-4 GatedEvictingLog 50k items] %.1f ms | %.0f items/sec | maxWin=%d | retained=%.2f MB"
-                .format(elapsedSec * 1000.0, itemsPerSec, log.maxWindowSizeObserved, retainedMb)
+                .format(elapsedSec * 1000.0, itemsPerSec, log.maxWindowSizeObserved, retainedMb),
         )
         assertEquals(itemCount.toLong() * (itemCount - 1) / 2, sum)
         assertTrue(log.maxWindowSizeObserved <= 1, "Single-consumer window must be <= 1, got ${log.maxWindowSizeObserved}")
@@ -211,51 +211,50 @@ class CascadePerformanceBenchmarkTest {
     // Goal: >= 3.0x wall-clock speedup (< 60 ms vs >= 150 ms sequential)
     // -------------------------------------------------------------------------
     @Test
-    fun `Macro 1 - 8-node fan-out DAG achieves at least 3x speedup over sequential baseline`() =
-        runBlocking(Dispatchers.Default) {
-            val rpcLatencyMs = 20L
-            val fanOut = 8
+    fun `Macro 1 - 8-node fan-out DAG achieves at least 3x speedup over sequential baseline`() = runBlocking(Dispatchers.Default) {
+        val rpcLatencyMs = 20L
+        val fanOut = 8
 
-            // Sequential baseline
-            val seqNs = measureNanoTime {
-                var sum = 0
-                repeat(fanOut) { i ->
-                    delay(rpcLatencyMs)
-                    sum += i
-                }
-                assertEquals(28, sum)
+        // Sequential baseline
+        val seqNs = measureNanoTime {
+            var sum = 0
+            repeat(fanOut) { i ->
+                delay(rpcLatencyMs)
+                sum += i
             }
-
-            // Cascade hoisted Phase-1 prefetch + Phase-2 await
-            val cascadeNs = measureNanoTime {
-                val total = cascadeWithContext { ctx ->
-                    val nodes = List(fanOut) { i ->
-                        ctx.lazyValue(key = i, location = "rpc-$i") {
-                            delay(rpcLatencyMs)
-                            i
-                        }
-                    }
-                    // Phase-1 hoisted prefetch
-                    nodes.forEach { it.prefetch(ctx) }
-                    ctx.sealBlueprints()
-                    // Phase-2 sequential await
-                    nodes.sumOf { it.await() }
-                }
-                assertEquals(28, total)
-            }
-
-            val seqMs = seqNs / 1_000_000.0
-            val cascadeMs = cascadeNs / 1_000_000.0
-            val speedup = seqMs / cascadeMs
-
-            println(
-                "[BENCH][Macro-1 8-node DAG fan-out] seq=%.1f ms | cascade=%.1f ms | speedup=%.2fx"
-                    .format(seqMs, cascadeMs, speedup)
-            )
-            assertTrue(seqMs >= 150.0, "Sequential baseline unexpectedly fast: $seqMs ms")
-            assertTrue(cascadeMs < 65.0, "Cascade fan-out exceeded 65 ms goal: $cascadeMs ms")
-            assertTrue(speedup >= 3.0, "Cascade speedup below 3.0x goal: ${speedup}x")
+            assertEquals(28, sum)
         }
+
+        // Cascade hoisted Phase-1 prefetch + Phase-2 await
+        val cascadeNs = measureNanoTime {
+            val total = cascadeWithContext { ctx ->
+                val nodes = List(fanOut) { i ->
+                    ctx.lazyValue(key = i, location = "rpc-$i") {
+                        delay(rpcLatencyMs)
+                        i
+                    }
+                }
+                // Phase-1 hoisted prefetch
+                nodes.forEach { it.prefetch(ctx) }
+                ctx.sealBlueprints()
+                // Phase-2 sequential await
+                nodes.sumOf { it.await() }
+            }
+            assertEquals(28, total)
+        }
+
+        val seqMs = seqNs / 1_000_000.0
+        val cascadeMs = cascadeNs / 1_000_000.0
+        val speedup = seqMs / cascadeMs
+
+        println(
+            "[BENCH][Macro-1 8-node DAG fan-out] seq=%.1f ms | cascade=%.1f ms | speedup=%.2fx"
+                .format(seqMs, cascadeMs, speedup),
+        )
+        assertTrue(seqMs >= 150.0, "Sequential baseline unexpectedly fast: $seqMs ms")
+        assertTrue(cascadeMs < 65.0, "Cascade fan-out exceeded 65 ms goal: $cascadeMs ms")
+        assertTrue(speedup >= 3.0, "Cascade speedup below 3.0x goal: ${speedup}x")
+    }
 
     // -------------------------------------------------------------------------
     // MACRO-BENCHMARK 2: 500 Concurrent Requests End-to-End Pipeline
@@ -263,61 +262,60 @@ class CascadePerformanceBenchmarkTest {
     // Goal: < 1500 ms (> 300 req/sec), retained heap after GC < 16 MB
     // -------------------------------------------------------------------------
     @Test
-    fun `Macro 2 - 500 concurrent end-to-end Cascade request graphs meet throughput and zero-leak memory goals`() =
-        runBlocking(Dispatchers.Default) {
-            // Warmup
-            repeat(20) { r ->
-                cascadeWithContext { ctx ->
-                    val a = ctx.lazyValue(1, "a") { r + 1 }
-                    val b = ctx.lazyValue(2, "b") { r + 2 }
-                    a.prefetch(ctx); b.prefetch(ctx); ctx.sealBlueprints()
-                    a.await() + b.await()
-                }
+    fun `Macro 2 - 500 concurrent end-to-end Cascade request graphs meet throughput and zero-leak memory goals`() = runBlocking(Dispatchers.Default) {
+        // Warmup
+        repeat(20) { r ->
+            cascadeWithContext { ctx ->
+                val a = ctx.lazyValue(1, "a") { r + 1 }
+                val b = ctx.lazyValue(2, "b") { r + 2 }
+                a.prefetch(ctx); b.prefetch(ctx); ctx.sealBlueprints()
+                a.await() + b.await()
             }
-
-            val heapBefore = usedHeapBytesAfterGc()
-            val requestCount = 500
-            val elapsedNs = measureNanoTime {
-                val results = coroutineScope {
-                    List(requestCount) { reqId ->
-                        async(Dispatchers.Default) {
-                            cascadeWithContext { ctx ->
-                                val n1 = ctx.lazyValue(1, "n1") { reqId + 1 }
-                                val n2 = ctx.lazyValue(2, "n2") { reqId * 2 }
-                                val n3 = ctx.lazyValue(3, "n3") { reqId + 3 }
-                                val n4 = ctx.lazyValue(4, "n4") { reqId + 4 }
-                                n1.prefetch(ctx); n2.prefetch(ctx); n3.prefetch(ctx); n4.prefetch(ctx)
-                                ctx.sealBlueprints()
-
-                                // MemoSlot shared across two calls in same request
-                                val key = MemoizeKey("macro.memo", listOf(reqId % 10))
-                                val s1 = ctx.acquireMemoSlot(key)
-                                val memoVal = if (s1.isOwner) ctx.completeMemoSlot(s1, reqId % 10) else s1.awaitValue() as Int
-
-                                // WarmStream zip + take
-                                val sA = RandomAccessSource(20) { it }
-                                val sB = RandomAccessSource(20) { it * 2 }
-                                val streamSum = sA.zip(sB) { x, y -> x + y }.take(5).awaitCollectToList(ctx).sum()
-
-                                n1.await() + n2.await() + n3.await() + n4.await() + memoVal + streamSum
-                            }
-                        }
-                    }.awaitAll()
-                }
-                assertEquals(requestCount, results.size)
-            }
-
-            val heapAfter = usedHeapBytesAfterGc()
-            val elapsedMs = elapsedNs / 1_000_000.0
-            val reqPerSec = requestCount / (elapsedMs / 1000.0)
-            val retainedMb = maxOf(0L, heapAfter - heapBefore) / (1024.0 * 1024.0)
-
-            println(
-                "[BENCH][Macro-2 500 concurrent requests] %.1f ms | %.0f req/sec | retained=%.2f MB"
-                    .format(elapsedMs, reqPerSec, retainedMb)
-            )
-            assertTrue(elapsedMs < 1500.0, "500 concurrent requests exceeded 1500 ms goal: $elapsedMs ms")
-            assertTrue(reqPerSec > 300.0, "Throughput below 300 req/sec goal: $reqPerSec req/sec")
-            assertTrue(retainedMb < 16.0, "Retained heap after GC exceeded 16 MB goal: $retainedMb MB")
         }
+
+        val heapBefore = usedHeapBytesAfterGc()
+        val requestCount = 500
+        val elapsedNs = measureNanoTime {
+            val results = coroutineScope {
+                List(requestCount) { reqId ->
+                    async(Dispatchers.Default) {
+                        cascadeWithContext { ctx ->
+                            val n1 = ctx.lazyValue(1, "n1") { reqId + 1 }
+                            val n2 = ctx.lazyValue(2, "n2") { reqId * 2 }
+                            val n3 = ctx.lazyValue(3, "n3") { reqId + 3 }
+                            val n4 = ctx.lazyValue(4, "n4") { reqId + 4 }
+                            n1.prefetch(ctx); n2.prefetch(ctx); n3.prefetch(ctx); n4.prefetch(ctx)
+                            ctx.sealBlueprints()
+
+                            // MemoSlot shared across two calls in same request
+                            val key = MemoizeKey("macro.memo", listOf(reqId % 10))
+                            val s1 = ctx.acquireMemoSlot(key)
+                            val memoVal = if (s1.isOwner) ctx.completeMemoSlot(s1, reqId % 10) else s1.awaitValue() as Int
+
+                            // WarmStream zip + take
+                            val sA = RandomAccessSource(20) { it }
+                            val sB = RandomAccessSource(20) { it * 2 }
+                            val streamSum = sA.zip(sB) { x, y -> x + y }.take(5).awaitCollectToList(ctx).sum()
+
+                            n1.await() + n2.await() + n3.await() + n4.await() + memoVal + streamSum
+                        }
+                    }
+                }.awaitAll()
+            }
+            assertEquals(requestCount, results.size)
+        }
+
+        val heapAfter = usedHeapBytesAfterGc()
+        val elapsedMs = elapsedNs / 1_000_000.0
+        val reqPerSec = requestCount / (elapsedMs / 1000.0)
+        val retainedMb = maxOf(0L, heapAfter - heapBefore) / (1024.0 * 1024.0)
+
+        println(
+            "[BENCH][Macro-2 500 concurrent requests] %.1f ms | %.0f req/sec | retained=%.2f MB"
+                .format(elapsedMs, reqPerSec, retainedMb),
+        )
+        assertTrue(elapsedMs < 1500.0, "500 concurrent requests exceeded 1500 ms goal: $elapsedMs ms")
+        assertTrue(reqPerSec > 300.0, "Throughput below 300 req/sec goal: $reqPerSec req/sec")
+        assertTrue(retainedMb < 16.0, "Retained heap after GC exceeded 16 MB goal: $retainedMb MB")
+    }
 }

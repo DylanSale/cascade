@@ -26,7 +26,7 @@ class CascadeControlFlowAndErrorTest {
         cls: Class<*>,
         instance: Any,
         methodName: String,
-        vararg args: Any?
+        vararg args: Any?,
     ): Any? {
         val method = cls.declaredMethods.first { it.name == methodName }
         return kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont: Continuation<Any?> ->

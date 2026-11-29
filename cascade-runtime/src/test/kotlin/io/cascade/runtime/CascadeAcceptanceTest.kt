@@ -58,7 +58,7 @@ class CascadeAcceptanceTest {
             val joined = context.node(
                 key = 12,
                 location = "Test2.kt:3",
-                prefetch = { listOf(rpcA, rpcB) }
+                prefetch = { listOf(rpcA, rpcB) },
             ) {
                 val a = rpcA.await()
                 val b = rpcB.await()
@@ -108,7 +108,7 @@ class CascadeAcceptanceTest {
         assertEquals(itemCount, receivedCount)
         assertTrue(
             maxWindowObserved <= 1,
-            "Expected maxWindowSizeObserved <= 1 for single consumer, got $maxWindowObserved"
+            "Expected maxWindowSizeObserved <= 1 for single consumer, got $maxWindowObserved",
         )
     }
 
@@ -133,7 +133,7 @@ class CascadeAcceptanceTest {
             val footerNode = context.node(
                 key = 31,
                 location = "Test4.kt:2",
-                onReserveTickets = { listOf(blueprint.registerConsumer()) }
+                onReserveTickets = { listOf(blueprint.registerConsumer()) },
             ) { tickets ->
                 @Suppress("UNCHECKED_CAST")
                 val footerCursor = (tickets[0] as StreamTicket<Int>).openCursor(context)
@@ -149,7 +149,9 @@ class CascadeAcceptanceTest {
             val primaryCursor = blueprint.openCursor(context)
             val hoistedFooter = if (includeFooter) {
                 footerNode.prefetch(context)
-            } else null
+            } else {
+                null
+            }
 
             context.sealBlueprints()
 
@@ -186,7 +188,7 @@ class CascadeAcceptanceTest {
             val auditNode = context.node(
                 key = 41,
                 location = "Test5.kt:2",
-                onReserveTickets = { listOf(blueprint.registerConsumer()) }
+                onReserveTickets = { listOf(blueprint.registerConsumer()) },
             ) { tickets ->
                 auditCalls.incrementAndGet()
                 @Suppress("UNCHECKED_CAST")
@@ -250,7 +252,7 @@ class CascadeAcceptanceTest {
             val auditNode = context.node(
                 key = 51,
                 location = "Test6.kt:2",
-                onReserveTickets = { listOf(blueprint.registerConsumer()) }
+                onReserveTickets = { listOf(blueprint.registerConsumer()) },
             ) { tickets ->
                 auditStartTime.compareAndSet(-1, (currentTime - startTime).toInt())
                 delay(50) // Audit RPC setup takes 50ms

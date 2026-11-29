@@ -14,14 +14,14 @@ This repository implements **Cascade** (`io.cascade`), a Kotlin K2 compiler plug
 
 - **Gradle**: `9.9.3` (`./gradlew`)
 - **Kotlin**: `2.4.21` (K2 FIR + IR, `allWarningsAsErrors = true` across all modules)
-- **JVM Toolchain**: `25`
+- **JVM Toolchain**: `25` (`JvmTarget.JVM_21` bytecode, `explicitApi()` + `-Werror`)
 - **Test & Verification Stack**: JUnit Jupiter `6.1.3`, Kotest Property `6.2.7`, [JetBrains Lincheck](https://github.com/JetBrains/lincheck) `3.7`, Lean `4.36.0`
 
 ```bash
 # Build Lean 4 proof library (required before running verifyIr tests)
 lean -o cascade-proof/CascadeProof.olean cascade-proof/CascadeProof.lean
 
-# Run full build + all 84 tests (unit, compiler, property, Lincheck, Lean verifyIr, benchmarks)
+# Run full build + all 112 tests (unit, compiler, property, Lincheck, Lean verifyIr, benchmarks)
 ./gradlew clean check
 ```
 

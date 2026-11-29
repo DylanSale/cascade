@@ -27,11 +27,11 @@ public class CascadeGradlePlugin : KotlinCompilerPluginSupportPlugin {
     public override fun getPluginArtifact(): SubpluginArtifact = SubpluginArtifact(
         groupId = "io.cascade",
         artifactId = "cascade-compiler",
-        version = "0.1.0-SNAPSHOT"
+        version = "0.1.0-SNAPSHOT",
     )
 
     public override fun applyToCompilation(
-        kotlinCompilation: KotlinCompilation<*>
+        kotlinCompilation: KotlinCompilation<*>,
     ): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.target.project
         val extension = project.extensions.findByType(CascadeExtension::class.java) ?: CascadeExtension()
@@ -39,7 +39,7 @@ public class CascadeGradlePlugin : KotlinCompilerPluginSupportPlugin {
             listOf(
                 SubpluginOption(key = "verifyIr", value = extension.verifyIr.toString()),
                 SubpluginOption(key = "leanBinary", value = extension.leanBinary),
-                SubpluginOption(key = "leanProofDir", value = extension.leanProofDir)
+                SubpluginOption(key = "leanProofDir", value = extension.leanProofDir),
             )
         }
     }

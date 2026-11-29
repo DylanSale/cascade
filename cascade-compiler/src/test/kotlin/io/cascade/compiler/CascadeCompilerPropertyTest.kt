@@ -90,7 +90,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "PropOracleSample.kt"
+            fileName = "PropOracleSample.kt",
         )
 
         assertTrue(compiled.isSuccess, "Compilation failed: ${compiled.errors}")
@@ -98,7 +98,7 @@ import io.cascade.runtime.cascadeWithContext
         val ctor = clazz.getDeclaredConstructor(
             AtomicInteger::class.java,
             AtomicInteger::class.java,
-            AtomicInteger::class.java
+            AtomicInteger::class.java,
         )
         val exec = clazz.getMethod(
             "execute",
@@ -108,7 +108,7 @@ import io.cascade.runtime.cascadeWithContext
             Long::class.javaPrimitiveType,
             Long::class.javaPrimitiveType,
             Long::class.javaPrimitiveType,
-            kotlin.coroutines.Continuation::class.java
+            kotlin.coroutines.Continuation::class.java,
         )
 
         checkAll(
@@ -118,7 +118,7 @@ import io.cascade.runtime.cascadeWithContext
             Arb.long(10L..60L),
             Arb.long(10L..60L),
             Arb.long(10L..60L),
-            Arb.long(10L..60L)
+            Arb.long(10L..60L),
         ) { flagA, mode, baseDelay, delayA, delayB, branchDelay ->
             val condCalls = AtomicInteger(0)
             val primaryCalls = AtomicInteger(0)
@@ -144,7 +144,7 @@ import io.cascade.runtime.cascadeWithContext
             assertEquals(expectedValue, actual, "Semantic equivalence failed for flagA=$flagA, mode=$mode")
             assertTrue(
                 elapsed <= sequentialTime,
-                "Lowered virtual time ($elapsed) must never exceed sequential time ($sequentialTime)"
+                "Lowered virtual time ($elapsed) must never exceed sequential time ($sequentialTime)",
             )
             assertTrue(condCalls.get() <= 1, "checkMode must evaluate at most once (got ${condCalls.get()})")
             assertEquals(if (takePrimary) 1 else 0, primaryCalls.get(), "primaryCalls mismatch")

@@ -20,19 +20,19 @@ internal class CascadeFirCheckersExtension(session: FirSession) : FirAdditionalC
     override val expressionCheckers: ExpressionCheckers = object : ExpressionCheckers() {
         override val functionCallCheckers: Set<FirFunctionCallChecker> = setOf(
             FirCascadeCallChecker,
-            FirCascadeSafetyChecker.CallChecker
+            FirCascadeSafetyChecker.CallChecker,
         )
         override val tryExpressionCheckers: Set<FirTryExpressionChecker> = setOf(
-            FirCascadeSafetyChecker.TryChecker
+            FirCascadeSafetyChecker.TryChecker,
         )
         override val blockCheckers: Set<FirBlockChecker> = setOf(
-            FirCascadeSafetyChecker.BlockChecker
+            FirCascadeSafetyChecker.BlockChecker,
         )
     }
 
     override val declarationCheckers: DeclarationCheckers = object : DeclarationCheckers() {
         override val namedFunctionCheckers: Set<FirNamedFunctionChecker> = setOf(
-            FirCascadeSafetyChecker.FunctionChecker
+            FirCascadeSafetyChecker.FunctionChecker,
         )
     }
 }

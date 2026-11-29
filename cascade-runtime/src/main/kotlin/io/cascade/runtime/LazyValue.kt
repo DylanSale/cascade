@@ -1,8 +1,8 @@
 package io.cascade.runtime
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicReference
@@ -57,7 +57,7 @@ internal class LazyValueImpl<T>(
     private val location: String,
     private val onReserveTickets: () -> List<StreamTicket<*>> = ::emptyList,
     private val prefetchDeps: () -> List<LazyValue<*>> = ::emptyList,
-    private val compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T
+    private val compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T,
 ) : LazyValue<T> {
 
     private val lock = Any()
@@ -116,17 +116,14 @@ internal class LazyValueImpl<T>(
         return resultDeferred
     }
 
-    override fun prefetch(context: GraphContext): Deferred<T> =
-        prefetchWithTrace(context, emptyList())
+    override fun prefetch(context: GraphContext): Deferred<T> = prefetchWithTrace(context, emptyList())
 
     override fun reserveGate(context: GraphContext): ValueGate<T> {
         val tickets = reserveTicketsOnce()
         return ValueGateImpl(this, context, tickets)
     }
 
-    override suspend fun await(): T {
-        return prefetch(context).await()
-    }
+    override suspend fun await(): T = prefetch(context).await()
 }
 
 /**
@@ -135,14 +132,14 @@ internal class LazyValueImpl<T>(
 private enum class GateState {
     RESERVED,
     OPENED,
-    RELEASED
+    RELEASED,
 }
 
 @OptIn(InternalCascadeApi::class)
 internal class ValueGateImpl<T>(
     private val node: LazyValueImpl<T>,
     private val context: GraphContext,
-    private val tickets: List<StreamTicket<*>>
+    private val tickets: List<StreamTicket<*>>,
 ) : ValueGate<T> {
 
     private val state = AtomicReference(GateState.RESERVED)
@@ -176,6 +173,5 @@ internal class ValueGateImpl<T>(
 public fun <T> GraphContext.lazyValue(
     key: Int = 0,
     location: String = "unknown",
-    block: suspend () -> T
+    block: suspend () -> T,
 ): LazyValue<T> = node(key = key, location = location) { block() }
-

@@ -10,7 +10,7 @@ import kotlin.coroutines.coroutineContext
  * created by [cascade].
  */
 internal class CascadeContextElement(
-    val graphContext: GraphContext
+    val graphContext: GraphContext,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<CascadeContextElement>
 }
@@ -22,11 +22,10 @@ private val unkeyedNodeSeq = AtomicInteger(0)
  * Used by built-in `@Cascade` DSL functions and compiler-lowered call sites.
  */
 @InternalCascadeApi
-public suspend fun currentGraphContext(): GraphContext =
-    coroutineContext[CascadeContextElement]?.graphContext
-        ?: throw IllegalStateException(
-            "No active Cascade GraphContext in coroutineContext. Call inside cascade { ... } or a @Cascade function."
-        )
+public suspend fun currentGraphContext(): GraphContext = coroutineContext[CascadeContextElement]?.graphContext
+    ?: throw IllegalStateException(
+        "No active Cascade GraphContext in coroutineContext. Call inside cascade { ... } or a @Cascade function.",
+    )
 
 /**
  * Creates a lazily evaluated [LazyValue] node in the implicit [GraphContext].
@@ -39,7 +38,7 @@ public suspend fun currentGraphContext(): GraphContext =
 public suspend fun <T> cascadeValue(
     key: Any? = null,
     location: String = "cascadeValue",
-    block: suspend () -> T
+    block: suspend () -> T,
 ): LazyValue<T> {
     val ctx = currentGraphContext()
     val nodeKey = key?.hashCode() ?: (0x4000_0000 xor unkeyedNodeSeq.incrementAndGet())
@@ -55,7 +54,7 @@ public suspend fun <T> cascadeValue(
 public suspend fun <T> cascadeStream(
     key: Any? = null,
     location: String = "cascadeStream",
-    factory: () -> WarmStream<T>
+    factory: () -> WarmStream<T>,
 ): WarmStream<T> {
     val ctx = currentGraphContext()
     val streamKey = key?.hashCode() ?: (0x5000_0000 xor unkeyedNodeSeq.incrementAndGet())
@@ -70,7 +69,7 @@ public suspend fun <T> cascadeRandomAccessStream(
     size: Int,
     @Suppress("UNUSED_PARAMETER") key: Any? = null,
     @Suppress("UNUSED_PARAMETER") location: String = "cascadeRandomAccessStream",
-    fetch: suspend (Int) -> T
+    fetch: suspend (Int) -> T,
 ): WarmStream<T> {
     @OptIn(InternalCascadeApi::class)
     currentGraphContext() // verifies active cascade context

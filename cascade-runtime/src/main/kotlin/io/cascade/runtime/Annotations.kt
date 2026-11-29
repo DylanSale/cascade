@@ -7,14 +7,14 @@ package io.cascade.runtime
  */
 @RequiresOptIn(
     level = RequiresOptIn.Level.ERROR,
-    message = "This is an internal Cascade compiler/runtime API and may change without notice."
+    message = "This is an internal Cascade compiler/runtime API and may change without notice.",
 )
 @Retention(AnnotationRetention.BINARY)
 @Target(
     AnnotationTarget.CLASS,
     AnnotationTarget.FUNCTION,
     AnnotationTarget.PROPERTY,
-    AnnotationTarget.TYPEALIAS
+    AnnotationTarget.TYPEALIAS,
 )
 public annotation class InternalCascadeApi
 
@@ -45,5 +45,5 @@ public annotation class Memoize
 @Retention(AnnotationRetention.BINARY)
 public annotation class BatchGroup(
     public val groupName: String = "",
-    public val windowMs: Long = 2L
+    public val windowMs: Long = 2L,
 )

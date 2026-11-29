@@ -25,26 +25,26 @@ public class CascadeCommandLineProcessor : CommandLineProcessor {
             optionName = "verifyIr",
             valueDescription = "<true|false>",
             description = "Run Lean 4 translation validation (cascade_verify) on every lowered @Cascade function.",
-            required = false
+            required = false,
         ),
         CliOption(
             optionName = "leanBinary",
             valueDescription = "<path>",
             description = "Path to the Lean 4 binary for verifyIr.",
-            required = false
+            required = false,
         ),
         CliOption(
             optionName = "leanProofDir",
             valueDescription = "<path>",
             description = "Path to directory containing compiled CascadeProof.olean.",
-            required = false
-        )
+            required = false,
+        ),
     )
 
     public override fun processOption(
         option: AbstractCliOption,
         value: String,
-        configuration: CompilerConfiguration
+        configuration: CompilerConfiguration,
     ) {
         when (option.optionName) {
             "verifyIr" -> configuration.put(CascadeConfigurationKeys.VERIFY_IR, value.toBoolean())

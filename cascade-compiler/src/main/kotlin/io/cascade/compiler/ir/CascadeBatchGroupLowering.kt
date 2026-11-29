@@ -44,7 +44,7 @@ import org.jetbrains.kotlin.name.SpecialNames
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 internal class CascadeBatchGroupLowering(
-    private val pluginContext: IrPluginContext
+    private val pluginContext: IrPluginContext,
 ) : IrElementTransformerVoid() {
 
     private val cascadeFqName = FqName("io.cascade.runtime.Cascade")
@@ -133,46 +133,49 @@ internal class CascadeBatchGroupLowering(
                 stmt.parent = lambdaFn
             }
         }
-        lambdaBody.transformChildren(object : IrElementTransformerVoid() {
-            override fun visitGetValue(expression: IrGetValue): IrExpression {
-                if (expression.symbol == idsParam.symbol) {
-                    return IrGetValueImpl(
-                        expression.startOffset,
-                        expression.endOffset,
-                        lambdaKeysParam.type,
-                        lambdaKeysParam.symbol,
-                        expression.origin
-                    )
+        lambdaBody.transformChildren(
+            object : IrElementTransformerVoid() {
+                override fun visitGetValue(expression: IrGetValue): IrExpression {
+                    if (expression.symbol == idsParam.symbol) {
+                        return IrGetValueImpl(
+                            expression.startOffset,
+                            expression.endOffset,
+                            lambdaKeysParam.type,
+                            lambdaKeysParam.symbol,
+                            expression.origin,
+                        )
+                    }
+                    return super.visitGetValue(expression)
                 }
-                return super.visitGetValue(expression)
-            }
 
-            override fun visitReturn(expression: IrReturn): IrExpression {
-                val visited = super.visitReturn(expression) as IrReturn
-                if (visited.returnTargetSymbol == declaration.symbol) {
-                    return IrReturnImpl(
-                        visited.startOffset,
-                        visited.endOffset,
-                        visited.type,
-                        lambdaFn.symbol,
-                        visited.value
-                    )
+                override fun visitReturn(expression: IrReturn): IrExpression {
+                    val visited = super.visitReturn(expression) as IrReturn
+                    if (visited.returnTargetSymbol == declaration.symbol) {
+                        return IrReturnImpl(
+                            visited.startOffset,
+                            visited.endOffset,
+                            visited.type,
+                            lambdaFn.symbol,
+                            visited.value,
+                        )
+                    }
+                    return visited
                 }
-                return visited
-            }
-        }, null)
+            },
+            null,
+        )
         lambdaFn.body = lambdaBody
 
         val suspendFnType = pluginContext.irBuiltIns.suspendFunctionN(1).typeWith(
             idsParam.type,
-            declaration.returnType
+            declaration.returnType,
         )
         val lambdaExpr = IrFunctionExpressionImpl(
             startOffset = UNDEFINED_OFFSET,
             endOffset = UNDEFINED_OFFSET,
             type = suspendFnType,
             function = lambdaFn,
-            origin = IrStatementOrigin.LAMBDA
+            origin = IrStatementOrigin.LAMBDA,
         )
 
         val schedulerType = schedulerClass.typeWith(keyType, valueType)
@@ -181,7 +184,7 @@ internal class CascadeBatchGroupLowering(
             endOffset = UNDEFINED_OFFSET,
             type = schedulerType,
             symbol = batchQueueFn,
-            typeArgumentsCount = 2
+            typeArgumentsCount = 2,
         ).apply {
             typeArguments[0] = keyType
             typeArguments[1] = valueType
@@ -189,19 +192,19 @@ internal class CascadeBatchGroupLowering(
                 UNDEFINED_OFFSET,
                 UNDEFINED_OFFSET,
                 contextParam.type,
-                contextParam.symbol
+                contextParam.symbol,
             )
             arguments[1] = IrConstImpl.string(
                 UNDEFINED_OFFSET,
                 UNDEFINED_OFFSET,
                 pluginContext.irBuiltIns.stringType,
-                groupName
+                groupName,
             )
             arguments[2] = IrConstImpl.long(
                 UNDEFINED_OFFSET,
                 UNDEFINED_OFFSET,
                 pluginContext.irBuiltIns.longType,
-                windowMs
+                windowMs,
             )
             arguments[3] = lambdaExpr
         }
@@ -211,14 +214,14 @@ internal class CascadeBatchGroupLowering(
             endOffset = UNDEFINED_OFFSET,
             type = declaration.returnType,
             symbol = requestAllFn,
-            typeArgumentsCount = 0
+            typeArgumentsCount = 0,
         ).apply {
             dispatchReceiver = batchQueueCall
             arguments[1] = IrGetValueImpl(
                 UNDEFINED_OFFSET,
                 UNDEFINED_OFFSET,
                 idsParam.type,
-                idsParam.symbol
+                idsParam.symbol,
             )
         }
 
@@ -229,8 +232,8 @@ internal class CascadeBatchGroupLowering(
                 endOffset = UNDEFINED_OFFSET,
                 type = pluginContext.irBuiltIns.nothingType,
                 returnTargetSymbol = declaration.symbol,
-                value = requestAllCall
-            )
+                value = requestAllCall,
+            ),
         )
 
         return super.visitSimpleFunction(declaration)

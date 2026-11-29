@@ -32,7 +32,14 @@ dependencies {
 tasks.test {
     dependsOn(tasks.jar)
     useJUnitPlatform()
-    systemProperty("cascade.plugin.jar", tasks.jar.get().archiveFile.get().asFile.absolutePath)
+    systemProperty(
+        "cascade.plugin.jar",
+        tasks.jar
+            .get()
+            .archiveFile
+            .get()
+            .asFile.absolutePath,
+    )
     systemProperty("cascade.lean.proof.dir", rootProject.file("cascade-proof").absolutePath)
     val localLean = file("${System.getProperty("user.home")}/.local/lean-4.36.0-linux/bin/lean")
     systemProperty("cascade.lean.binary", if (localLean.exists()) localLean.absolutePath else "lean")

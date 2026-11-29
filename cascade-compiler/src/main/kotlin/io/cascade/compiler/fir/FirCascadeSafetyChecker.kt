@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirNamedFunctionCh
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirBlockChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
+import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
@@ -25,10 +26,10 @@ import org.jetbrains.kotlin.fir.expressions.FirWhenExpression
 import org.jetbrains.kotlin.fir.expressions.FirWhileLoop
 import org.jetbrains.kotlin.fir.references.toResolvedCallableSymbol
 import org.jetbrains.kotlin.fir.references.toResolvedVariableSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirVariableSymbol
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
-import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.name.StandardClassIds
 
 /**
@@ -51,19 +52,19 @@ internal object FirCascadeSafetyChecker {
         "java.lang.RuntimeException",
         "java.lang.IllegalStateException",
         "kotlin.IllegalStateException",
-        "kotlin.RuntimeException"
+        "kotlin.RuntimeException",
     )
 
     private val cancellationExceptionNames = setOf(
         "kotlin.coroutines.cancellation.CancellationException",
         "kotlinx.coroutines.CancellationException",
-        "java.util.concurrent.CancellationException"
+        "java.util.concurrent.CancellationException",
     )
 
     private val nodeBuilderFqNames = setOf(
         "io.cascade.runtime.cascadeValue",
         "io.cascade.runtime.cascadeStream",
-        "io.cascade.runtime.cascadeRandomAccessStream"
+        "io.cascade.runtime.cascadeRandomAccessStream",
     )
 
     private val demandCallFqNames = setOf(
@@ -71,7 +72,7 @@ internal object FirCascadeSafetyChecker {
         "io.cascade.runtime.collectToList",
         "io.cascade.runtime.awaitCollectToList",
         "io.cascade.runtime.awaitAll",
-        "io.cascade.runtime.ValueGate.openAndAwait"
+        "io.cascade.runtime.ValueGate.openAndAwait",
     )
 
     private fun blockRethrowsCancellationException(block: FirBlock): Boolean {
@@ -123,6 +124,7 @@ internal object FirCascadeSafetyChecker {
                 "kotlinx.coroutines.withTimeout" -> {
                     reporter.reportOn(expression.source, CascadeDiagnostics.RAW_WITH_TIMEOUT_IN_CASCADE)
                 }
+
                 "kotlinx.coroutines.flow.toList" -> {
                     reporter.reportOn(expression.source, CascadeDiagnostics.BLOCKING_TO_LIST_IN_CASCADE)
                 }
@@ -163,17 +165,20 @@ internal object FirCascadeSafetyChecker {
         context(context: CheckerContext, reporter: DiagnosticReporter)
         override fun check(expression: FirBlock) {
             if (!isInsideCascadeContext(context)) return
+            // Only analyze top-level function/lambda body blocks to avoid duplicate diagnostics on nested blocks
+            val parent = context.containingElements.dropLast(1).lastOrNull()
+            if (parent !is FirFunction) return
 
             var seenDemand = false
-            val mutableVars = mutableSetOf<Name>()
-            val postDemandVars = mutableSetOf<Name>()
+            val mutableVars = mutableSetOf<FirVariableSymbol<*>>()
+            val postDemandVars = mutableSetOf<FirVariableSymbol<*>>()
 
             for (stmt in expression.statements) {
                 if (stmt is FirProperty && stmt.isVar) {
-                    mutableVars.add(stmt.name)
+                    mutableVars.add(stmt.symbol)
                 }
 
-                // 1. Check any builder calls inside this statement
+                // 1. Check any builder or dynamic @Cascade calls inside this statement
                 reportMonadicBuilders(
                     element = stmt,
                     seenDemand = seenDemand,
@@ -181,14 +186,14 @@ internal object FirCascadeSafetyChecker {
                     postDemandVars = postDemandVars,
                     inDynamicControlFlow = false,
                     context = context,
-                    reporter = reporter
+                    reporter = reporter,
                 )
 
                 // 2. Check if this statement introduces a demand / suspension point
                 if (containsDemandCall(stmt, context)) {
                     seenDemand = true
                     if (stmt is FirProperty) {
-                        postDemandVars.add(stmt.name)
+                        postDemandVars.add(stmt.symbol)
                     }
                 }
             }
@@ -197,11 +202,11 @@ internal object FirCascadeSafetyChecker {
         private fun reportMonadicBuilders(
             element: FirElement,
             seenDemand: Boolean,
-            mutableVars: Set<Name>,
-            postDemandVars: Set<Name>,
+            mutableVars: Set<FirVariableSymbol<*>>,
+            postDemandVars: Set<FirVariableSymbol<*>>,
             inDynamicControlFlow: Boolean,
             context: CheckerContext,
-            reporter: DiagnosticReporter
+            reporter: DiagnosticReporter,
         ) {
             element.accept(object : FirVisitorVoid() {
                 override fun visitElement(element: FirElement) {
@@ -216,7 +221,7 @@ internal object FirCascadeSafetyChecker {
                         postDemandVars = postDemandVars,
                         inDynamicControlFlow = true,
                         context = context,
-                        reporter = reporter
+                        reporter = reporter,
                     )
                 }
 
@@ -228,7 +233,7 @@ internal object FirCascadeSafetyChecker {
                         postDemandVars = postDemandVars,
                         inDynamicControlFlow = true,
                         context = context,
-                        reporter = reporter
+                        reporter = reporter,
                     )
                 }
 
@@ -236,9 +241,13 @@ internal object FirCascadeSafetyChecker {
                     val subjectDynamic = whenExpression.subjectVariable?.initializer?.let {
                         isDataDependentExpr(it, mutableVars, postDemandVars, context)
                     } ?: false
+                    var anyPriorBranchDynamic = subjectDynamic
                     for (branch in whenExpression.branches) {
-                        val condDynamic = subjectDynamic ||
+                        val condDynamic = anyPriorBranchDynamic ||
                             isDataDependentExpr(branch.condition, mutableVars, postDemandVars, context)
+                        if (condDynamic) {
+                            anyPriorBranchDynamic = true
+                        }
                         reportMonadicBuilders(
                             branch.result,
                             seenDemand = seenDemand,
@@ -246,7 +255,7 @@ internal object FirCascadeSafetyChecker {
                             postDemandVars = postDemandVars,
                             inDynamicControlFlow = inDynamicControlFlow || condDynamic,
                             context = context,
-                            reporter = reporter
+                            reporter = reporter,
                         )
                     }
                 }
@@ -259,7 +268,7 @@ internal object FirCascadeSafetyChecker {
                             context(context, reporter) {
                                 reporter.reportOn(
                                     functionCall.source,
-                                    CascadeDiagnostics.MONADIC_NODE_DECLARATION_IN_CASCADE
+                                    CascadeDiagnostics.MONADIC_NODE_DECLARATION_IN_CASCADE,
                                 )
                             }
                         }
@@ -274,7 +283,7 @@ internal object FirCascadeSafetyChecker {
                         context(context, reporter) {
                             reporter.reportOn(
                                 functionCall.source,
-                                CascadeDiagnostics.DYNAMIC_CASCADE_CALL_IN_TIER3
+                                CascadeDiagnostics.DYNAMIC_CASCADE_CALL_IN_TIER3,
                             )
                         }
                     }
@@ -285,9 +294,9 @@ internal object FirCascadeSafetyChecker {
 
         private fun isDataDependentExpr(
             expr: FirElement,
-            mutableVars: Set<Name>,
-            postDemandVars: Set<Name>,
-            context: CheckerContext
+            mutableVars: Set<FirVariableSymbol<*>>,
+            postDemandVars: Set<FirVariableSymbol<*>>,
+            context: CheckerContext,
         ): Boolean {
             var dynamic = false
             expr.accept(object : FirVisitorVoid() {
@@ -296,8 +305,8 @@ internal object FirCascadeSafetyChecker {
                 }
 
                 override fun visitPropertyAccessExpression(propertyAccessExpression: FirPropertyAccessExpression) {
-                    val name = propertyAccessExpression.calleeReference.toResolvedVariableSymbol()?.name
-                    if (name != null && (name in mutableVars || name in postDemandVars)) {
+                    val sym = propertyAccessExpression.calleeReference.toResolvedVariableSymbol()
+                    if (sym != null && (sym in mutableVars || sym in postDemandVars)) {
                         dynamic = true
                     }
                     super.visitPropertyAccessExpression(propertyAccessExpression)

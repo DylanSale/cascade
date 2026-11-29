@@ -48,7 +48,7 @@ class CascadeEdgeCaseRuntimeTest {
         val root = (caught as? CascadeExecutionException)?.cause ?: caught
         assertTrue(
             root is IllegalStateException && root.message == "A_FAILED",
-            "Expected A_FAILED first in sequential order, got: $root"
+            "Expected A_FAILED first in sequential order, got: $root",
         )
     }
 
@@ -76,10 +76,12 @@ class CascadeEdgeCaseRuntimeTest {
         }
         assertEquals(1, executions.get(), "Failing LazyValue must execute producer at most once")
         assertEquals(17, errors.size)
-        assertTrue(errors.all { err ->
-            val root = (err as? CascadeExecutionException)?.cause ?: err
-            root is IllegalStateException && root.message == "FAIL_ONCE"
-        })
+        assertTrue(
+            errors.all { err ->
+                val root = (err as? CascadeExecutionException)?.cause ?: err
+                root is IllegalStateException && root.message == "FAIL_ONCE"
+            },
+        )
     }
 
     @Test
@@ -101,7 +103,7 @@ class CascadeEdgeCaseRuntimeTest {
                     context = ctx,
                     location = "cancel-node",
                     onReserveTickets = { listOf(ticket) },
-                    compute = { 1 }
+                    compute = { 1 },
                 )
                 val gate = node.reserveGate(ctx)
                 try {
@@ -122,47 +124,46 @@ class CascadeEdgeCaseRuntimeTest {
     }
 
     @Test
-    fun `Mid-stream producer failure wakes all parked GatedEvictingLog readers without deadlock`() =
-        runBlocking(Dispatchers.Default) {
-            val log = GatedEvictingLog<Int>()
-            val t1 = log.registerTicket(0)
-            val t2 = log.registerTicket(0)
+    fun `Mid-stream producer failure wakes all parked GatedEvictingLog readers without deadlock`() = runBlocking(Dispatchers.Default) {
+        val log = GatedEvictingLog<Int>()
+        val t1 = log.registerTicket(0)
+        val t2 = log.registerTicket(0)
 
-            val r1 = async(Dispatchers.Default) {
-                try {
-                    assertEquals(1, log.readAt(t1, 0).value)
-                    log.advanceTicket(t1, 1)
-                    log.readAt(t1, 1) // parks until producer fails
-                    null
-                } catch (e: RuntimeException) {
-                    e
-                } finally {
-                    log.releaseTicket(t1)
-                }
+        val r1 = async(Dispatchers.Default) {
+            try {
+                assertEquals(1, log.readAt(t1, 0).value)
+                log.advanceTicket(t1, 1)
+                log.readAt(t1, 1) // parks until producer fails
+                null
+            } catch (e: RuntimeException) {
+                e
+            } finally {
+                log.releaseTicket(t1)
             }
-            val r2 = async(Dispatchers.Default) {
-                try {
-                    assertEquals(1, log.readAt(t2, 0).value)
-                    log.advanceTicket(t2, 1)
-                    log.readAt(t2, 1) // parks until producer fails
-                    null
-                } catch (e: RuntimeException) {
-                    e
-                } finally {
-                    log.releaseTicket(t2)
-                }
-            }
-
-            log.append(1)
-            delay(25)
-            log.markFailed(IllegalStateException("UPSTREAM_BOOM"))
-
-            val e1 = r1.await()
-            val e2 = r2.await()
-            assertTrue(e1 is IllegalStateException && e1.message == "UPSTREAM_BOOM")
-            assertTrue(e2 is IllegalStateException && e2.message == "UPSTREAM_BOOM")
-            assertEquals(0, log.currentWindowSize)
         }
+        val r2 = async(Dispatchers.Default) {
+            try {
+                assertEquals(1, log.readAt(t2, 0).value)
+                log.advanceTicket(t2, 1)
+                log.readAt(t2, 1) // parks until producer fails
+                null
+            } catch (e: RuntimeException) {
+                e
+            } finally {
+                log.releaseTicket(t2)
+            }
+        }
+
+        log.append(1)
+        delay(25)
+        log.markFailed(IllegalStateException("UPSTREAM_BOOM"))
+
+        val e1 = r1.await()
+        val e2 = r2.await()
+        assertTrue(e1 is IllegalStateException && e1.message == "UPSTREAM_BOOM")
+        assertTrue(e2 is IllegalStateException && e2.message == "UPSTREAM_BOOM")
+        assertEquals(0, log.currentWindowSize)
+    }
 
     @Test
     fun `Property - uneven zip and take release tickets and keep single-consumer window bounded`() = runBlocking {
@@ -170,7 +171,7 @@ class CascadeEdgeCaseRuntimeTest {
             40,
             Arb.int(0..30),
             Arb.int(0..30),
-            Arb.int(0..15)
+            Arb.int(0..15),
         ) { lenA, lenB, takeN ->
             // 1. Verify uneven zip + take produces exact expected prefix
             cascadeWithContext { ctx ->
@@ -212,7 +213,7 @@ class CascadeEdgeCaseRuntimeTest {
             assertEquals((0 until minOf(lenA, takeN)).toList(), collected)
             assertTrue(
                 log.maxWindowSizeObserved <= 1,
-                "Single-consumer window should stay <= 1, observed ${log.maxWindowSizeObserved}"
+                "Single-consumer window should stay <= 1, observed ${log.maxWindowSizeObserved}",
             )
             assertEquals(0, log.currentWindowSize)
         }

@@ -48,7 +48,7 @@ class ProductionFeaturesTest {
         val results = cascadeWithContext { context ->
             val batcher = context.batchQueue<String, String>(
                 groupName = "spannerProducts",
-                windowMs = 5L
+                windowMs = 5L,
             ) { keys ->
                 batchInvocations.incrementAndGet()
                 batchSizes.add(keys.size)
@@ -79,7 +79,7 @@ class ProductionFeaturesTest {
                 val parent = context.node(
                     key = 101,
                     location = "ParentFlow.kt:18",
-                    prefetch = { listOf(leaf) }
+                    prefetch = { listOf(leaf) },
                 ) {
                     leaf.await()
                 }

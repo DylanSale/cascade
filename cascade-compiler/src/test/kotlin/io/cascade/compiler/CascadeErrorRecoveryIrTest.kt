@@ -23,7 +23,7 @@ class CascadeErrorRecoveryIrTest {
         cls: Class<*>,
         instance: Any,
         methodName: String,
-        vararg args: Any?
+        vararg args: Any?,
     ): Any? {
         val method = cls.declaredMethods.first { it.name == methodName }
         return kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont: Continuation<Any?> ->
@@ -137,7 +137,7 @@ class CascadeErrorRecoveryIrTest {
                     val gated = ctx.node(
                         key = 2,
                         location = "gated",
-                        onReserveTickets = { listOf(ticket) }
+                        onReserveTickets = { listOf(ticket) },
                     ) { 99 }
                     invokeSuspendMethod(cls, instance, "failBeforeGate", trigger, gated, ctx, 0)
                 }

@@ -34,7 +34,7 @@ class CascadeRuntimePropertyTest {
             Arb.int(0..150),
             Arb.int(0..180),
             Arb.int(0..180),
-            Arb.int(0..80)
+            Arb.int(0..80),
         ) { size, skipA, skipB, takeN ->
             val fetchedLeft = BitSet(size)
             val fetchedRight = BitSet(size)
@@ -101,7 +101,7 @@ class CascadeRuntimePropertyTest {
             PropTestConfig(iterations = 50),
             Arb.int(1..40),
             Arb.list(Arb.int(0..4), 1..5),
-            Arb.list(Arb.int(0..10), 1..5)
+            Arb.list(Arb.int(0..10), 1..5),
         ) { itemCount, delays, skips ->
             val consumerCount = minOf(delays.size, skips.size)
             var maxWindow = 0
@@ -160,7 +160,7 @@ class CascadeRuntimePropertyTest {
             PropTestConfig(iterations = 60),
             Arb.int(1..60),
             Arb.int(-1..70),
-            Arb.int(1..3)
+            Arb.int(1..3),
         ) { streamSize, triggerIdx, extraReleases ->
             val auditCalls = AtomicInteger(0)
             var finalWindow = -1
@@ -175,7 +175,7 @@ class CascadeRuntimePropertyTest {
                 val auditNode = ctx.node(
                     key = 11,
                     location = "PropGate.kt:2",
-                    onReserveTickets = { listOf(bp.registerConsumer()) }
+                    onReserveTickets = { listOf(bp.registerConsumer()) },
                 ) { tickets ->
                     auditCalls.incrementAndGet()
                     @Suppress("UNCHECKED_CAST")
@@ -224,7 +224,7 @@ class CascadeRuntimePropertyTest {
     fun `property - BatchGroupScheduler coalesces concurrent keys, deduplicates duplicates, and matches sequential values`() = runTest {
         checkAll(
             PropTestConfig(iterations = 50),
-            Arb.list(Arb.string(1..4, Codepoint.alphanumeric()), 1..25)
+            Arb.list(Arb.string(1..4, Codepoint.alphanumeric()), 1..25),
         ) { keys ->
             val batchInvocations = AtomicInteger(0)
             val seenBatchKeys = CopyOnWriteArrayList<List<String>>()
@@ -232,7 +232,7 @@ class CascadeRuntimePropertyTest {
             val results = cascadeWithContext { ctx ->
                 val batcher = ctx.batchQueue<String, String>(
                     groupName = "propBatch",
-                    windowMs = 5L
+                    windowMs = 5L,
                 ) { batchKeys ->
                     batchInvocations.incrementAndGet()
                     seenBatchKeys.add(batchKeys)
@@ -250,7 +250,7 @@ class CascadeRuntimePropertyTest {
             assertEquals(
                 keys.distinct().toSet(),
                 seenBatchKeys.single().toSet(),
-                "Batch must deduplicate duplicate keys in the same window"
+                "Batch must deduplicate duplicate keys in the same window",
             )
             assertEquals(keys.distinct().size, seenBatchKeys.single().size)
         }
@@ -260,7 +260,7 @@ class CascadeRuntimePropertyTest {
     fun `property - Memoize executes once per distinct arg including nulls and dead branches execute 0 times`() = runTest {
         checkAll(
             PropTestConfig(iterations = 60),
-            Arb.list(Arb.int(-4..4).orNull(0.3), 1..20)
+            Arb.list(Arb.int(-4..4).orNull(0.3), 1..20),
         ) { args ->
             val computeCalls = AtomicInteger(0)
             val deadBranchCalls = AtomicInteger(0)
@@ -275,8 +275,9 @@ class CascadeRuntimePropertyTest {
 
                 args.map { arg ->
                     val slot = ctx.acquireMemoSlot(MemoizeKey("propMemo", listOf(arg)))
-                    if (!slot.isOwner) slot.awaitValue() as Int?
-                    else {
+                    if (!slot.isOwner) {
+                        slot.awaitValue() as Int?
+                    } else {
                         computeCalls.incrementAndGet()
                         ctx.completeMemoSlot(slot, arg?.let { it * 2 })
                     }

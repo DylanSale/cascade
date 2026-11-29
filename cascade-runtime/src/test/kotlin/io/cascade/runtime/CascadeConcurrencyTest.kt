@@ -19,291 +19,287 @@ import kotlin.concurrent.thread
 class CascadeConcurrencyTest {
 
     @Test
-    fun `Lincheck verifies ValueGate mutual exclusion between triggerEarlyPrefetch and releaseUnused`() =
-        Lincheck.runConcurrentTest {
-            val prefetchCount = AtomicInteger(0)
-            val releasedCount = AtomicInteger(0)
+    fun `Lincheck verifies ValueGate mutual exclusion between triggerEarlyPrefetch and releaseUnused`() = Lincheck.runConcurrentTest {
+        val prefetchCount = AtomicInteger(0)
+        val releasedCount = AtomicInteger(0)
+        val ticket = object : StreamTicket<Int> {
+            override fun openCursor(context: GraphContext): StreamCursor<Int> = error("unused")
+            override fun release() {
+                releasedCount.incrementAndGet()
+            }
+        }
+
+        runBlocking {
+            val ctx = DefaultGraphContext(this)
+            val node = LazyValueImpl(
+                context = ctx,
+                location = "gate-test",
+                onReserveTickets = { listOf(ticket) },
+                compute = {
+                    prefetchCount.incrementAndGet()
+                    42
+                },
+            )
+            val gate = node.reserveGate(ctx)
+
+            val t1 = thread { gate.triggerEarlyPrefetch() }
+            val t2 = thread { runBlocking { gate.releaseUnused() } }
+            t1.join()
+            t2.join()
+
+            // Mutual exclusion invariant (matches `gate_mutual_exclusion` in CascadeProof.lean):
+            // Either early prefetch won (prefetchCount == 1, releasedCount == 0)
+            // OR releaseUnused won (prefetchCount == 0, releasedCount == 1). Never both!
+            val prefetched = prefetchCount.get()
+            val released = releasedCount.get()
+            assertFalse(
+                prefetched > 0 && released > 0,
+                "TOCTOU violation: both triggerEarlyPrefetch ($prefetched) and releaseUnused ($released) succeeded",
+            )
+            assertTrue(
+                prefetched == 1 || released == 1,
+                "Progress violation: neither transition succeeded (prefetched=$prefetched, released=$released)",
+            )
+        }
+    }
+
+    @Test
+    fun `Lincheck verifies LazyValue executes compute at most once under concurrent prefetch and await`() = Lincheck.runConcurrentTest {
+        val invocations = AtomicInteger(0)
+        runBlocking {
+            val ctx = DefaultGraphContext(this)
+            val lazy = ctx.lazyValue(key = 1, location = "lincheck-lazy") {
+                invocations.incrementAndGet()
+                99
+            }
+            val r1 = AtomicInteger(-1)
+            val r2 = AtomicInteger(-1)
+            val t1 = thread { r1.set(runBlocking { lazy.await() }) }
+            val t2 = thread { r2.set(runBlocking { lazy.prefetch(ctx).await() }) }
+            t1.join()
+            t2.join()
+
+            assertEquals(1, invocations.get(), "LazyValue compute must run exactly once")
+            assertEquals(99, r1.get())
+            assertEquals(99, r2.get())
+        }
+    }
+
+    @Test
+    fun `Multi-threaded stress hammer verifies LazyValue at-most-once and cache coherence across 64 coroutines`() = runBlocking(Dispatchers.Default) {
+        repeat(50) { round ->
+            val invocations = AtomicInteger(0)
+            cascadeWithContext { ctx ->
+                val shared = ctx.lazyValue(key = round, location = "hammer-$round") {
+                    invocations.incrementAndGet()
+                    delay(1)
+                    round * 7 + 13
+                }
+                val results = coroutineScope {
+                    List(64) { idx ->
+                        async(Dispatchers.Default) {
+                            if (idx % 2 == 0) {
+                                shared.prefetch(ctx).await()
+                            } else {
+                                shared.await()
+                            }
+                        }
+                    }.awaitAll()
+                }
+                assertEquals(1, invocations.get(), "Compute must execute exactly once per request")
+                assertTrue(results.all { it == round * 7 + 13 })
+            }
+        }
+    }
+
+    @Test
+    fun `Multi-threaded stress hammer verifies ValueGate mutual exclusion across 200 races`() = runBlocking(Dispatchers.Default) {
+        repeat(200) {
+            val prefetched = AtomicBoolean(false)
+            val released = AtomicBoolean(false)
             val ticket = object : StreamTicket<Int> {
                 override fun openCursor(context: GraphContext): StreamCursor<Int> = error("unused")
                 override fun release() {
-                    releasedCount.incrementAndGet()
+                    released.set(true)
                 }
             }
+            val ctx = DefaultGraphContext(this)
+            val node = LazyValueImpl(
+                context = ctx,
+                location = "hammer-gate",
+                onReserveTickets = { listOf(ticket) },
+                compute = {
+                    prefetched.set(true)
+                    1
+                },
+            )
+            val gate = node.reserveGate(ctx)
 
-            runBlocking {
-                val ctx = DefaultGraphContext(this)
-                val node = LazyValueImpl(
-                    context = ctx,
-                    location = "gate-test",
-                    onReserveTickets = { listOf(ticket) },
-                    compute = {
-                        prefetchCount.incrementAndGet()
-                        42
-                    }
-                )
-                val gate = node.reserveGate(ctx)
+            val j1 = launch(Dispatchers.Default) { gate.triggerEarlyPrefetch() }
+            val j2 = launch(Dispatchers.Default) { gate.releaseUnused() }
+            j1.join()
+            j2.join()
 
-                val t1 = thread { gate.triggerEarlyPrefetch() }
-                val t2 = thread { runBlocking { gate.releaseUnused() } }
-                t1.join()
-                t2.join()
-
-                // Mutual exclusion invariant (matches `gate_mutual_exclusion` in CascadeProof.lean):
-                // Either early prefetch won (prefetchCount == 1, releasedCount == 0)
-                // OR releaseUnused won (prefetchCount == 0, releasedCount == 1). Never both!
-                val prefetched = prefetchCount.get()
-                val released = releasedCount.get()
-                assertFalse(
-                    prefetched > 0 && released > 0,
-                    "TOCTOU violation: both triggerEarlyPrefetch ($prefetched) and releaseUnused ($released) succeeded"
-                )
-                assertTrue(
-                    prefetched == 1 || released == 1,
-                    "Progress violation: neither transition succeeded (prefetched=$prefetched, released=$released)"
-                )
-            }
+            assertFalse(
+                prefetched.get() && released.get(),
+                "Both triggerEarlyPrefetch and releaseUnused fired in the same race",
+            )
+            assertTrue(
+                prefetched.get() || released.get(),
+                "Neither transition fired",
+            )
         }
+    }
 
     @Test
-    fun `Lincheck verifies LazyValue executes compute at most once under concurrent prefetch and await`() =
-        Lincheck.runConcurrentTest {
-            val invocations = AtomicInteger(0)
-            runBlocking {
-                val ctx = DefaultGraphContext(this)
-                val lazy = ctx.lazyValue(key = 1, location = "lincheck-lazy") {
-                    invocations.incrementAndGet()
-                    99
+    fun `Multi-threaded stress hammer verifies GatedEvictingLog read safety and zero-leak flush`() = runBlocking(Dispatchers.Default) {
+        repeat(20) {
+            val log = GatedEvictingLog<Int>()
+            val itemCount = 100
+            val ticketIds = List(4) { log.registerTicket(0) }
+
+            val producer = launch(Dispatchers.Default) {
+                for (i in 0 until itemCount) {
+                    log.append(i)
                 }
-                val r1 = AtomicInteger(-1)
-                val r2 = AtomicInteger(-1)
-                val t1 = thread { r1.set(runBlocking { lazy.await() }) }
-                val t2 = thread { r2.set(runBlocking { lazy.prefetch(ctx).await() }) }
-                t1.join()
-                t2.join()
-
-                assertEquals(1, invocations.get(), "LazyValue compute must run exactly once")
-                assertEquals(99, r1.get())
-                assertEquals(99, r2.get())
+                log.markCompleted()
             }
-        }
 
-    @Test
-    fun `Multi-threaded stress hammer verifies LazyValue at-most-once and cache coherence across 64 coroutines`() =
-        runBlocking(Dispatchers.Default) {
-            repeat(50) { round ->
-                val invocations = AtomicInteger(0)
-                cascadeWithContext { ctx ->
-                    val shared = ctx.lazyValue(key = round, location = "hammer-$round") {
-                        invocations.incrementAndGet()
-                        delay(1)
-                        round * 7 + 13
+            val consumers = ticketIds.map { tid ->
+                async(Dispatchers.Default) {
+                    val seen = mutableListOf<Int>()
+                    var idx = 0
+                    try {
+                        while (true) {
+                            val res = log.readAt(tid, idx)
+                            if (res.isDone) break
+                            seen.add(res.value)
+                            idx++
+                            log.advanceTicket(tid, idx)
+                        }
+                    } finally {
+                        log.releaseTicket(tid)
                     }
-                    val results = coroutineScope {
-                        List(64) { idx ->
-                            async(Dispatchers.Default) {
-                                if (idx % 2 == 0) shared.prefetch(ctx).await()
-                                else shared.await()
-                            }
-                        }.awaitAll()
-                    }
-                    assertEquals(1, invocations.get(), "Compute must execute exactly once per request")
-                    assertTrue(results.all { it == round * 7 + 13 })
+                    seen
                 }
             }
-        }
 
-    @Test
-    fun `Multi-threaded stress hammer verifies ValueGate mutual exclusion across 200 races`() =
-        runBlocking(Dispatchers.Default) {
-            repeat(200) {
-                val prefetched = AtomicBoolean(false)
-                val released = AtomicBoolean(false)
-                val ticket = object : StreamTicket<Int> {
-                    override fun openCursor(context: GraphContext): StreamCursor<Int> = error("unused")
-                    override fun release() {
-                        released.set(true)
-                    }
-                }
-                val ctx = DefaultGraphContext(this)
-                val node = LazyValueImpl(
-                    context = ctx,
-                    location = "hammer-gate",
-                    onReserveTickets = { listOf(ticket) },
-                    compute = {
-                        prefetched.set(true)
-                        1
-                    }
-                )
-                val gate = node.reserveGate(ctx)
-
-                val j1 = launch(Dispatchers.Default) { gate.triggerEarlyPrefetch() }
-                val j2 = launch(Dispatchers.Default) { gate.releaseUnused() }
-                j1.join()
-                j2.join()
-
-                assertFalse(
-                    prefetched.get() && released.get(),
-                    "Both triggerEarlyPrefetch and releaseUnused fired in the same race"
-                )
-                assertTrue(
-                    prefetched.get() || released.get(),
-                    "Neither transition fired"
-                )
+            producer.join()
+            val allSeen = consumers.awaitAll()
+            val expected = (0 until itemCount).toList()
+            for (seen in allSeen) {
+                assertEquals(expected, seen)
             }
+            assertEquals(0, log.currentWindowSize, "Sliding window must flush to 0 after all tickets release")
         }
+    }
 
     @Test
-    fun `Multi-threaded stress hammer verifies GatedEvictingLog read safety and zero-leak flush`() =
-        runBlocking(Dispatchers.Default) {
-            repeat(20) {
-                val log = GatedEvictingLog<Int>()
-                val itemCount = 100
-                val ticketIds = List(4) { log.registerTicket(0) }
+    fun `Lincheck verifies MemoSlot prevents thundering herd across concurrent callers`() = Lincheck.runConcurrentTest {
+        val owners = AtomicInteger(0)
+        runBlocking {
+            val ctx = DefaultGraphContext(this)
+            val key = MemoizeKey("fn", listOf("k"))
+            val r1 = AtomicInteger(-1)
+            val r2 = AtomicInteger(-1)
 
-                val producer = launch(Dispatchers.Default) {
-                    for (i in 0 until itemCount) {
-                        log.append(i)
+            val t1 = thread {
+                runBlocking {
+                    val slot = ctx.acquireMemoSlot(key)
+                    if (slot.isOwner) {
+                        owners.incrementAndGet()
+                        r1.set(ctx.completeMemoSlot(slot, 77))
+                    } else {
+                        r1.set(slot.awaitValue() as Int)
                     }
-                    log.markCompleted()
                 }
+            }
+            val t2 = thread {
+                runBlocking {
+                    val slot = ctx.acquireMemoSlot(key)
+                    if (slot.isOwner) {
+                        owners.incrementAndGet()
+                        r2.set(ctx.completeMemoSlot(slot, 77))
+                    } else {
+                        r2.set(slot.awaitValue() as Int)
+                    }
+                }
+            }
+            t1.join()
+            t2.join()
 
-                val consumers = ticketIds.map { tid ->
+            assertEquals(1, owners.get(), "Exactly one thread must own the MemoSlot")
+            assertEquals(77, r1.get())
+            assertEquals(77, r2.get())
+        }
+    }
+
+    @Test
+    fun `Multi-threaded stress hammer verifies BatchGroupScheduler coalescing, multi-window flush, and failure isolation`() = runBlocking(Dispatchers.Default) {
+        // 1. Duplicate key coalescing + multi-window back-to-back flush
+        val batchCalls = AtomicInteger(0)
+        val totalKeysSent = AtomicInteger(0)
+        cascadeWithContext { ctx ->
+            val scheduler = ctx.batchQueue<Int, String>(groupName = "hammer-batch", windowMs = 10L) { keys ->
+                batchCalls.incrementAndGet()
+                totalKeysSent.addAndGet(keys.size)
+                delay(5)
+                keys.associateWith { "v-$it" }
+            }
+
+            // Wave 1: 32 coroutines requesting only 4 distinct keys concurrently
+            val wave1 = coroutineScope {
+                List(32) { idx ->
                     async(Dispatchers.Default) {
-                        val seen = mutableListOf<Int>()
-                        var idx = 0
-                        try {
-                            while (true) {
-                                val res = log.readAt(tid, idx)
-                                if (res.isDone) break
-                                seen.add(res.value)
-                                idx++
-                                log.advanceTicket(tid, idx)
-                            }
-                        } finally {
-                            log.releaseTicket(tid)
-                        }
-                        seen
+                        scheduler.request(idx % 4)
                     }
-                }
+                }.awaitAll()
+            }
+            for (i in wave1.indices) {
+                assertEquals("v-${i % 4}", wave1[i])
+            }
+            assertTrue(totalKeysSent.get() <= 8, "Duplicate keys must coalesce within windows")
 
-                producer.join()
-                val allSeen = consumers.awaitAll()
-                val expected = (0 until itemCount).toList()
-                for (seen in allSeen) {
-                    assertEquals(expected, seen)
-                }
-                assertEquals(0, log.currentWindowSize, "Sliding window must flush to 0 after all tickets release")
+            // Wave 2: immediately after flush, new requests must cleanly open a fresh window
+            val wave2 = coroutineScope {
+                List(16) { idx ->
+                    async(Dispatchers.Default) {
+                        scheduler.request(100 + (idx % 4))
+                    }
+                }.awaitAll()
+            }
+            for (i in wave2.indices) {
+                assertEquals("v-${100 + (i % 4)}", wave2[i])
             }
         }
 
-    @Test
-    fun `Lincheck verifies MemoSlot prevents thundering herd across concurrent callers`() =
-        Lincheck.runConcurrentTest {
-            val owners = AtomicInteger(0)
-            runBlocking {
-                val ctx = DefaultGraphContext(this)
-                val key = MemoizeKey("fn", listOf("k"))
-                val r1 = AtomicInteger(-1)
-                val r2 = AtomicInteger(-1)
-
-                val t1 = thread {
-                    runBlocking {
-                        val slot = ctx.acquireMemoSlot(key)
-                        if (slot.isOwner) {
-                            owners.incrementAndGet()
-                            r1.set(ctx.completeMemoSlot(slot, 77))
-                        } else {
-                            r1.set(slot.awaitValue() as Int)
-                        }
-                    }
+        // 2. Partial/failing batch isolates failure without poisoning subsequent batches
+        val shouldFail = AtomicBoolean(true)
+        cascadeWithContext { ctx ->
+            val scheduler = ctx.batchQueue<Int, String>(groupName = "fail-batch", windowMs = 5L) { keys ->
+                if (shouldFail.get()) {
+                    throw IllegalStateException("BATCH_DOWN")
                 }
-                val t2 = thread {
-                    runBlocking {
-                        val slot = ctx.acquireMemoSlot(key)
-                        if (slot.isOwner) {
-                            owners.incrementAndGet()
-                            r2.set(ctx.completeMemoSlot(slot, 77))
-                        } else {
-                            r2.set(slot.awaitValue() as Int)
-                        }
-                    }
-                }
-                t1.join()
-                t2.join()
-
-                assertEquals(1, owners.get(), "Exactly one thread must own the MemoSlot")
-                assertEquals(77, r1.get())
-                assertEquals(77, r2.get())
+                keys.associateWith { "ok-$it" }
             }
+
+            val failedWave = coroutineScope {
+                List(8) { idx ->
+                    async(Dispatchers.Default) {
+                        runCatching { scheduler.request(idx) }.exceptionOrNull()
+                    }
+                }.awaitAll()
+            }
+            assertTrue(failedWave.all { it is IllegalStateException && it.message == "BATCH_DOWN" })
+
+            // Next batch recovers cleanly
+            shouldFail.set(false)
+            val recoveredWave = coroutineScope {
+                List(8) { idx ->
+                    async(Dispatchers.Default) { scheduler.request(idx) }
+                }.awaitAll()
+            }
+            assertEquals((0 until 8).map { "ok-$it" }, recoveredWave)
         }
-
-    @Test
-    fun `Multi-threaded stress hammer verifies BatchGroupScheduler coalescing, multi-window flush, and failure isolation`() =
-        runBlocking(Dispatchers.Default) {
-            // 1. Duplicate key coalescing + multi-window back-to-back flush
-            val batchCalls = AtomicInteger(0)
-            val totalKeysSent = AtomicInteger(0)
-            cascadeWithContext { ctx ->
-                val scheduler = ctx.batchQueue<Int, String>(groupName = "hammer-batch", windowMs = 10L) { keys ->
-                    batchCalls.incrementAndGet()
-                    totalKeysSent.addAndGet(keys.size)
-                    delay(5)
-                    keys.associateWith { "v-$it" }
-                }
-
-                // Wave 1: 32 coroutines requesting only 4 distinct keys concurrently
-                val wave1 = coroutineScope {
-                    List(32) { idx ->
-                        async(Dispatchers.Default) {
-                            scheduler.request(idx % 4)
-                        }
-                    }.awaitAll()
-                }
-                for (i in wave1.indices) {
-                    assertEquals("v-${i % 4}", wave1[i])
-                }
-                assertTrue(totalKeysSent.get() <= 8, "Duplicate keys must coalesce within windows")
-
-                // Wave 2: immediately after flush, new requests must cleanly open a fresh window
-                val wave2 = coroutineScope {
-                    List(16) { idx ->
-                        async(Dispatchers.Default) {
-                            scheduler.request(100 + (idx % 4))
-                        }
-                    }.awaitAll()
-                }
-                for (i in wave2.indices) {
-                    assertEquals("v-${100 + (i % 4)}", wave2[i])
-                }
-            }
-
-            // 2. Partial/failing batch isolates failure without poisoning subsequent batches
-            val shouldFail = AtomicBoolean(true)
-            cascadeWithContext { ctx ->
-                val scheduler = ctx.batchQueue<Int, String>(groupName = "fail-batch", windowMs = 5L) { keys ->
-                    if (shouldFail.get()) {
-                        throw IllegalStateException("BATCH_DOWN")
-                    }
-                    keys.associateWith { "ok-$it" }
-                }
-
-                val failedWave = coroutineScope {
-                    List(8) { idx ->
-                        async(Dispatchers.Default) {
-                            runCatching { scheduler.request(idx) }.exceptionOrNull()
-                        }
-                    }.awaitAll()
-                }
-                assertTrue(failedWave.all { it is IllegalStateException && it.message == "BATCH_DOWN" })
-
-                // Next batch recovers cleanly
-                shouldFail.set(false)
-                val recoveredWave = coroutineScope {
-                    List(8) { idx ->
-                        async(Dispatchers.Default) { scheduler.request(idx) }
-                    }.awaitAll()
-                }
-                assertEquals((0 until 8).map { "ok-$it" }, recoveredWave)
-            }
-        }
+    }
 }

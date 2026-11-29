@@ -84,7 +84,7 @@ import io.cascade.runtime.cascadeWithContext
         val result = CascadeCompilerTestHarness.compile(
             sourceCode = source,
             fileName = "OrderSideTapPipeline.kt",
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Expected compilation success, got: ${result.errors}")
 
@@ -92,13 +92,13 @@ import io.cascade.runtime.cascadeWithContext
         val ctor = cls.getDeclaredConstructor(
             AtomicInteger::class.java,
             AtomicInteger::class.java,
-            CopyOnWriteArrayList::class.java
+            CopyOnWriteArrayList::class.java,
         )
         val runMethod = cls.getMethod(
             "run",
             Boolean::class.javaPrimitiveType,
             Int::class.javaPrimitiveType,
-            kotlin.coroutines.Continuation::class.java
+            kotlin.coroutines.Continuation::class.java,
         )
 
         runBlocking {

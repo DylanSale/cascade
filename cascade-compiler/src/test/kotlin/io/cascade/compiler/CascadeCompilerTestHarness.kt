@@ -14,13 +14,13 @@ import java.nio.file.Files
 data class CompilationMessage(
     val severity: CompilerMessageSeverity,
     val message: String,
-    val location: CompilerMessageSourceLocation?
+    val location: CompilerMessageSourceLocation?,
 )
 
 data class CompilationResult(
     val exitCode: ExitCode,
     val outputDir: File,
-    val messages: List<CompilationMessage>
+    val messages: List<CompilationMessage>,
 ) {
     val isSuccess: Boolean get() = exitCode == ExitCode.OK
 
@@ -51,7 +51,7 @@ object CascadeCompilerTestHarness {
         leanBinary: String? = System.getProperty("cascade.lean.binary"),
         leanProofDir: String? = System.getProperty("cascade.lean.proof.dir"),
         optInInternalApi: Boolean = true,
-        extraClasspath: List<String> = emptyList()
+        extraClasspath: List<String> = emptyList(),
     ): CompilationResult {
         val tempDir = Files.createTempDirectory("cascade-compiler-test").toFile()
         val srcDir = File(tempDir, "src").apply { mkdirs() }
@@ -64,13 +64,12 @@ object CascadeCompilerTestHarness {
                 collected.clear()
             }
 
-            override fun hasErrors(): Boolean =
-                collected.any { it.severity.isError }
+            override fun hasErrors(): Boolean = collected.any { it.severity.isError }
 
             override fun report(
                 severity: CompilerMessageSeverity,
                 message: String,
-                location: CompilerMessageSourceLocation?
+                location: CompilerMessageSourceLocation?,
             ) {
                 collected.add(CompilationMessage(severity, message, location))
             }

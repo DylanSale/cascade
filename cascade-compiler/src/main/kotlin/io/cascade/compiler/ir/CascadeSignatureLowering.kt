@@ -34,7 +34,7 @@ import org.jetbrains.kotlin.name.Name
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 internal class CascadeSignatureLowering(
-    private val pluginContext: IrPluginContext
+    private val pluginContext: IrPluginContext,
 ) {
     private val cascadeFqName = FqName("io.cascade.runtime.Cascade")
     private val graphContextClassId = ClassId.topLevel(FqName("io.cascade.runtime.GraphContext"))
@@ -48,7 +48,7 @@ internal class CascadeSignatureLowering(
 
     private val currentGraphContextSymbol by lazy {
         builtinsFinder.findFunctions(
-            CallableId(FqName("io.cascade.runtime"), Name.identifier("currentGraphContext"))
+            CallableId(FqName("io.cascade.runtime"), Name.identifier("currentGraphContext")),
         ).firstOrNull()
     }
 
@@ -57,133 +57,138 @@ internal class CascadeSignatureLowering(
         val transformed = mutableMapOf<IrSimpleFunctionSymbol, Int>()
 
         // Pass 1: Append synthetic `$context: GraphContext` and `$key: Int` to @Cascade functions
-        moduleFragment.transform(object : IrElementTransformerVoid() {
-            override fun visitSimpleFunction(declaration: IrSimpleFunction): IrStatement {
-                val isCascadeFn = declaration.hasAnnotation(cascadeFqName) ||
-                    declaration.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
-                if (isCascadeFn &&
-                    declaration.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }
-                ) {
-                    val originalParamCount = declaration.parameters.size
-                    declaration.addValueParameter {
-                        name = Name.identifier(CONTEXT_PARAM_NAME)
-                        type = ctxType
-                        origin = IrDeclarationOrigin.DEFINED
-                        kind = IrParameterKind.Regular
-                    }
-                    declaration.addValueParameter {
-                        name = Name.identifier(KEY_PARAM_NAME)
-                        type = pluginContext.irBuiltIns.intType
-                        origin = IrDeclarationOrigin.DEFINED
-                        kind = IrParameterKind.Regular
-                    }
-                    transformed[declaration.symbol] = originalParamCount
-                }
-                return super.visitSimpleFunction(declaration)
-            }
-        }, null)
-
-
-        // Pass 2: Thread `$context` and `$key` at every call site to a transformed @Cascade function
-        val contextStack = ArrayDeque<IrValueParameter>()
-
-        moduleFragment.transform(object : IrElementTransformerVoid() {
-            override fun visitFunction(declaration: IrFunction): IrStatement {
-                val ctxParam = declaration.parameters.firstOrNull {
-                    it.type.classFqName == graphContextFqName
-                }
-                if (ctxParam != null) {
-                    contextStack.addLast(ctxParam)
-                }
-                return try {
-                    super.visitFunction(declaration)
-                } finally {
-                    if (ctxParam != null) {
-                        contextStack.removeLast()
-                    }
-                }
-            }
-
-            override fun visitCall(expression: IrCall): IrExpression {
-                val visited = super.visitCall(expression) as IrCall
-                val owner = visited.symbol.owner
-                val originalParamCount = transformed[visited.symbol] ?: run {
-                    // Cross-module @Cascade function: Kotlin @Metadata serializes FIR params (before IR lowering),
-                    // so external @Cascade stubs from other modules/JARs don't yet list ($context, $key) in IR.
-                    // Mirror Compose's external-symbol transformer: patch the external stub once so call sites match
-                    // the compiled JVM bytecode signature of Module A (excluding built-in io.cascade.runtime DSL fns).
-                    val isRuntimeBuiltin = owner.fqNameWhenAvailable?.asString()?.startsWith("io.cascade.runtime.") == true
-                    val isExternalCascade = !isRuntimeBuiltin && (
-                        owner.hasAnnotation(cascadeFqName) ||
-                            owner.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
-                        )
-                    if (isExternalCascade && owner.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }) {
-                        val origCount = owner.parameters.size
-                        owner.addValueParameter {
+        moduleFragment.transform(
+            object : IrElementTransformerVoid() {
+                override fun visitSimpleFunction(declaration: IrSimpleFunction): IrStatement {
+                    val isCascadeFn = declaration.hasAnnotation(cascadeFqName) ||
+                        declaration.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
+                    if (isCascadeFn &&
+                        declaration.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }
+                    ) {
+                        val originalParamCount = declaration.parameters.size
+                        declaration.addValueParameter {
                             name = Name.identifier(CONTEXT_PARAM_NAME)
                             type = ctxType
                             origin = IrDeclarationOrigin.DEFINED
                             kind = IrParameterKind.Regular
                         }
-                        owner.addValueParameter {
+                        declaration.addValueParameter {
                             name = Name.identifier(KEY_PARAM_NAME)
                             type = pluginContext.irBuiltIns.intType
                             origin = IrDeclarationOrigin.DEFINED
                             kind = IrParameterKind.Regular
                         }
-                        transformed[visited.symbol] = origCount
-                        origCount
-                    } else {
-                        return visited
+                        transformed[declaration.symbol] = originalParamCount
+                    }
+                    return super.visitSimpleFunction(declaration)
+                }
+            },
+            null,
+        )
+
+        // Pass 2: Thread `$context` and `$key` at every call site to a transformed @Cascade function
+        val contextStack = ArrayDeque<IrValueParameter>()
+
+        moduleFragment.transform(
+            object : IrElementTransformerVoid() {
+                override fun visitFunction(declaration: IrFunction): IrStatement {
+                    val ctxParam = declaration.parameters.firstOrNull {
+                        it.type.classFqName == graphContextFqName
+                    }
+                    if (ctxParam != null) {
+                        contextStack.addLast(ctxParam)
+                    }
+                    return try {
+                        super.visitFunction(declaration)
+                    } finally {
+                        if (ctxParam != null) {
+                            contextStack.removeLast()
+                        }
                     }
                 }
-                val currentContext = contextStack.lastOrNull()
-                val contextExpr: IrExpression = if (currentContext != null) {
-                    IrGetValueImpl(
+
+                override fun visitCall(expression: IrCall): IrExpression {
+                    val visited = super.visitCall(expression) as IrCall
+                    val owner = visited.symbol.owner
+                    val originalParamCount = transformed[visited.symbol] ?: run {
+                        // Cross-module @Cascade function: Kotlin @Metadata serializes FIR params (before IR lowering),
+                        // so external @Cascade stubs from other modules/JARs don't yet list ($context, $key) in IR.
+                        // Mirror Compose's external-symbol transformer: patch the external stub once so call sites match
+                        // the compiled JVM bytecode signature of Module A (excluding built-in io.cascade.runtime DSL fns).
+                        val isRuntimeBuiltin = owner.fqNameWhenAvailable?.asString()?.startsWith("io.cascade.runtime.") == true
+                        val isExternalCascade = !isRuntimeBuiltin && (
+                            owner.hasAnnotation(cascadeFqName) ||
+                                owner.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
+                            )
+                        if (isExternalCascade && owner.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }) {
+                            val origCount = owner.parameters.size
+                            owner.addValueParameter {
+                                name = Name.identifier(CONTEXT_PARAM_NAME)
+                                type = ctxType
+                                origin = IrDeclarationOrigin.DEFINED
+                                kind = IrParameterKind.Regular
+                            }
+                            owner.addValueParameter {
+                                name = Name.identifier(KEY_PARAM_NAME)
+                                type = pluginContext.irBuiltIns.intType
+                                origin = IrDeclarationOrigin.DEFINED
+                                kind = IrParameterKind.Regular
+                            }
+                            transformed[visited.symbol] = origCount
+                            origCount
+                        } else {
+                            return visited
+                        }
+                    }
+                    val currentContext = contextStack.lastOrNull()
+                    val contextExpr: IrExpression = if (currentContext != null) {
+                        IrGetValueImpl(
+                            UNDEFINED_OFFSET,
+                            UNDEFINED_OFFSET,
+                            currentContext.type,
+                            currentContext.symbol,
+                        )
+                    } else {
+                        val getterSym = currentGraphContextSymbol ?: return visited
+                        IrCallImpl(
+                            startOffset = UNDEFINED_OFFSET,
+                            endOffset = UNDEFINED_OFFSET,
+                            type = ctxType,
+                            symbol = getterSym,
+                            typeArgumentsCount = 0,
+                        )
+                    }
+
+                    val callSiteKey = (visited.startOffset * 31) xor visited.symbol.owner.name.asString().hashCode()
+
+                    val rewritten = IrCallImpl(
+                        startOffset = visited.startOffset,
+                        endOffset = visited.endOffset,
+                        type = visited.type,
+                        symbol = visited.symbol,
+                        typeArgumentsCount = visited.typeArguments.size,
+                        origin = visited.origin,
+                        superQualifierSymbol = visited.superQualifierSymbol,
+                    )
+
+                    for (i in visited.typeArguments.indices) {
+                        rewritten.typeArguments[i] = visited.typeArguments[i]
+                    }
+                    for (i in 0 until originalParamCount) {
+                        rewritten.arguments[i] = visited.arguments[i]
+                    }
+                    rewritten.arguments[originalParamCount] = contextExpr
+                    rewritten.arguments[originalParamCount + 1] = IrConstImpl.int(
                         UNDEFINED_OFFSET,
                         UNDEFINED_OFFSET,
-                        currentContext.type,
-                        currentContext.symbol
+                        pluginContext.irBuiltIns.intType,
+                        callSiteKey,
                     )
-                } else {
-                    val getterSym = currentGraphContextSymbol ?: return visited
-                    IrCallImpl(
-                        startOffset = UNDEFINED_OFFSET,
-                        endOffset = UNDEFINED_OFFSET,
-                        type = ctxType,
-                        symbol = getterSym,
-                        typeArgumentsCount = 0
-                    )
+                    return rewritten
                 }
-
-                val callSiteKey = (visited.startOffset * 31) xor visited.symbol.owner.name.asString().hashCode()
-
-                val rewritten = IrCallImpl(
-                    startOffset = visited.startOffset,
-                    endOffset = visited.endOffset,
-                    type = visited.type,
-                    symbol = visited.symbol,
-                    typeArgumentsCount = visited.typeArguments.size,
-                    origin = visited.origin,
-                    superQualifierSymbol = visited.superQualifierSymbol
-                )
-
-                for (i in visited.typeArguments.indices) {
-                    rewritten.typeArguments[i] = visited.typeArguments[i]
-                }
-                for (i in 0 until originalParamCount) {
-                    rewritten.arguments[i] = visited.arguments[i]
-                }
-                rewritten.arguments[originalParamCount] = contextExpr
-                rewritten.arguments[originalParamCount + 1] = IrConstImpl.int(
-                    UNDEFINED_OFFSET,
-                    UNDEFINED_OFFSET,
-                    pluginContext.irBuiltIns.intType,
-                    callSiteKey
-                )
-                return rewritten
-            }
-        }, null)
+            },
+            null,
+        )
     }
 
     companion object {

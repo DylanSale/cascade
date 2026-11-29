@@ -21,7 +21,7 @@ import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 internal class CascadeIrGenerationExtension(
     private val verifyIr: Boolean = false,
     private val leanBinary: String? = null,
-    private val leanProofDir: String? = null
+    private val leanProofDir: String? = null,
 ) : IrGenerationExtension {
 
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
@@ -29,23 +29,29 @@ internal class CascadeIrGenerationExtension(
 
         val verifier = if (verifyIr) CascadeIrVerifier(leanBinary, leanProofDir) else null
         if (verifier != null) {
-            moduleFragment.transform(object : IrElementTransformerVoid() {
-                override fun visitFunction(declaration: IrFunction): IrStatement {
-                    verifier.snapshotBefore(declaration)
-                    return super.visitFunction(declaration)
-                }
-            }, null)
+            moduleFragment.transform(
+                object : IrElementTransformerVoid() {
+                    override fun visitFunction(declaration: IrFunction): IrStatement {
+                        verifier.snapshotBefore(declaration)
+                        return super.visitFunction(declaration)
+                    }
+                },
+                null,
+            )
         }
 
         moduleFragment.transform(CascadeDemandHoister(pluginContext), null)
 
         if (verifier != null) {
-            moduleFragment.transform(object : IrElementTransformerVoid() {
-                override fun visitFunction(declaration: IrFunction): IrStatement {
-                    verifier.verifyAfter(declaration)
-                    return super.visitFunction(declaration)
-                }
-            }, null)
+            moduleFragment.transform(
+                object : IrElementTransformerVoid() {
+                    override fun visitFunction(declaration: IrFunction): IrStatement {
+                        verifier.verifyAfter(declaration)
+                        return super.visitFunction(declaration)
+                    }
+                },
+                null,
+            )
         }
 
         moduleFragment.transform(CascadeMemoizeLowering(pluginContext), null)

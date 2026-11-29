@@ -7,24 +7,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
 
-/**
- * Synthesized Cascade data-flow stack trace showing the chain of @Cascade dependencies.
- */
-
 internal class CascadeTraceElement(
-    val trace: CascadeStackTrace
+    val trace: CascadeStackTrace,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<CascadeTraceElement>
 }
 
+/**
+ * Synthesized Cascade data-flow stack trace showing the chain of @Cascade dependencies.
+ */
 public data class CascadeStackTrace(public val frames: List<String> = emptyList()) {
     public fun append(location: String): CascadeStackTrace = CascadeStackTrace(frames + location)
 
@@ -36,12 +35,8 @@ public data class CascadeStackTrace(public val frames: List<String> = emptyList(
  */
 public class CascadeExecutionException(
     public val cascadeTrace: CascadeStackTrace,
-    cause: Throwable
+    cause: Throwable,
 ) : RuntimeException("Cascade node execution failed:\n  at ${cascadeTrace.format()}", cause)
-
-/**
- * Composite key for per-request [@Memoize] slot caching.
- */
 
 /**
  * Atomic per-request memoization slot preventing thundering-herd duplicate execution,
@@ -51,7 +46,7 @@ public class CascadeExecutionException(
 public class MemoSlot(
     public val isOwner: Boolean,
     internal val key: MemoizeKey,
-    internal val deferred: CompletableDeferred<Any?>
+    internal val deferred: CompletableDeferred<Any?>,
 ) {
     public suspend fun awaitValue(): Any? = deferred.await()
 
@@ -68,10 +63,13 @@ public class MemoSlot(
     }
 }
 
+/**
+ * Composite key for per-request [@Memoize] slot caching.
+ */
 @InternalCascadeApi
 public data class MemoizeKey(
     public val functionId: String,
-    public val args: List<Any?>
+    public val args: List<Any?>,
 )
 
 /**
@@ -81,7 +79,7 @@ public data class MemoizeKey(
 public class BatchGroupScheduler<K, V>(
     private val context: GraphContext,
     private val windowMs: Long,
-    private val batchFn: suspend (List<K>) -> Map<K, V>
+    private val batchFn: suspend (List<K>) -> Map<K, V>,
 ) {
     private val mutex = Mutex()
     private val pendingKeys = LinkedHashMap<K, CompletableDeferred<V>>()
@@ -163,17 +161,15 @@ public interface GraphContext {
         location: String,
         onReserveTickets: () -> List<StreamTicket<*>> = ::emptyList,
         prefetch: () -> List<LazyValue<*>> = ::emptyList,
-        compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T
+        compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T,
     ): LazyValue<T>
 
     @InternalCascadeApi
     public fun <T> memoizeStream(
         key: Int,
         location: String,
-        factory: () -> WarmStream<T>
+        factory: () -> WarmStream<T>,
     ): WarmStreamBlueprint<T>
-
-
 
     /** Atomically acquires a per-request memoization slot (owner computes, others await). */
     @InternalCascadeApi
@@ -191,7 +187,7 @@ public interface GraphContext {
     public fun <K, V> batchQueue(
         groupName: String,
         windowMs: Long = 2L,
-        batchFn: suspend (List<K>) -> Map<K, V>
+        batchFn: suspend (List<K>) -> Map<K, V>,
     ): BatchGroupScheduler<K, V>
 
     @InternalCascadeApi
@@ -206,7 +202,7 @@ internal class DefaultGraphContext(
     override val coroutineScope: CoroutineScope,
     override val callSiteTrace: CascadeStackTrace = CascadeStackTrace(),
     private val stallThresholdMs: Long? = null,
-    private val onStall: ((CascadeStackTrace, Long) -> Unit)? = null
+    private val onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
 ) : GraphContext {
 
     private val nodes = ConcurrentHashMap<Int, LazyValue<*>>()
@@ -214,36 +210,31 @@ internal class DefaultGraphContext(
     private val memoSlotCache = ConcurrentHashMap<MemoizeKey, CompletableDeferred<Any?>>()
     private val batchSchedulers = ConcurrentHashMap<String, BatchGroupScheduler<*, *>>()
 
-
     @Suppress("UNCHECKED_CAST")
     override fun <T> node(
         key: Int,
         location: String,
         onReserveTickets: () -> List<StreamTicket<*>>,
         prefetch: () -> List<LazyValue<*>>,
-        compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T
-    ): LazyValue<T> {
-        return nodes.computeIfAbsent(key) {
-            LazyValueImpl(
-                context = this,
-                location = location,
-                onReserveTickets = onReserveTickets,
-                prefetchDeps = prefetch,
-                compute = compute
-            )
-        } as LazyValue<T>
-    }
+        compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T,
+    ): LazyValue<T> = nodes.computeIfAbsent(key) {
+        LazyValueImpl(
+            context = this,
+            location = location,
+            onReserveTickets = onReserveTickets,
+            prefetchDeps = prefetch,
+            compute = compute,
+        )
+    } as LazyValue<T>
 
     @Suppress("UNCHECKED_CAST")
     override fun <T> memoizeStream(
         key: Int,
         location: String,
-        factory: () -> WarmStream<T>
-    ): WarmStreamBlueprint<T> {
-        return streamBlueprints.computeIfAbsent(key) {
-            WarmStreamBlueprint(this, location, factory)
-        } as WarmStreamBlueprint<T>
-    }
+        factory: () -> WarmStream<T>,
+    ): WarmStreamBlueprint<T> = streamBlueprints.computeIfAbsent(key) {
+        WarmStreamBlueprint(this, location, factory)
+    } as WarmStreamBlueprint<T>
 
     override fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot {
         memoSlotCache[memoKey]?.let { return MemoSlot(isOwner = false, key = memoKey, deferred = it) }
@@ -274,12 +265,10 @@ internal class DefaultGraphContext(
     override fun <K, V> batchQueue(
         groupName: String,
         windowMs: Long,
-        batchFn: suspend (List<K>) -> Map<K, V>
-    ): BatchGroupScheduler<K, V> {
-        return batchSchedulers.computeIfAbsent(groupName) {
-            BatchGroupScheduler(this, windowMs, batchFn)
-        } as BatchGroupScheduler<K, V>
-    }
+        batchFn: suspend (List<K>) -> Map<K, V>,
+    ): BatchGroupScheduler<K, V> = batchSchedulers.computeIfAbsent(groupName) {
+        BatchGroupScheduler(this, windowMs, batchFn)
+    } as BatchGroupScheduler<K, V>
 
     override fun sealBlueprints() {
         for (blueprint in streamBlueprints.values) {
@@ -296,7 +285,9 @@ internal class DefaultGraphContext(
                 delay(stallThresholdMs)
                 onStall.invoke(updated, stallThresholdMs)
             }
-        } else null
+        } else {
+            null
+        }
 
         return try {
             withContext(CascadeTraceElement(updated)) {
@@ -323,12 +314,12 @@ internal class DefaultGraphContext(
 public suspend fun <T> cascade(
     stallThresholdMs: Long? = null,
     onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
-    block: @Cascade suspend () -> T
+    block: @Cascade suspend () -> T,
 ): T = coroutineScope {
     val context = DefaultGraphContext(
         coroutineScope = this,
         stallThresholdMs = stallThresholdMs,
-        onStall = onStall
+        onStall = onStall,
     )
     withContext(CascadeContextElement(context)) {
         block()
@@ -343,12 +334,12 @@ public suspend fun <T> cascade(
 public suspend fun <T> cascadeWithContext(
     stallThresholdMs: Long? = null,
     onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
-    block: suspend (GraphContext) -> T
+    block: suspend (GraphContext) -> T,
 ): T = coroutineScope {
     val context = DefaultGraphContext(
         coroutineScope = this,
         stallThresholdMs = stallThresholdMs,
-        onStall = onStall
+        onStall = onStall,
     )
     withContext(CascadeContextElement(context)) {
         block(context)

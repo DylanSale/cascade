@@ -69,21 +69,19 @@ internal sealed class LeanPrefetch {
     }
 }
 
-
 internal data class LeanGateProtocol(
     val gateId: Int,
     val openedOnBranch: Boolean,
-    val releasedInFinally: Boolean
+    val releasedInFinally: Boolean,
 ) {
-    fun toLean(): String =
-        "{ gateId := $gateId, openedOnBranch := $openedOnBranch, releasedInFinally := $releasedInFinally }"
+    fun toLean(): String = "{ gateId := $gateId, openedOnBranch := $openedOnBranch, releasedInFinally := $releasedInFinally }"
 }
 
 internal data class FunctionSnapshot(
     val fnName: String,
     val nodeIds: MutableMap<IrValueSymbol, Int>,
     val varIds: MutableMap<String, Int>,
-    val beforeProg: LeanProg
+    val beforeProg: LeanProg,
 )
 
 /**
@@ -94,7 +92,7 @@ internal data class FunctionSnapshot(
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 internal class CascadeIrVerifier(
     private val leanBinary: String?,
-    private val leanProofDir: String?
+    private val leanProofDir: String?,
 ) {
     private val cascadeFqName = FqName("io.cascade.runtime.Cascade")
     private val lazyValueAwaitFqName = FqName("io.cascade.runtime.LazyValue.await")
@@ -107,7 +105,7 @@ internal class CascadeIrVerifier(
     private val builderFqNames = setOf(
         FqName("io.cascade.runtime.cascadeValue"),
         FqName("io.cascade.runtime.cascadeStream"),
-        FqName("io.cascade.runtime.cascadeRandomAccessStream")
+        FqName("io.cascade.runtime.cascadeRandomAccessStream"),
     )
 
     private val snapshots = mutableMapOf<IrFunction, FunctionSnapshot>()
@@ -178,7 +176,7 @@ internal class CascadeIrVerifier(
             LeanGateProtocol(
                 gateId = idx,
                 openedOnBranch = sym in openedGates,
-                releasedInFinally = sym in releasedGates
+                releasedInFinally = sym in releasedGates,
             )
         }
 
@@ -195,7 +193,7 @@ internal class CascadeIrVerifier(
         val dynamicCascadeCalls = mutableListOf<Int>()
         for (stmt in phase2Stmts) {
             collectDynamicBuilders(stmt, dynamicNodesAfterSuspend)
-            collectDynamicCascadeCalls(stmt, dynamicCascadeCalls)
+            collectDynamicCascadeCalls(stmt, fn.parameters.map { it.symbol }.toSet() + condVarAliases.keys, dynamicCascadeCalls)
         }
 
         val afterProg = extractStmtList(phase2Stmts, snap.nodeIds, snap.varIds, condVarAliases, gateVarToNodeId)
@@ -220,7 +218,7 @@ internal class CascadeIrVerifier(
             phase2MutatedVars = phase2MutatedVars.sorted(),
             dynamicNodesAfterSuspend = dynamicNodesAfterSuspend,
             dynamicCascadeCalls = dynamicCascadeCalls,
-            allDemandsAccounted = allDemandsAccounted
+            allDemandsAccounted = allDemandsAccounted,
         )
         runLeanCheck(snap.fnName, leanSource)
     }
@@ -230,7 +228,7 @@ internal class CascadeIrVerifier(
         nodeIds: MutableMap<IrValueSymbol, Int>,
         varIds: MutableMap<String, Int>,
         condAliases: Map<IrValueSymbol, LeanBExpr>,
-        out: MutableList<LeanPrefetch>
+        out: MutableList<LeanPrefetch>,
     ) {
         when (element) {
             is IrCall -> {
@@ -240,6 +238,7 @@ internal class CascadeIrVerifier(
                     out.add(LeanPrefetch.Uncond(id))
                 }
             }
+
             is IrWhen -> {
                 for (branch in element.branches) {
                     if (branch is IrElseBranch) continue
@@ -254,57 +253,98 @@ internal class CascadeIrVerifier(
                     }
                 }
             }
+
             is IrBlock -> element.statements.forEach { collectPhase1Prefetches(it, nodeIds, varIds, condAliases, out) }
+
             else -> Unit
         }
     }
 
-
-
-
-
     private val allowedRuntimeDemands = setOf(
         FqName("io.cascade.runtime.collectToList"),
-        FqName("io.cascade.runtime.awaitAll")
+        FqName("io.cascade.runtime.awaitAll"),
     )
 
-    private fun collectDynamicCascadeCalls(element: IrElement, out: MutableList<Int>) {
+    private fun collectDynamicCascadeCalls(
+        element: IrElement,
+        staticSymbols: Set<IrValueSymbol>,
+        out: MutableList<Int>,
+    ) {
         var dynamicDepth = 0
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
-            override fun visitFunctionExpression(expression: IrFunctionExpression) {}
-            override fun visitLoop(loop: IrLoop) {
-                dynamicDepth++
-                try { super.visitLoop(loop) } finally { dynamicDepth-- }
-            }
-            override fun visitCall(expression: IrCall) {
-                val owner = expression.symbol.owner
-                if (dynamicDepth > 0 &&
-                    owner.hasAnnotation(cascadeFqName) &&
-                    owner.fqNameWhenAvailable !in builderFqNames &&
-                    owner.fqNameWhenAvailable !in allowedRuntimeDemands
-                ) {
-                    out.add(out.size)
+        fun isConditionDynamic(cond: IrExpression): Boolean {
+            var dyn = false
+            cond.accept(
+                object : IrVisitorVoid() {
+                    override fun visitElement(element: IrElement) {
+                        if (!dyn) element.acceptChildrenVoid(this)
+                    }
+                    override fun visitGetValue(expression: IrGetValue) {
+                        val owner = expression.symbol.owner
+                        if ((owner is IrVariable && owner.isVar) || expression.symbol !in staticSymbols) {
+                            dyn = true
+                        }
+                    }
+                },
+                null,
+            )
+            return dyn
+        }
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    element.acceptChildrenVoid(this)
                 }
-                super.visitCall(expression)
-            }
-        }, null)
+                override fun visitFunctionExpression(expression: IrFunctionExpression) {}
+                override fun visitLoop(loop: IrLoop) {
+                    dynamicDepth++
+                    try { super.visitLoop(loop) } finally { dynamicDepth-- }
+                }
+                override fun visitWhen(expression: IrWhen) {
+                    if (expression.origin == IrStatementOrigin.ANDAND || expression.origin == IrStatementOrigin.OROR) {
+                        super.visitWhen(expression)
+                        return
+                    }
+                    val anyDynamicBranch = expression.branches.any { b ->
+                        b !is IrElseBranch && isConditionDynamic(b.condition)
+                    }
+                    if (anyDynamicBranch) {
+                        dynamicDepth++
+                        try { super.visitWhen(expression) } finally { dynamicDepth-- }
+                    } else {
+                        super.visitWhen(expression)
+                    }
+                }
+                override fun visitCall(expression: IrCall) {
+                    val owner = expression.symbol.owner
+                    if (dynamicDepth > 0 &&
+                        owner.hasAnnotation(cascadeFqName) &&
+                        owner.fqNameWhenAvailable !in builderFqNames &&
+                        owner.fqNameWhenAvailable !in allowedRuntimeDemands
+                    ) {
+                        out.add(out.size)
+                    }
+                    super.visitCall(expression)
+                }
+            },
+            null,
+        )
     }
 
     private fun collectDynamicBuilders(element: IrElement, out: MutableList<Int>) {
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
-            override fun visitCall(expression: IrCall) {
-                if (expression.symbol.owner.fqNameWhenAvailable in builderFqNames) {
-                    out.add(out.size)
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    element.acceptChildrenVoid(this)
                 }
-                super.visitCall(expression)
-            }
-        }, null)
+                override fun visitCall(expression: IrCall) {
+                    if (expression.symbol.owner.fqNameWhenAvailable in builderFqNames) {
+                        out.add(out.size)
+                    }
+                    super.visitCall(expression)
+                }
+            },
+            null,
+        )
     }
 
     private fun collectAwaitedNodes(prog: LeanProg): Set<Int> = when (prog) {
@@ -317,12 +357,16 @@ internal class CascadeIrVerifier(
     private fun collectBExprVars(expr: LeanBExpr, out: MutableSet<Int>) {
         when (expr) {
             is LeanBExpr.Const -> Unit
+
             is LeanBExpr.Var -> out.add(expr.id)
+
             is LeanBExpr.Not -> collectBExprVars(expr.inner, out)
+
             is LeanBExpr.And -> {
                 collectBExprVars(expr.left, out)
                 collectBExprVars(expr.right, out)
             }
+
             is LeanBExpr.Or -> {
                 collectBExprVars(expr.left, out)
                 collectBExprVars(expr.right, out)
@@ -333,83 +377,92 @@ internal class CascadeIrVerifier(
     private fun collectMutatedVars(
         element: IrElement,
         varIds: Map<String, Int>,
-        out: MutableSet<Int>
+        out: MutableSet<Int>,
     ) {
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    element.acceptChildrenVoid(this)
+                }
 
-            override fun visitSetValue(expression: IrSetValue) {
-                val key = "sym:${System.identityHashCode(expression.symbol)}:${expression.symbol.owner.name.asString()}"
-                varIds[key]?.let { out.add(it) }
-                super.visitSetValue(expression)
-            }
-        }, null)
+                override fun visitSetValue(expression: IrSetValue) {
+                    val key = "sym:${System.identityHashCode(expression.symbol)}:${expression.symbol.owner.name.asString()}"
+                    varIds[key]?.let { out.add(it) }
+                    super.visitSetValue(expression)
+                }
+            },
+            null,
+        )
     }
 
     private fun collectGateLifecycleCalls(
         element: IrElement,
         openedGates: MutableSet<IrValueSymbol>,
-        releasedInFinallyGates: MutableSet<IrValueSymbol>
+        releasedInFinallyGates: MutableSet<IrValueSymbol>,
     ) {
         var insideFinallyDepth = 0
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    element.acceptChildrenVoid(this)
+                }
 
-            override fun visitTry(aTry: IrTry) {
-                aTry.tryResult.accept(this, null)
-                aTry.catches.forEach { it.accept(this, null) }
-                aTry.finallyExpression?.let { fin ->
-                    insideFinallyDepth++
-                    try {
-                        fin.accept(this, null)
-                    } finally {
-                        insideFinallyDepth--
+                override fun visitTry(aTry: IrTry) {
+                    aTry.tryResult.accept(this, null)
+                    aTry.catches.forEach { it.accept(this, null) }
+                    aTry.finallyExpression?.let { fin ->
+                        insideFinallyDepth++
+                        try {
+                            fin.accept(this, null)
+                        } finally {
+                            insideFinallyDepth--
+                        }
                     }
                 }
-            }
 
-            override fun visitCall(expression: IrCall) {
-                val fq = expression.symbol.owner.fqNameWhenAvailable
-                val recv = (expression.dispatchReceiver as? IrGetValue)?.symbol
-                if (recv != null) {
-                    if (fq == valueGateOpenFqName) {
-                        openedGates.add(recv)
-                    } else if (fq == valueGateReleaseFqName && insideFinallyDepth > 0) {
-                        releasedInFinallyGates.add(recv)
+                override fun visitCall(expression: IrCall) {
+                    val fq = expression.symbol.owner.fqNameWhenAvailable
+                    val recv = (expression.dispatchReceiver as? IrGetValue)?.symbol
+                    if (recv != null) {
+                        if (fq == valueGateOpenFqName) {
+                            openedGates.add(recv)
+                        } else if (fq == valueGateReleaseFqName && insideFinallyDepth > 0) {
+                            releasedInFinallyGates.add(recv)
+                        }
                     }
+                    super.visitCall(expression)
                 }
-                super.visitCall(expression)
-            }
-        }, null)
+            },
+            null,
+        )
     }
 
     private fun collectLatchGuards(
         element: IrElement,
         varIds: MutableMap<String, Int>,
         condAliases: Map<IrValueSymbol, LeanBExpr>,
-        out: MutableList<LeanBExpr>
+        out: MutableList<LeanBExpr>,
     ) {
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    element.acceptChildrenVoid(this)
+                }
 
-            override fun visitWhen(expression: IrWhen) {
-                for (branch in expression.branches) {
-                    if (branch is IrElseBranch) continue
-                    val resultCall = branch.result as? IrCall
-                    if (resultCall?.symbol?.owner?.fqNameWhenAvailable == valueGateEarlyPrefetchFqName) {
-                        out.add(extractBExpr(branch.condition, varIds, condAliases))
-                    } else {
-                        branch.result.accept(this, null)
+                override fun visitWhen(expression: IrWhen) {
+                    for (branch in expression.branches) {
+                        if (branch is IrElseBranch) continue
+                        val resultCall = branch.result as? IrCall
+                        if (resultCall?.symbol?.owner?.fqNameWhenAvailable == valueGateEarlyPrefetchFqName) {
+                            out.add(extractBExpr(branch.condition, varIds, condAliases))
+                        } else {
+                            branch.result.accept(this, null)
+                        }
                     }
                 }
-            }
-        }, null)
+            },
+            null,
+        )
     }
 
     private fun extractStmtList(
@@ -417,7 +470,7 @@ internal class CascadeIrVerifier(
         nodeIds: MutableMap<IrValueSymbol, Int>,
         varIds: MutableMap<String, Int>,
         condAliases: Map<IrValueSymbol, LeanBExpr>,
-        gateMap: Map<IrValueSymbol, Int>
+        gateMap: Map<IrValueSymbol, Int>,
     ): LeanProg {
         var acc: LeanProg = LeanProg.Noop
         for (s in stmts) {
@@ -432,13 +485,17 @@ internal class CascadeIrVerifier(
         nodeIds: MutableMap<IrValueSymbol, Int>,
         varIds: MutableMap<String, Int>,
         condAliases: Map<IrValueSymbol, LeanBExpr>,
-        gateMap: Map<IrValueSymbol, Int>
+        gateMap: Map<IrValueSymbol, Int>,
     ): LeanProg {
         return when (element) {
             is IrBlockBody -> extractStmtList(element.statements, nodeIds, varIds, condAliases, gateMap)
+
             is IrFunctionExpression -> LeanProg.Noop
+
             is IrTry -> extractProg(element.tryResult, nodeIds, varIds, condAliases, gateMap)
+
             is IrReturn -> combineSeq(extractProg(element.value, nodeIds, varIds, condAliases, gateMap), LeanProg.EarlyReturn)
+
             is IrWhen -> {
                 if (element.origin == IrStatementOrigin.ANDAND || element.origin == IrStatementOrigin.OROR) {
                     return LeanProg.Noop
@@ -457,6 +514,7 @@ internal class CascadeIrVerifier(
                 }
                 acc
             }
+
             is IrCall -> {
                 val fq = element.symbol.owner.fqNameWhenAvailable
                 when (fq) {
@@ -464,13 +522,17 @@ internal class CascadeIrVerifier(
                         val recv = (element.dispatchReceiver as? IrGetValue)?.symbol
                         if (recv != null) {
                             LeanProg.AwaitNode(nodeIds.getOrPut(recv) { nodeIds.size })
-                        } else LeanProg.Noop
+                        } else {
+                            LeanProg.Noop
+                        }
                     }
+
                     valueGateOpenFqName -> {
                         val recv = (element.dispatchReceiver as? IrGetValue)?.symbol
                         val mapped = recv?.let { gateMap[it] }
                         if (mapped != null) LeanProg.AwaitNode(mapped) else LeanProg.Noop
                     }
+
                     else -> {
                         var acc: LeanProg = LeanProg.Noop
                         element.acceptChildrenVoid(object : IrVisitorVoid() {
@@ -482,6 +544,7 @@ internal class CascadeIrVerifier(
                     }
                 }
             }
+
             else -> {
                 var acc: LeanProg = LeanProg.Noop
                 element.acceptChildrenVoid(object : IrVisitorVoid() {
@@ -503,15 +566,17 @@ internal class CascadeIrVerifier(
     private fun extractBExpr(
         expr: IrExpression,
         varIds: MutableMap<String, Int>,
-        condAliases: Map<IrValueSymbol, LeanBExpr>
+        condAliases: Map<IrValueSymbol, LeanBExpr>,
     ): LeanBExpr {
         return when (expr) {
             is IrConst -> LeanBExpr.Const(expr.value == true)
+
             is IrGetValue -> {
                 condAliases[expr.symbol]?.let { return it }
                 val key = "sym:${System.identityHashCode(expr.symbol)}:${expr.symbol.owner.name.asString()}"
                 LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
             }
+
             is IrCall -> {
                 if (expr.symbol.owner.name.asString() == "not" && expr.dispatchReceiver != null) {
                     LeanBExpr.Not(extractBExpr(expr.dispatchReceiver!!, varIds, condAliases))
@@ -520,22 +585,24 @@ internal class CascadeIrVerifier(
                     LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
                 }
             }
+
             is IrWhen -> {
                 if (expr.origin == IrStatementOrigin.ANDAND && expr.branches.size == 2) {
                     LeanBExpr.And(
                         extractBExpr(expr.branches[0].condition, varIds, condAliases),
-                        extractBExpr(expr.branches[0].result, varIds, condAliases)
+                        extractBExpr(expr.branches[0].result, varIds, condAliases),
                     )
                 } else if (expr.origin == IrStatementOrigin.OROR && expr.branches.size == 2) {
                     LeanBExpr.Or(
                         extractBExpr(expr.branches[0].condition, varIds, condAliases),
-                        extractBExpr(expr.branches[1].result, varIds, condAliases)
+                        extractBExpr(expr.branches[1].result, varIds, condAliases),
                     )
                 } else {
                     val key = "when:${expr.startOffset}"
                     LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
                 }
             }
+
             else -> {
                 val key = "expr:${expr.startOffset}"
                 LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
@@ -555,7 +622,7 @@ internal class CascadeIrVerifier(
         phase2MutatedVars: List<Int> = emptyList(),
         dynamicNodesAfterSuspend: List<Int> = emptyList(),
         dynamicCascadeCalls: List<Int> = emptyList(),
-        allDemandsAccounted: Boolean = true
+        allDemandsAccounted: Boolean = true,
     ): String {
         val safeName = fnName.replace(Regex("[^A-Za-z0-9_]"), "_")
         val phase1List = phase1.joinToString(", ") { it.toLean() }
@@ -600,7 +667,7 @@ internal class CascadeIrVerifier(
             val exitCode = proc.waitFor()
             if (exitCode != 0) {
                 throw IllegalStateException(
-                    "Lean 4 verifyIr failed for @Cascade function '$fnName' (exit=$exitCode):\n$output\n--- Generated Certificate ---\n$leanSource"
+                    "Lean 4 verifyIr failed for @Cascade function '$fnName' (exit=$exitCode):\n$output\n--- Generated Certificate ---\n$leanSource",
                 )
             }
         } finally {

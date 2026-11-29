@@ -91,7 +91,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "NestedPipelineSample.kt"
+            fileName = "NestedPipelineSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
@@ -100,13 +100,13 @@ import io.cascade.runtime.cascadeWithContext
             AtomicInteger::class.java,
             CopyOnWriteArrayList::class.java,
             AtomicInteger::class.java,
-            AtomicInteger::class.java
+            AtomicInteger::class.java,
         )
         val exec = clazz.getMethod(
             "execute",
             List::class.java,
             Boolean::class.javaPrimitiveType,
-            kotlin.coroutines.Continuation::class.java
+            kotlin.coroutines.Continuation::class.java,
         )
 
         // Case 1: includeSummary = true
@@ -211,7 +211,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "NestedTier3Sample.kt"
+            fileName = "NestedTier3Sample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")

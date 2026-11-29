@@ -31,7 +31,7 @@ class CascadeLeanVerifyIrTest {
             .replace(Regex("--.*"), "")
         assertFalse(
             Regex("\\bsorry\\b").containsMatchIn(sourceWithoutComments),
-            "CascadeProof.lean must contain zero 'sorry' placeholders in proof code"
+            "CascadeProof.lean must contain zero 'sorry' placeholders in proof code",
         )
 
         val pb = ProcessBuilder(leanBinary, proofFile.absolutePath)
@@ -42,7 +42,7 @@ class CascadeLeanVerifyIrTest {
         assertEquals(0, exitCode, "Lean 4 failed to check CascadeProof.lean:\n$output")
         assertFalse(
             output.contains("uses 'sorry'"),
-            "Lean 4 reported a sorry warning:\n$output"
+            "Lean 4 reported a sorry warning:\n$output",
         )
     }
 
@@ -69,7 +69,7 @@ class CascadeLeanVerifyIrTest {
             sourceCode = source,
             fileName = "Tier1Verified.kt",
             verifyIr = true,
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Expected verifyIr=true to succeed, got errors: ${result.errors}")
     }
@@ -104,7 +104,7 @@ class CascadeLeanVerifyIrTest {
             sourceCode = source,
             fileName = "Tier2Verified.kt",
             verifyIr = true,
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Expected verifyIr=true to succeed on Tier-2 nested if/else, got errors: ${result.errors}")
     }
@@ -138,7 +138,7 @@ class CascadeLeanVerifyIrTest {
             sourceCode = source,
             fileName = "Tier3Verified.kt",
             verifyIr = true,
-            optInInternalApi = false
+            optInInternalApi = false,
         )
         assertTrue(result.isSuccess, "Expected verifyIr=true to succeed on Tier-3 latch lowering, got errors: ${result.errors}")
     }
@@ -151,7 +151,7 @@ class CascadeLeanVerifyIrTest {
         val beforeProg = LeanProg.Ite(
             cond = LeanBExpr.Var(0),
             t = LeanProg.AwaitNode(1),
-            f = LeanProg.Noop
+            f = LeanProg.Noop,
         )
         val buggyCertificate = verifier.emitCertificate(
             fnName = "buggySpeculativePrefetch",
@@ -159,7 +159,7 @@ class CascadeLeanVerifyIrTest {
             beforeProg = beforeProg,
             phase1 = listOf(LeanPrefetch.Uncond(1)),
             afterProg = beforeProg,
-            latchGuards = emptyList()
+            latchGuards = emptyList(),
         )
 
         val ex = assertThrows(IllegalStateException::class.java) {
@@ -167,7 +167,7 @@ class CascadeLeanVerifyIrTest {
         }
         assertTrue(
             ex.message?.contains("Lean 4 verifyIr failed") == true,
-            "Expected Lean 4 rejection message, got: ${ex.message}"
+            "Expected Lean 4 rejection message, got: ${ex.message}",
         )
     }
 
@@ -182,7 +182,7 @@ class CascadeLeanVerifyIrTest {
             beforeProg = prog,
             phase1 = emptyList(),
             afterProg = prog,
-            latchGuards = listOf(LeanBExpr.Not(LeanBExpr.Var(0)))
+            latchGuards = listOf(LeanBExpr.Not(LeanBExpr.Var(0))),
         )
 
         val ex = assertThrows(IllegalStateException::class.java) {
@@ -190,7 +190,7 @@ class CascadeLeanVerifyIrTest {
         }
         assertTrue(
             ex.message?.contains("Lean 4 verifyIr failed") == true,
-            "Expected Lean 4 rejection message, got: ${ex.message}"
+            "Expected Lean 4 rejection message, got: ${ex.message}",
         )
     }
 
@@ -206,8 +206,8 @@ class CascadeLeanVerifyIrTest {
             afterProg = prog,
             latchGuards = emptyList(),
             gateObligations = listOf(
-                LeanGateProtocol(gateId = 0, openedOnBranch = true, releasedInFinally = false)
-            )
+                LeanGateProtocol(gateId = 0, openedOnBranch = true, releasedInFinally = false),
+            ),
         )
 
         val ex = assertThrows(IllegalStateException::class.java) {
@@ -215,7 +215,7 @@ class CascadeLeanVerifyIrTest {
         }
         assertTrue(
             ex.message?.contains("Lean 4 verifyIr failed") == true,
-            "Expected Lean 4 rejection for leaked ValueGate, got: ${ex.message}"
+            "Expected Lean 4 rejection for leaked ValueGate, got: ${ex.message}",
         )
     }
 
@@ -226,7 +226,7 @@ class CascadeLeanVerifyIrTest {
         // Buggy lowering hoists `uncond 1` before the early return!
         val beforeProg = LeanProg.Seq(
             LeanProg.Ite(LeanBExpr.Var(0), LeanProg.EarlyReturn, LeanProg.Noop),
-            LeanProg.AwaitNode(1)
+            LeanProg.AwaitNode(1),
         )
         val buggyCertificate = verifier.emitCertificate(
             fnName = "buggyEarlyReturnHoist",
@@ -234,7 +234,7 @@ class CascadeLeanVerifyIrTest {
             beforeProg = beforeProg,
             phase1 = listOf(LeanPrefetch.Uncond(1)),
             afterProg = beforeProg,
-            latchGuards = emptyList()
+            latchGuards = emptyList(),
         )
         val ex = assertThrows(IllegalStateException::class.java) {
             verifier.runLeanCheck("buggyEarlyReturnHoist", buggyCertificate)
@@ -254,7 +254,7 @@ class CascadeLeanVerifyIrTest {
             afterProg = prog,
             latchGuards = emptyList(),
             phase1ReadVars = listOf(0),
-            phase2MutatedVars = listOf(0)
+            phase2MutatedVars = listOf(0),
         )
         val ex = assertThrows(IllegalStateException::class.java) {
             verifier.runLeanCheck("buggyVarDataRace", buggyCertificate)

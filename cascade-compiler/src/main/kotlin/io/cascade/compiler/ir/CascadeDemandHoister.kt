@@ -11,19 +11,19 @@ import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.declarations.impl.IrVariableImpl
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
-import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
-import org.jetbrains.kotlin.ir.expressions.IrLoop
-import org.jetbrains.kotlin.ir.expressions.IrReturn
-import org.jetbrains.kotlin.ir.expressions.IrThrow
-import org.jetbrains.kotlin.ir.expressions.IrTry
 import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrElseBranch
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrLoop
+import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrThrow
+import org.jetbrains.kotlin.ir.expressions.IrTry
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.impl.IrBlockImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrBranchImpl
@@ -65,12 +65,14 @@ internal enum class DemandTier {
     TIER_2_LOOP_INVARIANT,
 
     /** Enclosing IrWhen references mutable var or post-suspension val -> reserve ValueGate at Line 0 + safe latch + else/finally release. */
-    TIER_3_DATA_DEPENDENT;
+    TIER_3_DATA_DEPENDENT,
+
+    ;
 
     companion object {
         fun fromConditionFlags(
             hasEnclosingWhen: Boolean,
-            referencesMutableOrPostSuspend: Boolean
+            referencesMutableOrPostSuspend: Boolean,
         ): DemandTier = when {
             !hasEnclosingWhen -> TIER_1_UNCONDITIONAL
             !referencesMutableOrPostSuspend -> TIER_2_LOOP_INVARIANT
@@ -81,7 +83,7 @@ internal enum class DemandTier {
 
 private data class PathClause(
     val branch: IrBranch,
-    val negated: Boolean
+    val negated: Boolean,
 )
 
 private data class DiscoveredDemand(
@@ -89,20 +91,21 @@ private data class DiscoveredDemand(
     val tier: DemandTier,
     val awaitCall: IrCall,
     val enclosingWhen: IrWhen? = null,
-    val pathClauses: List<PathClause> = emptyList()
+    val pathClauses: List<PathClause> = emptyList(),
 )
 
 private data class DiscoveredStreamCollect(
     val receiverSymbol: IrValueSymbol,
     val collectCall: IrCall,
-    val elementType: IrType
+    val elementType: IrType,
 )
 
 private data class Tier3GateBinding(
     val demand: DiscoveredDemand,
     val gateVariable: IrVariable,
     val latchVars: Set<IrValueSymbol>,
-    val latchGuardCondition: IrExpression? // null => unconditional trigger; non-null => guard with `if (cond)`
+    // null => unconditional trigger; non-null => guard with `if (cond)`
+    val latchGuardCondition: IrExpression?,
 )
 
 /**
@@ -117,7 +120,7 @@ private data class Tier3GateBinding(
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 internal class CascadeDemandHoister(
-    private val pluginContext: IrPluginContext
+    private val pluginContext: IrPluginContext,
 ) : IrElementTransformerVoid() {
 
     private val cascadeFqName = FqName("io.cascade.runtime.Cascade")
@@ -130,7 +133,7 @@ internal class CascadeDemandHoister(
     private val streamCursorClassId = ClassId.topLevel(FqName("io.cascade.runtime.StreamCursor"))
     private val warmStreamFqNames = setOf(
         FqName("io.cascade.runtime.WarmStream"),
-        FqName("io.cascade.runtime.WarmStreamBlueprint")
+        FqName("io.cascade.runtime.WarmStreamBlueprint"),
     )
 
     private val builtinsFinder by lazy { pluginContext.finderForBuiltins() }
@@ -211,31 +214,47 @@ internal class CascadeDemandHoister(
         }
         if (firstAwaitStmtIdx < 0 || localVals.isEmpty()) return
 
-        val awaitedReceivers = mutableListOf<IrValueSymbol>()
+        val awaitedReceivers = mutableListOf<Pair<IrExpression?, IrValueSymbol>>()
+        val seenRecv = mutableSetOf<IrValueSymbol>()
         for (idx in firstAwaitStmtIdx until body.statements.size) {
             val stmt = body.statements[idx]
-            stmt.accept(object : IrVisitorVoid() {
-                override fun visitElement(element: IrElement) {
-                    element.acceptChildrenVoid(this)
-                }
-                override fun visitWhen(expression: IrWhen) {
-                    // Only hoist unconditional Tier-1 awaits inside root cascade lambdas
-                }
-                override fun visitLoop(loop: IrLoop) {}
-                override fun visitFunctionExpression(expression: IrFunctionExpression) {}
-                override fun visitTry(aTry: IrTry) {
-                    aTry.tryResult.accept(this, null)
-                }
-                override fun visitCall(expression: IrCall) {
-                    if (expression.symbol.owner.fqNameWhenAvailable == lazyValueAwaitFqName) {
-                        val recv = (expression.dispatchReceiver as? IrGetValue)?.symbol
-                        if (recv != null && recv in localVals && recv !in awaitedReceivers) {
-                            awaitedReceivers.add(recv)
+            stmt.accept(
+                object : IrVisitorVoid() {
+                    private var currentGuard: IrExpression? = null
+                    override fun visitElement(element: IrElement) {
+                        element.acceptChildrenVoid(this)
+                    }
+                    override fun visitWhen(expression: IrWhen) {
+                        if (expression.origin == IrStatementOrigin.ANDAND || expression.origin == IrStatementOrigin.OROR) {
+                            expression.branches.firstOrNull()?.condition?.accept(this, null)
+                            return
+                        }
+                        if (currentGuard != null) return
+                        for (branch in expression.branches) {
+                            if (branch is IrElseBranch) continue
+                            if (!containsSuspendCall(branch.condition) && !referencesMutableVar(branch.condition)) {
+                                currentGuard = branch.condition
+                                try { branch.result.accept(this, null) } finally { currentGuard = null }
+                            }
                         }
                     }
-                    super.visitCall(expression)
-                }
-            }, null)
+                    override fun visitLoop(loop: IrLoop) {}
+                    override fun visitFunctionExpression(expression: IrFunctionExpression) {}
+                    override fun visitTry(aTry: IrTry) {
+                        aTry.tryResult.accept(this, null)
+                    }
+                    override fun visitCall(expression: IrCall) {
+                        if (expression.symbol.owner.fqNameWhenAvailable == lazyValueAwaitFqName) {
+                            val recv = (expression.dispatchReceiver as? IrGetValue)?.symbol
+                            if (recv != null && recv in localVals && seenRecv.add(recv)) {
+                                awaitedReceivers.add(currentGuard to recv)
+                            }
+                        }
+                        super.visitCall(expression)
+                    }
+                },
+                null,
+            )
             if (containsEarlyExit(stmt)) break
         }
         if (awaitedReceivers.size < 2) return
@@ -249,7 +268,7 @@ internal class CascadeDemandHoister(
             type = ctxClass.typeWith(),
             isVar = false,
             isConst = false,
-            isLateinit = false
+            isLateinit = false,
         ).apply {
             parent = lambdaFn
             initializer = IrCallImpl(
@@ -257,23 +276,34 @@ internal class CascadeDemandHoister(
                 UNDEFINED_OFFSET,
                 ctxClass.typeWith(),
                 getCtxFn,
-                typeArgumentsCount = 0
+                typeArgumentsCount = 0,
             )
         }
         val toInsert = mutableListOf<IrStatement>(ctxVar)
-        for (recv in awaitedReceivers) {
-            toInsert.add(
-                IrCallImpl(
-                    UNDEFINED_OFFSET,
-                    UNDEFINED_OFFSET,
-                    prefetchFn.owner.returnType,
-                    prefetchFn,
-                    typeArgumentsCount = 0
-                ).apply {
-                    dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, recv.owner.type, recv)
-                    arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, ctxVar.type, ctxVar.symbol)
-                }
-            )
+        for ((guard, recv) in awaitedReceivers) {
+            val prefetchCall = IrCallImpl(
+                UNDEFINED_OFFSET,
+                UNDEFINED_OFFSET,
+                prefetchFn.owner.returnType,
+                prefetchFn,
+                typeArgumentsCount = 0,
+            ).apply {
+                dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, recv.owner.type, recv)
+                arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, ctxVar.type, ctxVar.symbol)
+            }
+            if (guard != null) {
+                toInsert.add(
+                    IrWhenImpl(
+                        UNDEFINED_OFFSET,
+                        UNDEFINED_OFFSET,
+                        pluginContext.irBuiltIns.unitType,
+                        null,
+                        listOf(IrBranchImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, guard.deepCopyWithSymbols(lambdaFn), prefetchCall)),
+                    ),
+                )
+            } else {
+                toInsert.add(prefetchCall)
+            }
         }
         sealBlueprintsSymbol?.let { sealFn ->
             toInsert.add(
@@ -282,26 +312,46 @@ internal class CascadeDemandHoister(
                     UNDEFINED_OFFSET,
                     pluginContext.irBuiltIns.unitType,
                     sealFn,
-                    typeArgumentsCount = 0
+                    typeArgumentsCount = 0,
                 ).apply {
                     dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, ctxVar.type, ctxVar.symbol)
-                }
+                },
             )
         }
         body.statements.addAll(firstAwaitStmtIdx, toInsert)
     }
 
+    private fun referencesMutableVar(element: IrElement): Boolean {
+        var found = false
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    if (!found) element.acceptChildrenVoid(this)
+                }
+                override fun visitGetValue(expression: IrGetValue) {
+                    val owner = expression.symbol.owner
+                    if (owner is IrVariable && owner.isVar) found = true
+                }
+            },
+            null,
+        )
+        return found
+    }
+
     private fun containsLazyAwait(element: IrElement): Boolean {
         var found = false
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                if (!found) element.acceptChildrenVoid(this)
-            }
-            override fun visitCall(expression: IrCall) {
-                if (expression.symbol.owner.fqNameWhenAvailable == lazyValueAwaitFqName) found = true
-                super.visitCall(expression)
-            }
-        }, null)
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    if (!found) element.acceptChildrenVoid(this)
+                }
+                override fun visitCall(expression: IrCall) {
+                    if (expression.symbol.owner.fqNameWhenAvailable == lazyValueAwaitFqName) found = true
+                    super.visitCall(expression)
+                }
+            },
+            null,
+        )
         return found
     }
 
@@ -344,7 +394,7 @@ internal class CascadeDemandHoister(
             enclosingWhen = null,
             pathClauses = emptyList(),
             demands = demands,
-            streamCollects = streamCollects
+            streamCollects = streamCollects,
         )
 
         if (demands.isEmpty() && streamCollects.isEmpty()) {
@@ -371,19 +421,19 @@ internal class CascadeDemandHoister(
                     endOffset = UNDEFINED_OFFSET,
                     type = cursorType,
                     symbol = openCursorFn,
-                    typeArgumentsCount = 0
+                    typeArgumentsCount = 0,
                 ).apply {
                     dispatchReceiver = IrGetValueImpl(
                         UNDEFINED_OFFSET,
                         UNDEFINED_OFFSET,
                         sc.receiverSymbol.owner.type,
-                        sc.receiverSymbol
+                        sc.receiverSymbol,
                     )
                     arguments[1] = IrGetValueImpl(
                         UNDEFINED_OFFSET,
                         UNDEFINED_OFFSET,
                         contextParam.type,
-                        contextParam.symbol
+                        contextParam.symbol,
                     )
                 }
                 val cursorVar = IrVariableImpl(
@@ -395,7 +445,7 @@ internal class CascadeDemandHoister(
                     type = cursorType,
                     isVar = false,
                     isConst = false,
-                    isLateinit = false
+                    isLateinit = false,
                 ).apply {
                     parent = declaration
                     initializer = openCall
@@ -412,6 +462,7 @@ internal class CascadeDemandHoister(
                 DemandTier.TIER_1_UNCONDITIONAL -> {
                     hoistedStatements.add(buildPrefetchCall(prefetchFn, demand.receiverSymbol, contextParam))
                 }
+
                 DemandTier.TIER_2_LOOP_INVARIANT -> {
                     if (demand.pathClauses.isEmpty()) continue
                     val clauseExprs = demand.pathClauses.map { clause ->
@@ -426,7 +477,7 @@ internal class CascadeDemandHoister(
                                 type = pluginContext.irBuiltIns.booleanType,
                                 isVar = false,
                                 isConst = false,
-                                isLateinit = false
+                                isLateinit = false,
                             ).apply {
                                 parent = declaration
                                 initializer = originalCond
@@ -436,7 +487,7 @@ internal class CascadeDemandHoister(
                                 UNDEFINED_OFFSET,
                                 UNDEFINED_OFFSET,
                                 syntheticVar.type,
-                                syntheticVar.symbol
+                                syntheticVar.symbol,
                             )
                             hoistedStatements.add(syntheticVar)
                             syntheticVar
@@ -445,7 +496,7 @@ internal class CascadeDemandHoister(
                             UNDEFINED_OFFSET,
                             UNDEFINED_OFFSET,
                             condVar.type,
-                            condVar.symbol
+                            condVar.symbol,
                         )
                         if (clause.negated) negateBoolean(getCond) else getCond
                     }
@@ -462,12 +513,13 @@ internal class CascadeDemandHoister(
                                     startOffset = UNDEFINED_OFFSET,
                                     endOffset = UNDEFINED_OFFSET,
                                     condition = combinedGuard,
-                                    result = prefetchCall
-                                )
-                            )
-                        )
+                                    result = prefetchCall,
+                                ),
+                            ),
+                        ),
                     )
                 }
+
                 DemandTier.TIER_3_DATA_DEPENDENT -> {
                     val reserveGateFn = reserveGateSymbol ?: continue
                     val gateClass = valueGateClassSymbol ?: continue
@@ -482,7 +534,7 @@ internal class CascadeDemandHoister(
                         type = gateType,
                         isVar = false,
                         isConst = false,
-                        isLateinit = false
+                        isLateinit = false,
                     ).apply {
                         parent = declaration
                         initializer = reserveCall
@@ -505,15 +557,15 @@ internal class CascadeDemandHoister(
                     endOffset = UNDEFINED_OFFSET,
                     type = pluginContext.irBuiltIns.unitType,
                     symbol = sealFn,
-                    typeArgumentsCount = 0
+                    typeArgumentsCount = 0,
                 ).apply {
                     dispatchReceiver = IrGetValueImpl(
                         UNDEFINED_OFFSET,
                         UNDEFINED_OFFSET,
                         contextParam.type,
-                        contextParam.symbol
+                        contextParam.symbol,
                     )
-                }
+                },
             )
         }
 
@@ -542,7 +594,7 @@ internal class CascadeDemandHoister(
                     endOffset = UNDEFINED_OFFSET,
                     type = pluginContext.irBuiltIns.unitType,
                     origin = null,
-                    statements = remainingStatements
+                    statements = remainingStatements,
                 )
                 val finallyBlock = IrBlockImpl(
                     startOffset = UNDEFINED_OFFSET,
@@ -551,7 +603,7 @@ internal class CascadeDemandHoister(
                     origin = null,
                     statements = tier3Bindings.map { binding ->
                         buildGateUnitCall(releaseFn, binding.gateVariable)
-                    }
+                    },
                 )
                 body.statements.add(
                     IrTryImpl(
@@ -560,8 +612,8 @@ internal class CascadeDemandHoister(
                         type = pluginContext.irBuiltIns.unitType,
                         tryResult = tryBlock,
                         catches = emptyList(),
-                        finallyExpression = finallyBlock
-                    )
+                        finallyExpression = finallyBlock,
+                    ),
                 )
             } else {
                 body.statements.addAll(remainingStatements)
@@ -574,43 +626,45 @@ internal class CascadeDemandHoister(
     private val staticBuilderFqNames = setOf(
         FqName("io.cascade.runtime.cascadeValue"),
         FqName("io.cascade.runtime.cascadeStream"),
-        FqName("io.cascade.runtime.cascadeRandomAccessStream")
+        FqName("io.cascade.runtime.cascadeRandomAccessStream"),
     )
 
     private fun containsSuspendCall(element: IrElement): Boolean {
         var found = false
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                if (!found) element.acceptChildrenVoid(this)
-            }
-
-            override fun visitFunctionExpression(expression: IrFunctionExpression) {
-                // Do not descend into the lazy lambda body passed to cascadeValue { ... }
-            }
-
-            override fun visitCall(expression: IrCall) {
-                if (expression.symbol.owner.isSuspend &&
-                    expression.symbol.owner.fqNameWhenAvailable !in staticBuilderFqNames
-                ) {
-                    found = true
-                    return
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    if (!found) element.acceptChildrenVoid(this)
                 }
-                super.visitCall(expression)
-            }
-        }, null)
+
+                override fun visitFunctionExpression(expression: IrFunctionExpression) {
+                    // Do not descend into the lazy lambda body passed to cascadeValue { ... }
+                }
+
+                override fun visitCall(expression: IrCall) {
+                    if (expression.symbol.owner.isSuspend &&
+                        expression.symbol.owner.fqNameWhenAvailable !in staticBuilderFqNames
+                    ) {
+                        found = true
+                        return
+                    }
+                    super.visitCall(expression)
+                }
+            },
+            null,
+        )
         return found
     }
 
-    private fun negateBoolean(expr: IrExpression): IrExpression =
-        IrCallImpl(
-            startOffset = UNDEFINED_OFFSET,
-            endOffset = UNDEFINED_OFFSET,
-            type = pluginContext.irBuiltIns.booleanType,
-            symbol = pluginContext.irBuiltIns.booleanNotSymbol,
-            typeArgumentsCount = 0
-        ).apply {
-            dispatchReceiver = expr
-        }
+    private fun negateBoolean(expr: IrExpression): IrExpression = IrCallImpl(
+        startOffset = UNDEFINED_OFFSET,
+        endOffset = UNDEFINED_OFFSET,
+        type = pluginContext.irBuiltIns.booleanType,
+        symbol = pluginContext.irBuiltIns.booleanNotSymbol,
+        typeArgumentsCount = 0,
+    ).apply {
+        dispatchReceiver = expr
+    }
 
     private fun conjoinBooleans(exprs: List<IrExpression>): IrExpression {
         require(exprs.isNotEmpty())
@@ -626,9 +680,9 @@ internal class CascadeDemandHoister(
                         UNDEFINED_OFFSET,
                         UNDEFINED_OFFSET,
                         IrConstImpl.boolean(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.booleanType, true),
-                        IrConstImpl.boolean(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.booleanType, false)
-                    )
-                )
+                        IrConstImpl.boolean(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.booleanType, false),
+                    ),
+                ),
             )
         }
     }
@@ -642,7 +696,7 @@ internal class CascadeDemandHoister(
      */
     private fun analyzeSafeMonotonicLatches(
         pathClauses: List<PathClause>,
-        body: IrBlockBody
+        body: IrBlockBody,
     ): Pair<Set<IrValueSymbol>, IrExpression?> {
         if (pathClauses.size != 1) return emptySet<IrValueSymbol>() to null
         val clause = pathClauses[0]
@@ -690,48 +744,53 @@ internal class CascadeDemandHoister(
                     null
                 }
             }
+
             is IrWhen -> {
                 if (expr.origin != IrStatementOrigin.ANDAND || expr.branches.size != 2) return null
                 val left = extractPositiveConjunctionVars(expr.branches[0].condition) ?: return null
                 val right = extractPositiveConjunctionVars(expr.branches[0].result) ?: return null
                 left + right
             }
+
             else -> null
         }
     }
 
     private fun applyStreamCollectRewrites(body: IrBlockBody, collectToCursor: Map<IrCall, IrVariable>) {
         val collectWithFn = collectWithSymbol ?: return
-        body.transformChildren(object : IrElementTransformerVoid() {
-            override fun visitCall(expression: IrCall): IrExpression {
-                val cursorVar = collectToCursor[expression]
-                if (cursorVar != null && expression.arguments.size >= 2) {
-                    val collectorArg = expression.arguments[1]?.transform(this, null)
-                    return IrCallImpl(
-                        startOffset = expression.startOffset,
-                        endOffset = expression.endOffset,
-                        type = pluginContext.irBuiltIns.unitType,
-                        symbol = collectWithFn,
-                        typeArgumentsCount = 0
-                    ).apply {
-                        dispatchReceiver = IrGetValueImpl(
-                            UNDEFINED_OFFSET,
-                            UNDEFINED_OFFSET,
-                            cursorVar.type,
-                            cursorVar.symbol
-                        )
-                        arguments[1] = collectorArg
+        body.transformChildren(
+            object : IrElementTransformerVoid() {
+                override fun visitCall(expression: IrCall): IrExpression {
+                    val cursorVar = collectToCursor[expression]
+                    if (cursorVar != null && expression.arguments.size >= 2) {
+                        val collectorArg = expression.arguments[1]?.transform(this, null)
+                        return IrCallImpl(
+                            startOffset = expression.startOffset,
+                            endOffset = expression.endOffset,
+                            type = pluginContext.irBuiltIns.unitType,
+                            symbol = collectWithFn,
+                            typeArgumentsCount = 0,
+                        ).apply {
+                            dispatchReceiver = IrGetValueImpl(
+                                UNDEFINED_OFFSET,
+                                UNDEFINED_OFFSET,
+                                cursorVar.type,
+                                cursorVar.symbol,
+                            )
+                            arguments[1] = collectorArg
+                        }
                     }
+                    return super.visitCall(expression)
                 }
-                return super.visitCall(expression)
-            }
-        }, null)
+            },
+            null,
+        )
     }
 
     private fun applyTier3Rewrites(
         declaration: IrFunction,
         body: IrBlockBody,
-        bindings: List<Tier3GateBinding>
+        bindings: List<Tier3GateBinding>,
     ) {
         val openFn = openAndAwaitSymbol ?: return
         val releaseFn = releaseUnusedSymbol ?: return
@@ -748,134 +807,138 @@ internal class CascadeDemandHoister(
             }
         }
 
-        body.transformChildren(object : IrElementTransformerVoid() {
-            override fun visitCall(expression: IrCall): IrExpression {
-                val gateVar = awaitToGate[expression]
-                if (gateVar != null) {
-                    return IrCallImpl(
-                        startOffset = expression.startOffset,
-                        endOffset = expression.endOffset,
-                        type = expression.type,
-                        symbol = openFn,
-                        typeArgumentsCount = 0
-                    ).apply {
-                        dispatchReceiver = IrGetValueImpl(
-                            UNDEFINED_OFFSET,
-                            UNDEFINED_OFFSET,
-                            gateVar.type,
-                            gateVar.symbol
-                        )
-                    }
-                }
-                return super.visitCall(expression)
-            }
-
-            override fun visitSetValue(expression: IrSetValue): IrExpression {
-                val transformed = super.visitSetValue(expression)
-                val attachedBindings = latchVarToBindings[expression.symbol]
-                if (attachedBindings != null && isConstTrue(expression.value)) {
-                    val statements = mutableListOf<IrStatement>(transformed)
-                    for (binding in attachedBindings) {
-                        val triggerCall = buildGateUnitCall(earlyPrefetchFn, binding.gateVariable)
-                        val guard = binding.latchGuardCondition
-                        if (guard != null) {
-                            statements.add(
-                                IrWhenImpl(
-                                    startOffset = UNDEFINED_OFFSET,
-                                    endOffset = UNDEFINED_OFFSET,
-                                    type = pluginContext.irBuiltIns.unitType,
-                                    origin = null,
-                                    branches = listOf(
-                                        IrBranchImpl(
-                                            UNDEFINED_OFFSET,
-                                            UNDEFINED_OFFSET,
-                                            guard.deepCopyWithSymbols(declaration),
-                                            triggerCall
-                                        )
-                                    )
-                                )
+        body.transformChildren(
+            object : IrElementTransformerVoid() {
+                override fun visitCall(expression: IrCall): IrExpression {
+                    val gateVar = awaitToGate[expression]
+                    if (gateVar != null) {
+                        return IrCallImpl(
+                            startOffset = expression.startOffset,
+                            endOffset = expression.endOffset,
+                            type = expression.type,
+                            symbol = openFn,
+                            typeArgumentsCount = 0,
+                        ).apply {
+                            dispatchReceiver = IrGetValueImpl(
+                                UNDEFINED_OFFSET,
+                                UNDEFINED_OFFSET,
+                                gateVar.type,
+                                gateVar.symbol,
                             )
-                        } else {
-                            statements.add(triggerCall)
                         }
                     }
-                    return IrBlockImpl(
-                        startOffset = expression.startOffset,
-                        endOffset = expression.endOffset,
-                        type = pluginContext.irBuiltIns.unitType,
-                        origin = null,
-                        statements = statements
-                    )
+                    return super.visitCall(expression)
                 }
-                return transformed
-            }
 
-            override fun visitWhen(expression: IrWhen): IrExpression {
-                val transformed = super.visitWhen(expression) as IrWhen
-                val attached = whenToBindings[expression] ?: return transformed
-                val elseBranch = transformed.branches.firstOrNull { it is IrElseBranch }
-                if (elseBranch != null) {
-                    val releaseCalls = attached.map { buildGateUnitCall(releaseFn, it.gateVariable) }
-                    val originalResult = elseBranch.result
-                    elseBranch.result = IrBlockImpl(
-                        startOffset = originalResult.startOffset,
-                        endOffset = originalResult.endOffset,
-                        type = originalResult.type,
-                        origin = null,
-                        statements = releaseCalls + originalResult
-                    )
-                } else {
-                    val releaseBlock = IrBlockImpl(
-                        startOffset = UNDEFINED_OFFSET,
-                        endOffset = UNDEFINED_OFFSET,
-                        type = pluginContext.irBuiltIns.unitType,
-                        origin = null,
-                        statements = attached.map { buildGateUnitCall(releaseFn, it.gateVariable) }
-                    )
-                    transformed.branches.add(
-                        IrElseBranchImpl(
+                override fun visitSetValue(expression: IrSetValue): IrExpression {
+                    val transformed = super.visitSetValue(expression)
+                    val attachedBindings = latchVarToBindings[expression.symbol]
+                    if (attachedBindings != null && isConstTrue(expression.value)) {
+                        val statements = mutableListOf<IrStatement>(transformed)
+                        for (binding in attachedBindings) {
+                            val triggerCall = buildGateUnitCall(earlyPrefetchFn, binding.gateVariable)
+                            val guard = binding.latchGuardCondition
+                            if (guard != null) {
+                                statements.add(
+                                    IrWhenImpl(
+                                        startOffset = UNDEFINED_OFFSET,
+                                        endOffset = UNDEFINED_OFFSET,
+                                        type = pluginContext.irBuiltIns.unitType,
+                                        origin = null,
+                                        branches = listOf(
+                                            IrBranchImpl(
+                                                UNDEFINED_OFFSET,
+                                                UNDEFINED_OFFSET,
+                                                guard.deepCopyWithSymbols(declaration),
+                                                triggerCall,
+                                            ),
+                                        ),
+                                    ),
+                                )
+                            } else {
+                                statements.add(triggerCall)
+                            }
+                        }
+                        return IrBlockImpl(
+                            startOffset = expression.startOffset,
+                            endOffset = expression.endOffset,
+                            type = pluginContext.irBuiltIns.unitType,
+                            origin = null,
+                            statements = statements,
+                        )
+                    }
+                    return transformed
+                }
+
+                override fun visitWhen(expression: IrWhen): IrExpression {
+                    val transformed = super.visitWhen(expression) as IrWhen
+                    val attached = whenToBindings[expression] ?: return transformed
+                    val elseBranch = transformed.branches.firstOrNull { it is IrElseBranch }
+                    if (elseBranch != null) {
+                        val releaseCalls = attached.map { buildGateUnitCall(releaseFn, it.gateVariable) }
+                        val originalResult = elseBranch.result
+                        elseBranch.result = IrBlockImpl(
+                            startOffset = originalResult.startOffset,
+                            endOffset = originalResult.endOffset,
+                            type = originalResult.type,
+                            origin = null,
+                            statements = releaseCalls + originalResult,
+                        )
+                    } else {
+                        val releaseBlock = IrBlockImpl(
                             startOffset = UNDEFINED_OFFSET,
                             endOffset = UNDEFINED_OFFSET,
-                            condition = IrConstImpl.boolean(
-                                UNDEFINED_OFFSET,
-                                UNDEFINED_OFFSET,
-                                pluginContext.irBuiltIns.booleanType,
-                                true
-                            ),
-                            result = releaseBlock
+                            type = pluginContext.irBuiltIns.unitType,
+                            origin = null,
+                            statements = attached.map { buildGateUnitCall(releaseFn, it.gateVariable) },
                         )
-                    )
+                        transformed.branches.add(
+                            IrElseBranchImpl(
+                                startOffset = UNDEFINED_OFFSET,
+                                endOffset = UNDEFINED_OFFSET,
+                                condition = IrConstImpl.boolean(
+                                    UNDEFINED_OFFSET,
+                                    UNDEFINED_OFFSET,
+                                    pluginContext.irBuiltIns.booleanType,
+                                    true,
+                                ),
+                                result = releaseBlock,
+                            ),
+                        )
+                    }
+                    return transformed
                 }
-                return transformed
-            }
-        }, null)
+            },
+            null,
+        )
     }
-
 
     private fun containsEarlyExit(element: IrElement): Boolean {
         var found = false
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                if (!found) element.acceptChildrenVoid(this)
-            }
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    if (!found) element.acceptChildrenVoid(this)
+                }
 
-            override fun visitFunctionExpression(expression: IrFunctionExpression) {
-                // Returns inside a nested lambda do not exit the enclosing @Cascade function
-            }
+                override fun visitFunctionExpression(expression: IrFunctionExpression) {
+                    // Returns inside a nested lambda do not exit the enclosing @Cascade function
+                }
 
-            override fun visitReturn(expression: IrReturn) {
-                found = true
-            }
+                override fun visitReturn(expression: IrReturn) {
+                    found = true
+                }
 
-            override fun visitThrow(expression: IrThrow) {
-                found = true
-            }
-        }, null)
+                override fun visitThrow(expression: IrThrow) {
+                    found = true
+                }
+            },
+            null,
+        )
         return found
     }
 
-    private fun isConstTrue(expr: IrExpression): Boolean =
-        expr is IrConst && expr.value == true
+    private fun isConstTrue(expr: IrExpression): Boolean = expr is IrConst && expr.value == true
 
     private fun collectDemands(
         element: IrElement,
@@ -883,201 +946,201 @@ internal class CascadeDemandHoister(
         enclosingWhen: IrWhen?,
         pathClauses: List<PathClause>,
         demands: MutableList<DiscoveredDemand>,
-        streamCollects: MutableList<DiscoveredStreamCollect>
+        streamCollects: MutableList<DiscoveredStreamCollect>,
     ) {
-        element.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
-
-            override fun visitBlockBody(body: IrBlockBody) {
-                for (stmt in body.statements) {
-                    stmt.accept(this, null)
-                    if (containsEarlyExit(stmt)) break
+        element.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    element.acceptChildrenVoid(this)
                 }
-            }
 
-            override fun visitBlock(expression: IrBlock) {
-                if (expression.origin == IrStatementOrigin.ELVIS) {
-                    // Only visit the LHS initializer of `a ?: b`; never hoist the short-circuited fallback RHS
-                    expression.statements.firstOrNull()?.accept(this, null)
-                    return
-                }
-                for (stmt in expression.statements) {
-                    stmt.accept(this, null)
-                    if (containsEarlyExit(stmt)) break
-                }
-            }
-
-            override fun visitLoop(loop: IrLoop) {
-                // Never hoist demands out of `for` / `while` / `do-while` loops
-            }
-
-            override fun visitFunctionExpression(expression: IrFunctionExpression) {
-                // Never hoist demands out of nested lambdas / anonymous functions
-            }
-
-            override fun visitTry(aTry: IrTry) {
-                // Only inspect the try body; never speculatively hoist demands from catch/finally
-                aTry.tryResult.accept(this, null)
-            }
-
-            override fun visitWhen(expression: IrWhen) {
-                // For short-circuit `&&` / `||`, only visit the LHS condition; never hoist short-circuited RHS
-                if (expression.origin == IrStatementOrigin.ANDAND || expression.origin == IrStatementOrigin.OROR) {
-                    expression.branches.firstOrNull()?.condition?.accept(this, null)
-                    return
-                }
-                val priorNegated = mutableListOf<PathClause>()
-                for (branch in expression.branches) {
-                    if (branch is IrElseBranch) {
-                        val effectivePath = pathClauses + priorNegated
-                        collectDemands(branch.result, immutableSymbols, expression, effectivePath, demands, streamCollects)
-                    } else {
-                        val effectivePath = pathClauses + priorNegated + PathClause(branch, negated = false)
-                        collectDemands(branch.result, immutableSymbols, expression, effectivePath, demands, streamCollects)
-                        priorNegated.add(PathClause(branch, negated = true))
+                override fun visitBlockBody(body: IrBlockBody) {
+                    for (stmt in body.statements) {
+                        stmt.accept(this, null)
+                        if (containsEarlyExit(stmt)) break
                     }
                 }
-            }
 
-            override fun visitCall(expression: IrCall) {
-                val calleeFqName = expression.symbol.owner.fqNameWhenAvailable
-                if (calleeFqName == lazyValueAwaitFqName) {
-                    val receiver = expression.dispatchReceiver as? IrGetValue
-                    if (receiver != null && receiver.symbol in immutableSymbols) {
-                        val hasWhen = pathClauses.isNotEmpty()
-                        val refsMutable = hasWhen && pathClauses.any {
-                            !isLoopInvariantCondition(it.branch.condition, immutableSymbols)
+                override fun visitBlock(expression: IrBlock) {
+                    if (expression.origin == IrStatementOrigin.ELVIS) {
+                        // Only visit the LHS initializer of `a ?: b`; never hoist the short-circuited fallback RHS
+                        expression.statements.firstOrNull()?.accept(this, null)
+                        return
+                    }
+                    for (stmt in expression.statements) {
+                        stmt.accept(this, null)
+                        if (containsEarlyExit(stmt)) break
+                    }
+                }
+
+                override fun visitLoop(loop: IrLoop) {
+                    // Never hoist demands out of `for` / `while` / `do-while` loops
+                }
+
+                override fun visitFunctionExpression(expression: IrFunctionExpression) {
+                    // Never hoist demands out of nested lambdas / anonymous functions
+                }
+
+                override fun visitTry(aTry: IrTry) {
+                    // Only inspect the try body; never speculatively hoist demands from catch/finally
+                    aTry.tryResult.accept(this, null)
+                }
+
+                override fun visitWhen(expression: IrWhen) {
+                    // For short-circuit `&&` / `||`, only visit the LHS condition; never hoist short-circuited RHS
+                    if (expression.origin == IrStatementOrigin.ANDAND || expression.origin == IrStatementOrigin.OROR) {
+                        expression.branches.firstOrNull()?.condition?.accept(this, null)
+                        return
+                    }
+                    val priorNegated = mutableListOf<PathClause>()
+                    for (branch in expression.branches) {
+                        if (branch is IrElseBranch) {
+                            val effectivePath = pathClauses + priorNegated
+                            collectDemands(branch.result, immutableSymbols, expression, effectivePath, demands, streamCollects)
+                        } else {
+                            val effectivePath = pathClauses + priorNegated + PathClause(branch, negated = false)
+                            collectDemands(branch.result, immutableSymbols, expression, effectivePath, demands, streamCollects)
+                            priorNegated.add(PathClause(branch, negated = true))
                         }
-                        val tier = DemandTier.fromConditionFlags(hasWhen, refsMutable)
-                        demands.add(
-                            DiscoveredDemand(
-                                receiverSymbol = receiver.symbol,
-                                tier = tier,
-                                awaitCall = expression,
-                                enclosingWhen = enclosingWhen,
-                                pathClauses = pathClauses
-                            )
-                        )
-                    }
-                } else if (expression.symbol.owner.name.asString() == "collect" && pathClauses.isEmpty()) {
-                    val receiver = expression.dispatchReceiver as? IrGetValue
-                    if (receiver != null &&
-                        receiver.symbol in immutableSymbols &&
-                        receiver.type.classFqName in warmStreamFqNames
-                    ) {
-                        val elemType = (receiver.type as? IrSimpleType)
-                            ?.arguments
-                            ?.firstOrNull()
-                            ?.typeOrNull
-                            ?: pluginContext.irBuiltIns.anyNType
-                        streamCollects.add(DiscoveredStreamCollect(receiver.symbol, expression, elemType))
                     }
                 }
-                super.visitCall(expression)
-            }
-        }, null)
+
+                override fun visitCall(expression: IrCall) {
+                    val calleeFqName = expression.symbol.owner.fqNameWhenAvailable
+                    if (calleeFqName == lazyValueAwaitFqName) {
+                        val receiver = expression.dispatchReceiver as? IrGetValue
+                        if (receiver != null && receiver.symbol in immutableSymbols) {
+                            val hasWhen = pathClauses.isNotEmpty()
+                            val refsMutable = hasWhen && pathClauses.any {
+                                !isLoopInvariantCondition(it.branch.condition, immutableSymbols)
+                            }
+                            val tier = DemandTier.fromConditionFlags(hasWhen, refsMutable)
+                            demands.add(
+                                DiscoveredDemand(
+                                    receiverSymbol = receiver.symbol,
+                                    tier = tier,
+                                    awaitCall = expression,
+                                    enclosingWhen = enclosingWhen,
+                                    pathClauses = pathClauses,
+                                ),
+                            )
+                        }
+                    } else if (expression.symbol.owner.name.asString() == "collect" && pathClauses.isEmpty()) {
+                        val receiver = expression.dispatchReceiver as? IrGetValue
+                        if (receiver != null &&
+                            receiver.symbol in immutableSymbols &&
+                            receiver.type.classFqName in warmStreamFqNames
+                        ) {
+                            val elemType = (receiver.type as? IrSimpleType)
+                                ?.arguments
+                                ?.firstOrNull()
+                                ?.typeOrNull
+                                ?: pluginContext.irBuiltIns.anyNType
+                            streamCollects.add(DiscoveredStreamCollect(receiver.symbol, expression, elemType))
+                        }
+                    }
+                    super.visitCall(expression)
+                }
+            },
+            null,
+        )
     }
 
     private fun isLoopInvariantCondition(
         condition: IrExpression,
-        immutableSymbols: Set<IrValueSymbol>
+        immutableSymbols: Set<IrValueSymbol>,
     ): Boolean {
         var invariant = true
-        condition.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
-
-            override fun visitFunctionExpression(expression: IrFunctionExpression) {
-                // Lazy node bodies passed to cascadeValue { ... } do not execute during Phase-1 registration
-            }
-
-            override fun visitGetValue(expression: IrGetValue) {
-                val owner = expression.symbol.owner
-                if (owner is IrVariable && owner.isVar) {
-                    invariant = false
-                } else if (expression.symbol !in immutableSymbols) {
-                    invariant = false
+        condition.accept(
+            object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    element.acceptChildrenVoid(this)
                 }
-            }
-        }, null)
+
+                override fun visitFunctionExpression(expression: IrFunctionExpression) {
+                    // Lazy node bodies passed to cascadeValue { ... } do not execute during Phase-1 registration
+                }
+
+                override fun visitGetValue(expression: IrGetValue) {
+                    val owner = expression.symbol.owner
+                    if (owner is IrVariable && owner.isVar) {
+                        invariant = false
+                    } else if (expression.symbol !in immutableSymbols) {
+                        invariant = false
+                    }
+                }
+            },
+            null,
+        )
         return invariant
     }
 
     private fun buildPrefetchCall(
         prefetchFn: IrSimpleFunctionSymbol,
         receiverSymbol: IrValueSymbol,
-        contextParam: IrValueParameter
-    ): IrCall {
-        return IrCallImpl(
-            startOffset = UNDEFINED_OFFSET,
-            endOffset = UNDEFINED_OFFSET,
-            type = prefetchFn.owner.returnType,
-            symbol = prefetchFn,
-            typeArgumentsCount = 0
-        ).apply {
-            dispatchReceiver = IrGetValueImpl(
-                UNDEFINED_OFFSET,
-                UNDEFINED_OFFSET,
-                receiverSymbol.owner.type,
-                receiverSymbol
-            )
-            arguments[1] = IrGetValueImpl(
-                UNDEFINED_OFFSET,
-                UNDEFINED_OFFSET,
-                contextParam.type,
-                contextParam.symbol
-            )
-        }
+        contextParam: IrValueParameter,
+    ): IrCall = IrCallImpl(
+        startOffset = UNDEFINED_OFFSET,
+        endOffset = UNDEFINED_OFFSET,
+        type = prefetchFn.owner.returnType,
+        symbol = prefetchFn,
+        typeArgumentsCount = 0,
+    ).apply {
+        dispatchReceiver = IrGetValueImpl(
+            UNDEFINED_OFFSET,
+            UNDEFINED_OFFSET,
+            receiverSymbol.owner.type,
+            receiverSymbol,
+        )
+        arguments[1] = IrGetValueImpl(
+            UNDEFINED_OFFSET,
+            UNDEFINED_OFFSET,
+            contextParam.type,
+            contextParam.symbol,
+        )
     }
 
     private fun buildReserveGateCall(
         reserveGateFn: IrSimpleFunctionSymbol,
         gateType: IrType,
         receiverSymbol: IrValueSymbol,
-        contextParam: IrValueParameter
-    ): IrCall {
-        return IrCallImpl(
-            startOffset = UNDEFINED_OFFSET,
-            endOffset = UNDEFINED_OFFSET,
-            type = gateType,
-            symbol = reserveGateFn,
-            typeArgumentsCount = 0
-        ).apply {
-            dispatchReceiver = IrGetValueImpl(
-                UNDEFINED_OFFSET,
-                UNDEFINED_OFFSET,
-                receiverSymbol.owner.type,
-                receiverSymbol
-            )
-            arguments[1] = IrGetValueImpl(
-                UNDEFINED_OFFSET,
-                UNDEFINED_OFFSET,
-                contextParam.type,
-                contextParam.symbol
-            )
-        }
+        contextParam: IrValueParameter,
+    ): IrCall = IrCallImpl(
+        startOffset = UNDEFINED_OFFSET,
+        endOffset = UNDEFINED_OFFSET,
+        type = gateType,
+        symbol = reserveGateFn,
+        typeArgumentsCount = 0,
+    ).apply {
+        dispatchReceiver = IrGetValueImpl(
+            UNDEFINED_OFFSET,
+            UNDEFINED_OFFSET,
+            receiverSymbol.owner.type,
+            receiverSymbol,
+        )
+        arguments[1] = IrGetValueImpl(
+            UNDEFINED_OFFSET,
+            UNDEFINED_OFFSET,
+            contextParam.type,
+            contextParam.symbol,
+        )
     }
 
     private fun buildGateUnitCall(
         fnSymbol: IrSimpleFunctionSymbol,
-        gateVar: IrVariable
-    ): IrCall {
-        return IrCallImpl(
-            startOffset = UNDEFINED_OFFSET,
-            endOffset = UNDEFINED_OFFSET,
-            type = pluginContext.irBuiltIns.unitType,
-            symbol = fnSymbol,
-            typeArgumentsCount = 0
-        ).apply {
-            dispatchReceiver = IrGetValueImpl(
-                UNDEFINED_OFFSET,
-                UNDEFINED_OFFSET,
-                gateVar.type,
-                gateVar.symbol
-            )
-        }
+        gateVar: IrVariable,
+    ): IrCall = IrCallImpl(
+        startOffset = UNDEFINED_OFFSET,
+        endOffset = UNDEFINED_OFFSET,
+        type = pluginContext.irBuiltIns.unitType,
+        symbol = fnSymbol,
+        typeArgumentsCount = 0,
+    ).apply {
+        dispatchReceiver = IrGetValueImpl(
+            UNDEFINED_OFFSET,
+            UNDEFINED_OFFSET,
+            gateVar.type,
+            gateVar.symbol,
+        )
     }
 }

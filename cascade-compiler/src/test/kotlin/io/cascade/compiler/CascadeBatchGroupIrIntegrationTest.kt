@@ -47,7 +47,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "BatchGroupSample.kt"
+            fileName = "BatchGroupSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")

@@ -45,7 +45,7 @@ import org.jetbrains.kotlin.name.Name
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 internal class CascadeMemoizeLowering(
-    private val pluginContext: IrPluginContext
+    private val pluginContext: IrPluginContext,
 ) : IrElementTransformerVoid() {
 
     private val cascadeFqName = FqName("io.cascade.runtime.Cascade")
@@ -87,7 +87,7 @@ internal class CascadeMemoizeLowering(
 
     private val listOfSymbol by lazy {
         builtinsFinder.findFunctions(
-            CallableId(FqName("kotlin.collections"), Name.identifier("listOf"))
+            CallableId(FqName("kotlin.collections"), Name.identifier("listOf")),
         ).firstOrNull { fn ->
             fn.owner.parameters.size == 1 && fn.owner.parameters[0].varargElementType != null
         }
@@ -130,7 +130,7 @@ internal class CascadeMemoizeLowering(
             varargElementType = anyNullableType,
             elements = regularArgs.map { param ->
                 IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, param.type, param.symbol)
-            }
+            },
         )
 
         val argsListCall = IrCallImpl(
@@ -138,7 +138,7 @@ internal class CascadeMemoizeLowering(
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.listClass.typeWith(anyNullableType),
             symbol = listOfFn,
-            typeArgumentsCount = 1
+            typeArgumentsCount = 1,
         ).apply {
             typeArguments[0] = anyNullableType
             arguments[0] = varargExpr
@@ -150,13 +150,13 @@ internal class CascadeMemoizeLowering(
             type = keyClass.typeWith(),
             symbol = keyCtor,
             typeArgumentsCount = 0,
-            constructorTypeArgumentsCount = 0
+            constructorTypeArgumentsCount = 0,
         ).apply {
             arguments[0] = IrConstImpl.string(
                 UNDEFINED_OFFSET,
                 UNDEFINED_OFFSET,
                 pluginContext.irBuiltIns.stringType,
-                declaration.fqNameWhenAvailable?.asString() ?: declaration.name.asString()
+                declaration.fqNameWhenAvailable?.asString() ?: declaration.name.asString(),
             )
             arguments[1] = argsListCall
         }
@@ -170,7 +170,7 @@ internal class CascadeMemoizeLowering(
             type = keyClass.typeWith(),
             isVar = false,
             isConst = false,
-            isLateinit = false
+            isLateinit = false,
         ).apply {
             parent = declaration
             initializer = memoKeyCtorCall
@@ -182,7 +182,7 @@ internal class CascadeMemoizeLowering(
             endOffset = UNDEFINED_OFFSET,
             type = slotType,
             symbol = acquireFn,
-            typeArgumentsCount = 0
+            typeArgumentsCount = 0,
         ).apply {
             dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
             arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, memoKeyVar.type, memoKeyVar.symbol)
@@ -197,7 +197,7 @@ internal class CascadeMemoizeLowering(
             type = slotType,
             isVar = false,
             isConst = false,
-            isLateinit = false
+            isLateinit = false,
         ).apply {
             parent = declaration
             initializer = acquireCall
@@ -209,7 +209,7 @@ internal class CascadeMemoizeLowering(
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.booleanType,
             symbol = isOwnerGetter,
-            typeArgumentsCount = 0
+            typeArgumentsCount = 0,
         ).apply {
             dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, slotVar.type, slotVar.symbol)
         }
@@ -219,7 +219,7 @@ internal class CascadeMemoizeLowering(
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.booleanType,
             symbol = pluginContext.irBuiltIns.booleanNotSymbol,
-            typeArgumentsCount = 0
+            typeArgumentsCount = 0,
         ).apply {
             dispatchReceiver = isOwnerCall
         }
@@ -229,7 +229,7 @@ internal class CascadeMemoizeLowering(
             endOffset = UNDEFINED_OFFSET,
             type = anyNullableType,
             symbol = awaitValueFn,
-            typeArgumentsCount = 0
+            typeArgumentsCount = 0,
         ).apply {
             dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, slotVar.type, slotVar.symbol)
         }
@@ -255,51 +255,54 @@ internal class CascadeMemoizeLowering(
                             declaration.returnType,
                             IrTypeOperator.CAST,
                             declaration.returnType,
-                            awaitCall
-                        )
-                    )
-                )
-            )
+                            awaitCall,
+                        ),
+                    ),
+                ),
+            ),
         )
 
         // Rewrite every `return expr` targeting `declaration` to `return context.completeMemoSlot(_cascadeMemoSlot, expr)`
-        body.transformChildren(object : IrElementTransformerVoid() {
-            override fun visitReturn(expression: IrReturn): IrExpression {
-                val transformed = super.visitReturn(expression) as IrReturn
-                if (transformed.returnTargetSymbol == declaration.symbol) {
-                    val completeCall = IrCallImpl(
-                        startOffset = transformed.startOffset,
-                        endOffset = transformed.endOffset,
-                        type = declaration.returnType,
-                        symbol = completeFn,
-                        typeArgumentsCount = 1
-                    ).apply {
-                        typeArguments[0] = declaration.returnType
-                        dispatchReceiver = IrGetValueImpl(
-                            UNDEFINED_OFFSET,
-                            UNDEFINED_OFFSET,
-                            contextParam.type,
-                            contextParam.symbol
+        body.transformChildren(
+            object : IrElementTransformerVoid() {
+                override fun visitReturn(expression: IrReturn): IrExpression {
+                    val transformed = super.visitReturn(expression) as IrReturn
+                    if (transformed.returnTargetSymbol == declaration.symbol) {
+                        val completeCall = IrCallImpl(
+                            startOffset = transformed.startOffset,
+                            endOffset = transformed.endOffset,
+                            type = declaration.returnType,
+                            symbol = completeFn,
+                            typeArgumentsCount = 1,
+                        ).apply {
+                            typeArguments[0] = declaration.returnType
+                            dispatchReceiver = IrGetValueImpl(
+                                UNDEFINED_OFFSET,
+                                UNDEFINED_OFFSET,
+                                contextParam.type,
+                                contextParam.symbol,
+                            )
+                            arguments[1] = IrGetValueImpl(
+                                UNDEFINED_OFFSET,
+                                UNDEFINED_OFFSET,
+                                slotVar.type,
+                                slotVar.symbol,
+                            )
+                            arguments[2] = transformed.value
+                        }
+                        return IrReturnImpl(
+                            startOffset = transformed.startOffset,
+                            endOffset = transformed.endOffset,
+                            type = transformed.type,
+                            returnTargetSymbol = transformed.returnTargetSymbol,
+                            value = completeCall,
                         )
-                        arguments[1] = IrGetValueImpl(
-                            UNDEFINED_OFFSET,
-                            UNDEFINED_OFFSET,
-                            slotVar.type,
-                            slotVar.symbol
-                        )
-                        arguments[2] = transformed.value
                     }
-                    return IrReturnImpl(
-                        startOffset = transformed.startOffset,
-                        endOffset = transformed.endOffset,
-                        type = transformed.type,
-                        returnTargetSymbol = transformed.returnTargetSymbol,
-                        value = completeCall
-                    )
+                    return transformed
                 }
-                return transformed
-            }
-        }, null)
+            },
+            null,
+        )
 
         // Wrap owner body in `try { ... } catch (t: Throwable) { $context.failMemoSlot(_cascadeMemoSlot, t); throw t }`
         val existingStmts = body.statements.toList()
@@ -308,7 +311,7 @@ internal class CascadeMemoizeLowering(
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.unitType,
             origin = null,
-            statements = existingStmts
+            statements = existingStmts,
         )
         val catchParam = IrVariableImpl(
             startOffset = UNDEFINED_OFFSET,
@@ -319,7 +322,7 @@ internal class CascadeMemoizeLowering(
             type = pluginContext.irBuiltIns.throwableType,
             isVar = false,
             isConst = false,
-            isLateinit = false
+            isLateinit = false,
         ).apply {
             parent = declaration
         }
@@ -328,7 +331,7 @@ internal class CascadeMemoizeLowering(
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.unitType,
             symbol = failFn,
-            typeArgumentsCount = 0
+            typeArgumentsCount = 0,
         ).apply {
             dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
             arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, slotVar.type, slotVar.symbol)
@@ -338,14 +341,14 @@ internal class CascadeMemoizeLowering(
             startOffset = UNDEFINED_OFFSET,
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.nothingType,
-            value = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, catchParam.type, catchParam.symbol)
+            value = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, catchParam.type, catchParam.symbol),
         )
         val catchBlock = IrBlockImpl(
             startOffset = UNDEFINED_OFFSET,
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.nothingType,
             origin = null,
-            statements = listOf(failCall, rethrowExpr)
+            statements = listOf(failCall, rethrowExpr),
         )
         val tryCatch = IrTryImpl(
             startOffset = UNDEFINED_OFFSET,
@@ -353,7 +356,7 @@ internal class CascadeMemoizeLowering(
             type = pluginContext.irBuiltIns.unitType,
             tryResult = tryBlock,
             catches = listOf(IrCatchImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, catchParam, catchBlock)),
-            finallyExpression = null
+            finallyExpression = null,
         )
 
         body.statements.clear()

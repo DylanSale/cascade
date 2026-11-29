@@ -17,7 +17,7 @@ class StallDetectionTest {
 
         val result = cascadeWithContext(
             stallThresholdMs = 50L,
-            onStall = { trace, _ -> stalls.add(trace) }
+            onStall = { trace, _ -> stalls.add(trace) },
         ) { context ->
             val slowNode = context.node(key = 300, location = "SlowRpc.kt:77") {
                 delay(120)
@@ -31,7 +31,7 @@ class StallDetectionTest {
         assertEquals(1, stalls.size, "Expected exactly 1 stall report for 120ms node with 50ms threshold")
         assertTrue(
             stalls[0].format().contains("SlowRpc.kt:77"),
-            "Stall trace should include SlowRpc.kt:77, got: ${stalls[0].format()}"
+            "Stall trace should include SlowRpc.kt:77, got: ${stalls[0].format()}",
         )
     }
 
@@ -41,7 +41,7 @@ class StallDetectionTest {
 
         val result = cascadeWithContext(
             stallThresholdMs = 200L,
-            onStall = { trace, _ -> stalls.add(trace) }
+            onStall = { trace, _ -> stalls.add(trace) },
         ) { context ->
             val fastNode = context.node(key = 301, location = "FastRpc.kt:12") {
                 delay(20)

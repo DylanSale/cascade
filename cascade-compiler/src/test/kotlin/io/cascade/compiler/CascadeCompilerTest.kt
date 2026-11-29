@@ -12,19 +12,19 @@ class CascadeCompilerTest {
     fun `fir call checker diagnostic names are properly registered`() {
         assertEquals(
             "CASCADE_CALL_OUTSIDE_CONTEXT",
-            CascadeDiagnostics.CASCADE_CALL_OUTSIDE_CONTEXT.name
+            CascadeDiagnostics.CASCADE_CALL_OUTSIDE_CONTEXT.name,
         )
         assertEquals(
             "CANCELLATION_SWALLOWED_IN_CASCADE",
-            CascadeDiagnostics.CANCELLATION_SWALLOWED_IN_CASCADE.name
+            CascadeDiagnostics.CANCELLATION_SWALLOWED_IN_CASCADE.name,
         )
         assertEquals(
             "RAW_WITH_TIMEOUT_IN_CASCADE",
-            CascadeDiagnostics.RAW_WITH_TIMEOUT_IN_CASCADE.name
+            CascadeDiagnostics.RAW_WITH_TIMEOUT_IN_CASCADE.name,
         )
         assertEquals(
             "BLOCKING_TO_LIST_IN_CASCADE",
-            CascadeDiagnostics.BLOCKING_TO_LIST_IN_CASCADE.name
+            CascadeDiagnostics.BLOCKING_TO_LIST_IN_CASCADE.name,
         )
     }
 

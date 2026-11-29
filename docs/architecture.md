@@ -15,16 +15,17 @@ Cascade (`io.cascade`) is a standalone Kotlin K2 compiler plugin, coroutine runt
 
 ### 1. Frontend (FIR) Checkers & Hooks
 - **`FirCascadeCallChecker`**: Enforces call-graph coloring — `@Cascade` functions may only be called from another `@Cascade` function or inside a `cascade { ... }` root block. Calling a `@Cascade` function from plain Kotlin produces a compile-time error.
-- **`FirCascadeSafetyChecker`**: Prevents structured-concurrency footguns inside `@Cascade` functions by rejecting:
+- **`FirCascadeSafetyChecker`**: Prevents structured-concurrency footguns, signature mismatches, and monadic DAG violations inside `@Cascade` functions and `cascade { ... }` lambdas by rejecting:
   - Catching `Exception`, `Throwable`, `RuntimeException`, or `IllegalStateException` without rethrowing `CancellationException`.
   - Raw `withTimeout` calls (which throw `TimeoutCancellationException`, a `CancellationException` subclass).
-  - Eager `Flow.toList()` calls that defeat sliding-window streaming.
-- **`FirCascadeDescriptorGenerator`**: DI-agnostic metadata hook for downstream frameworks (e.g., Metro or Dagger adapters).
+  - Eager `Flow.toList()` calls (in favor of `collectToList()`).
+  - Non-`suspend` `@Cascade` functions and malformed `@BatchGroup` signatures.
+  - Monadic `cascadeValue`/`cascadeStream` declarations after `.await()` or dynamic `@Cascade` calls inside Tier-3 data-dependent branches or loops.
 
 ### 2. Backend (IR) Lowering Passes
 Passes run in deterministic order inside `CascadeIrGenerationExtension`:
 
-1. **`CascadeSignatureLowering`**: Injects hidden intrinsic parameters (`$context: GraphContext`, `$key: Int`) into `@Cascade` functions and rewrites call sites automatically.
+1. **`CascadeSignatureLowering`**: Injects hidden intrinsic parameters (`$context: GraphContext`, `$key: Int`) into `@Cascade` functions (including cross-module external stubs and polymorphic interface overrides) and threads `$context` or `currentGraphContext()` at call sites.
 2. **`CascadeDemandHoister`**: Splits every `@Cascade` function body into **Phase 1 (Demand Header)** + `$context.sealBlueprints()` + **Phase 2 (Sequential Execution)**:
    - **Tier-1 (Unconditional)**: Top-level `x.await()` calls are hoisted as `x.prefetch($context)` at Line 0 so independent RPCs run concurrently.
    - **Tier-2 (Loop-Invariant Conditional)**: `if`/`else` conditions referencing only immutable parameters or pre-suspension local `val`s are evaluated once into synthetic `val _cascadeCond_N` variables, and branch prefetches are hoisted under conjoined/negated guards (`if (_cascadeCond_N)` / `if (!_cascadeCond_N)`).

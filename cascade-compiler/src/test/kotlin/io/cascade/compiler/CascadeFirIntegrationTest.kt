@@ -20,13 +20,13 @@ class CascadeFirIntegrationTest {
             fun regularCaller(): Int {
                 return computeValue()
             }
-            """.trimIndent()
+            """.trimIndent(),
         )
 
         assertFalse(result.isSuccess, "Expected compilation failure when calling @Cascade outside context")
         assertTrue(
             result.errors.any { it.message.contains("@Cascade functions can only be invoked") },
-            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}"
+            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}",
         )
     }
 
@@ -43,7 +43,7 @@ class CascadeFirIntegrationTest {
 
             @Cascade
             suspend fun parentValue(): Int = leafValue() + 1
-            """.trimIndent()
+            """.trimIndent(),
         )
 
         assertTrue(result.isSuccess, "Expected compilation success, got errors: ${result.errors}")
@@ -64,7 +64,7 @@ class CascadeFirIntegrationTest {
             suspend fun entryPoint(): Int = cascade {
                 leafValue()
             }
-            """.trimIndent()
+            """.trimIndent(),
         )
 
         assertTrue(result.isSuccess, "Expected compilation success inside cascade { ... }, got errors: ${result.errors}")
@@ -86,13 +86,13 @@ class CascadeFirIntegrationTest {
                     0
                 }
             }
-            """.trimIndent()
+            """.trimIndent(),
         )
 
         assertFalse(result.isSuccess, "Expected compilation failure when catching Exception inside @Cascade")
         assertTrue(
             result.errors.any { it.message.contains("swallow coroutine cancellation") },
-            "Expected CANCELLATION_SWALLOWED_IN_CASCADE error, got: ${result.errors}"
+            "Expected CANCELLATION_SWALLOWED_IN_CASCADE error, got: ${result.errors}",
         )
     }
 
@@ -109,13 +109,13 @@ class CascadeFirIntegrationTest {
             suspend fun unsafeTimeout(): Int = withTimeout(100) {
                 42
             }
-            """.trimIndent()
+            """.trimIndent(),
         )
 
         assertFalse(result.isSuccess, "Expected compilation failure when using raw withTimeout inside @Cascade")
         assertTrue(
             result.errors.any { it.message.contains("withTimeoutOrNull") },
-            "Expected RAW_WITH_TIMEOUT_IN_CASCADE error, got: ${result.errors}"
+            "Expected RAW_WITH_TIMEOUT_IN_CASCADE error, got: ${result.errors}",
         )
     }
 
@@ -131,13 +131,13 @@ class CascadeFirIntegrationTest {
 
             @Cascade
             suspend fun unsafeToList(flow: Flow<Int>): List<Int> = flow.toList()
-            """.trimIndent()
+            """.trimIndent(),
         )
 
         assertFalse(result.isSuccess, "Expected compilation failure when using Flow.toList() inside @Cascade")
         assertTrue(
             result.errors.any { it.message.contains("collectToList") },
-            "Expected BLOCKING_TO_LIST_IN_CASCADE error, got: ${result.errors}"
+            "Expected BLOCKING_TO_LIST_IN_CASCADE error, got: ${result.errors}",
         )
     }
 
@@ -155,13 +155,13 @@ class CascadeFirIntegrationTest {
             suspend fun regularSuspendCaller(): Int {
                 return computeAsync()
             }
-            """.trimIndent()
+            """.trimIndent(),
         )
 
         assertFalse(result.isSuccess, "Expected compilation failure when calling @Cascade from regular suspend fun")
         assertTrue(
             result.errors.any { it.message.contains("@Cascade functions can only be invoked") },
-            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}"
+            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}",
         )
     }
 
@@ -179,13 +179,13 @@ class CascadeFirIntegrationTest {
             fun regularLambdaCaller(): List<Int> {
                 return listOf(1, 2, 3).map { transform(it) }
             }
-            """.trimIndent()
+            """.trimIndent(),
         )
 
         assertFalse(result.isSuccess, "Expected compilation failure when calling @Cascade inside regular lambda")
         assertTrue(
             result.errors.any { it.message.contains("@Cascade functions can only be invoked") },
-            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}"
+            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}",
         )
     }
 
@@ -209,7 +209,7 @@ class CascadeFirIntegrationTest {
         assertFalse(result.isSuccess, "Expected compilation error when calling @InternalCascadeApi without opt-in")
         assertTrue(
             result.errors.any { it.message.contains("internal Cascade compiler/runtime API") },
-            "Expected InternalCascadeApi opt-in error, got: ${result.errors}"
+            "Expected InternalCascadeApi opt-in error, got: ${result.errors}",
         )
     }
 }

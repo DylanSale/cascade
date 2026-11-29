@@ -76,7 +76,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "Tier3FalseSample.kt"
+            fileName = "Tier3FalseSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
@@ -170,7 +170,7 @@ import io.cascade.runtime.cascadeWithContext
                 }
             }
             """.trimIndent(),
-            fileName = "Tier3TrueSample.kt"
+            fileName = "Tier3TrueSample.kt",
         )
 
         assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
