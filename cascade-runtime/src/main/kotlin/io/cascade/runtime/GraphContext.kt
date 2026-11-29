@@ -333,7 +333,7 @@ internal class DefaultGraphContext(
 /**
  * Root entry point DSL for executing Cascade DAG pipelines with an implicit [GraphContext].
  * Construct nodes and streams inside [block] using built-in `@Cascade` functions such as
- * [rememberNode] and [rememberStream].
+ * [cascadeValue] and [cascadeStream].
  */
 public suspend fun <T> cascade(
     stallThresholdMs: Long? = null,

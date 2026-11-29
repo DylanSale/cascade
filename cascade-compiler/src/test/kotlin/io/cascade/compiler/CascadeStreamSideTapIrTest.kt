@@ -19,7 +19,7 @@ class CascadeStreamSideTapIrTest {
             import io.cascade.runtime.WarmStream
             import io.cascade.runtime.cascade
 import io.cascade.runtime.cascadeWithContext
-            import io.cascade.runtime.rememberNode
+            import io.cascade.runtime.cascadeValue
             import io.cascade.runtime.warmStream
             import kotlinx.coroutines.CoroutineStart
             import kotlinx.coroutines.coroutineScope
@@ -70,7 +70,7 @@ import io.cascade.runtime.cascadeWithContext
                             emit(i * 10)
                         }
                     }
-                    val pricing = rememberNode(key = 1, location = "OrderSideTap.pricing") {
+                    val pricing = cascadeValue(key = 1, location = "OrderSideTap.pricing") {
                         pricingCalls.incrementAndGet()
                         delay(5)
                         0.1

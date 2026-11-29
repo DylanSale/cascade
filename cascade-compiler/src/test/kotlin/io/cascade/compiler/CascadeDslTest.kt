@@ -8,18 +8,18 @@ import org.junit.jupiter.api.Test
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.measureTimeMillis
 
-class CascadeRememberDslTest {
+class CascadeDslTest {
 
     @Test
-    fun `implicit-context cascade DSL with rememberNode hoists parallel @Cascade awaits with zero ctx boilerplate`() {
+    fun `implicit-context cascade DSL with cascadeValue hoists parallel @Cascade awaits with zero ctx boilerplate`() {
         val source = """
             package test.dsl
 
             import io.cascade.runtime.Cascade
             import io.cascade.runtime.LazyValue
             import io.cascade.runtime.cascade
-            import io.cascade.runtime.rememberNode
-            import io.cascade.runtime.rememberRandomAccessStream
+            import io.cascade.runtime.cascadeValue
+            import io.cascade.runtime.cascadeRandomAccessStream
             import io.cascade.runtime.collectToList
             import kotlinx.coroutines.delay
             import java.util.concurrent.atomic.AtomicInteger
@@ -37,24 +37,24 @@ class CascadeRememberDslTest {
                 }
 
                 suspend fun runPipeline(): Pair<Int, List<Int>> = cascade {
-                    val a = rememberNode(key = "a") {
+                    val a = cascadeValue(key = "a") {
                         nodeACalls.incrementAndGet()
                         delay(40)
                         10
                     }
-                    val b = rememberNode(key = "b") {
+                    val b = cascadeValue(key = "b") {
                         nodeBCalls.incrementAndGet()
                         delay(40)
                         32
                     }
-                    // Repeated rememberNode with same key returns the same memoized LazyValue
-                    val aAgain = rememberNode(key = "a") {
+                    // Repeated cascadeValue with same key returns the same memoized LazyValue
+                    val aAgain = cascadeValue(key = "a") {
                         nodeACalls.incrementAndGet()
                         999
                     }
                     val sum = combine(a, b) + aAgain.await()
 
-                    val stream = rememberRandomAccessStream(size = 1_000, key = "nums") { idx ->
+                    val stream = cascadeRandomAccessStream(size = 1_000, key = "nums") { idx ->
                         streamFetches.incrementAndGet()
                         idx * 3
                     }
@@ -93,25 +93,25 @@ class CascadeRememberDslTest {
             }
             assertEquals(52, output.first) // (10 + 32) + 10 (memoized by key "a")
             assertEquals(listOf(997 * 3, 998 * 3, 999 * 3), output.second)
-            assertEquals(1, aCalls.get(), "rememberNode('a') must memoize within the implicit GraphContext")
+            assertEquals(1, aCalls.get(), "cascadeValue('a') must memoize within the implicit GraphContext")
             assertEquals(1, bCalls.get())
-            assertEquals(3, fetches.get(), "rememberRandomAccessStream.skip(997) must fetch only 3 items")
+            assertEquals(3, fetches.get(), "cascadeRandomAccessStream.skip(997) must fetch only 3 items")
             assertTrue(elapsedMs < 75, "Tier-1 hoisted a & b (40ms each) should overlap, took ${elapsedMs}ms")
         }
     }
 
     @Test
-    fun `calling rememberNode or rememberStream outside cascade context fails compilation`() {
+    fun `calling cascadeValue or cascadeStream outside cascade context fails compilation`() {
         val source = """
             package test.dsl
 
-            import io.cascade.runtime.rememberNode
-            import io.cascade.runtime.rememberStream
+            import io.cascade.runtime.cascadeValue
+            import io.cascade.runtime.cascadeStream
             import io.cascade.runtime.warmStream
 
             suspend fun illegalOutsideCascade() {
-                rememberNode("x") { 1 }
-                rememberStream("s") { warmStream { emit -> emit(1) } }
+                cascadeValue("x") { 1 }
+                cascadeStream("s") { warmStream { emit -> emit(1) } }
             }
         """.trimIndent()
 
@@ -120,10 +120,10 @@ class CascadeRememberDslTest {
             fileName = "IllegalRememberOutsideCascade.kt",
             optInInternalApi = false
         )
-        assertFalse(result.isSuccess, "Expected compilation failure when calling rememberNode/rememberStream outside cascade")
+        assertFalse(result.isSuccess, "Expected compilation failure when calling cascadeValue/cascadeStream outside cascade")
         assertTrue(
             result.errors.size >= 2,
-            "Expected errors for both rememberNode and rememberStream outside @Cascade, got: ${result.errors}"
+            "Expected errors for both cascadeValue and cascadeStream outside @Cascade, got: ${result.errors}"
         )
     }
 }

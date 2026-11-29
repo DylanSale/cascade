@@ -84,8 +84,8 @@ suspend fun conditionalEnrich(
 
 ```kotlin
 suspend fun fetchPage(): List<String> = cascade {
-    val ids = rememberRandomAccessStream(size = 100_000, key = "ids") { idx -> "item-$idx" }
-    val scores = rememberRandomAccessStream(size = 100_000, key = "scores") { idx -> idx * 10 }
+    val ids = cascadeRandomAccessStream(size = 100_000, key = "ids") { idx -> "item-$idx" }
+    val scores = cascadeRandomAccessStream(size = 100_000, key = "scores") { idx -> idx * 10 }
 
     // Pushes skip(99_990) down in O(1) — fetches only 10 elements from each source
     ids.zip(scores) { id, score -> "$id:$score" }

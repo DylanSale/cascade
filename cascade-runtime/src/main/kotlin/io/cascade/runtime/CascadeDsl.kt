@@ -31,9 +31,9 @@ public suspend fun currentGraphContext(): GraphContext =
  */
 @Cascade
 @OptIn(InternalCascadeApi::class)
-public suspend fun <T> rememberNode(
+public suspend fun <T> cascadeValue(
     key: Any? = null,
-    location: String = "rememberNode",
+    location: String = "cascadeValue",
     block: suspend () -> T
 ): LazyValue<T> {
     val ctx = currentGraphContext()
@@ -47,9 +47,9 @@ public suspend fun <T> rememberNode(
  */
 @Cascade
 @OptIn(InternalCascadeApi::class)
-public suspend fun <T> rememberStream(
+public suspend fun <T> cascadeStream(
     key: Any? = null,
-    location: String = "rememberStream",
+    location: String = "cascadeStream",
     factory: () -> WarmStream<T>
 ): WarmStream<T> {
     val ctx = currentGraphContext()
@@ -61,10 +61,10 @@ public suspend fun <T> rememberStream(
  * Remembers an O(1)-skippable random-access [WarmStream] in the implicit [GraphContext].
  */
 @Cascade
-public suspend fun <T> rememberRandomAccessStream(
+public suspend fun <T> cascadeRandomAccessStream(
     size: Int,
     @Suppress("UNUSED_PARAMETER") key: Any? = null,
-    @Suppress("UNUSED_PARAMETER") location: String = "rememberRandomAccessStream",
+    @Suppress("UNUSED_PARAMETER") location: String = "cascadeRandomAccessStream",
     fetch: suspend (Int) -> T
 ): WarmStream<T> {
     @OptIn(InternalCascadeApi::class)
