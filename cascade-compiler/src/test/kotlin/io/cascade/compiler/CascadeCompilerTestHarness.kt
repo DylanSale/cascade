@@ -27,9 +27,10 @@ data class CompilationResult(
     val errors: List<CompilationMessage>
         get() = messages.filter { it.severity == CompilerMessageSeverity.ERROR || it.severity == CompilerMessageSeverity.EXCEPTION }
 
-    fun loadClass(fqName: String): Class<*> {
+    fun loadClass(fqName: String, extraClasspath: List<String> = emptyList()): Class<*> {
         val cpUrls = buildList {
             add(outputDir.toURI().toURL())
+            extraClasspath.forEach { add(File(it).toURI().toURL()) }
             System.getProperty("java.class.path")
                 .split(File.pathSeparator)
                 .filter { it.isNotBlank() }
@@ -49,7 +50,8 @@ object CascadeCompilerTestHarness {
         verifyIr: Boolean = false,
         leanBinary: String? = System.getProperty("cascade.lean.binary"),
         leanProofDir: String? = System.getProperty("cascade.lean.proof.dir"),
-        optInInternalApi: Boolean = true
+        optInInternalApi: Boolean = true,
+        extraClasspath: List<String> = emptyList()
     ): CompilationResult {
         val tempDir = Files.createTempDirectory("cascade-compiler-test").toFile()
         val srcDir = File(tempDir, "src").apply { mkdirs() }
@@ -80,7 +82,7 @@ object CascadeCompilerTestHarness {
         val args = K2JVMCompilerArguments().apply {
             freeArgs = listOf(srcFile.absolutePath)
             destination = outDir.absolutePath
-            classpath = System.getProperty("java.class.path")
+            classpath = (extraClasspath + System.getProperty("java.class.path")).joinToString(File.pathSeparator)
             noStdlib = true
             noReflect = true
             jvmTarget = "21"

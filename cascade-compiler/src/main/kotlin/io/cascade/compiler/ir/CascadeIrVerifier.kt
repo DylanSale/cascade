@@ -262,7 +262,7 @@ internal class CascadeIrVerifier(
             }
 
             override fun visitSetValue(expression: IrSetValue) {
-                val key = "var:${expression.symbol.owner.name.asString()}"
+                val key = "sym:${System.identityHashCode(expression.symbol)}:${expression.symbol.owner.name.asString()}"
                 varIds[key]?.let { out.add(it) }
                 super.visitSetValue(expression)
             }
@@ -358,6 +358,7 @@ internal class CascadeIrVerifier(
         return when (element) {
             is IrBlockBody -> extractStmtList(element.statements, nodeIds, varIds, condAliases, gateMap)
             is IrTry -> extractProg(element.tryResult, nodeIds, varIds, condAliases, gateMap)
+            is IrReturn -> combineSeq(extractProg(element.value, nodeIds, varIds, condAliases, gateMap), LeanProg.EarlyReturn)
             is IrWhen -> {
                 if (element.origin == IrStatementOrigin.ANDAND || element.origin == IrStatementOrigin.OROR) {
                     return LeanProg.Noop
@@ -428,7 +429,7 @@ internal class CascadeIrVerifier(
             is IrConst -> LeanBExpr.Const(expr.value == true)
             is IrGetValue -> {
                 condAliases[expr.symbol]?.let { return it }
-                val key = "var:${expr.symbol.owner.name.asString()}"
+                val key = "sym:${System.identityHashCode(expr.symbol)}:${expr.symbol.owner.name.asString()}"
                 LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
             }
             is IrCall -> {

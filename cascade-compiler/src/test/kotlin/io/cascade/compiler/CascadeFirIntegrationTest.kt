@@ -15,7 +15,7 @@ class CascadeFirIntegrationTest {
             import io.cascade.runtime.Cascade
 
             @Cascade
-            fun computeValue(): Int = 42
+            suspend fun computeValue(): Int = 42
 
             fun regularCaller(): Int {
                 return computeValue()
@@ -39,10 +39,10 @@ class CascadeFirIntegrationTest {
             import io.cascade.runtime.Cascade
 
             @Cascade
-            fun leafValue(): Int = 42
+            suspend fun leafValue(): Int = 42
 
             @Cascade
-            fun parentValue(): Int = leafValue() + 1
+            suspend fun parentValue(): Int = leafValue() + 1
             """.trimIndent()
         )
 
@@ -59,7 +59,7 @@ class CascadeFirIntegrationTest {
             import io.cascade.runtime.cascade
 
             @Cascade
-            fun leafValue(): Int = 42
+            suspend fun leafValue(): Int = 42
 
             suspend fun entryPoint(): Int = cascade {
                 leafValue()
@@ -79,7 +79,7 @@ class CascadeFirIntegrationTest {
             import io.cascade.runtime.Cascade
 
             @Cascade
-            fun unsafeCatch(): Int {
+            suspend fun unsafeCatch(): Int {
                 return try {
                     10
                 } catch (e: Exception) {
@@ -136,7 +136,7 @@ class CascadeFirIntegrationTest {
 
         assertFalse(result.isSuccess, "Expected compilation failure when using Flow.toList() inside @Cascade")
         assertTrue(
-            result.errors.any { it.message.contains("awaitCollectToList") },
+            result.errors.any { it.message.contains("collectToList") },
             "Expected BLOCKING_TO_LIST_IN_CASCADE error, got: ${result.errors}"
         )
     }
@@ -174,7 +174,7 @@ class CascadeFirIntegrationTest {
             import io.cascade.runtime.Cascade
 
             @Cascade
-            fun transform(x: Int): Int = x * 2
+            suspend fun transform(x: Int): Int = x * 2
 
             fun regularLambdaCaller(): List<Int> {
                 return listOf(1, 2, 3).map { transform(it) }

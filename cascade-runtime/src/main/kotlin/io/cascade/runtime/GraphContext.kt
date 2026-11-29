@@ -11,10 +11,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 
 /**
  * Synthesized Cascade data-flow stack trace showing the chain of @Cascade dependencies.
  */
+
+internal class CascadeTraceElement(
+    val trace: CascadeStackTrace
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<CascadeTraceElement>
+}
+
 public data class CascadeStackTrace(public val frames: List<String> = emptyList()) {
     public fun append(location: String): CascadeStackTrace = CascadeStackTrace(frames + location)
 
@@ -163,11 +173,6 @@ public interface GraphContext {
         factory: () -> WarmStream<T>
     ): WarmStreamBlueprint<T>
 
-    @InternalCascadeApi
-    public fun <T> memoize(
-        memoKey: MemoizeKey,
-        compute: suspend () -> T
-    ): LazyValue<T>
 
 
     /** Atomically acquires a per-request memoization slot (owner computes, others await). */
@@ -206,10 +211,8 @@ internal class DefaultGraphContext(
 
     private val nodes = ConcurrentHashMap<Int, LazyValue<*>>()
     private val streamBlueprints = ConcurrentHashMap<Int, WarmStreamBlueprint<*>>()
-    private val memoizedSlots = ConcurrentHashMap<MemoizeKey, LazyValue<*>>()
     private val memoSlotCache = ConcurrentHashMap<MemoizeKey, CompletableDeferred<Any?>>()
     private val batchSchedulers = ConcurrentHashMap<String, BatchGroupScheduler<*, *>>()
-    private val activeTrace = ThreadLocal<CascadeStackTrace>()
 
 
     @Suppress("UNCHECKED_CAST")
@@ -240,20 +243,6 @@ internal class DefaultGraphContext(
         return streamBlueprints.computeIfAbsent(key) {
             WarmStreamBlueprint(this, location, factory)
         } as WarmStreamBlueprint<T>
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    override fun <T> memoize(
-        memoKey: MemoizeKey,
-        compute: suspend () -> T
-    ): LazyValue<T> {
-        return memoizedSlots.computeIfAbsent(memoKey) {
-            LazyValueImpl(
-                context = this,
-                location = "memoize:${memoKey.functionId}",
-                compute = { compute() }
-            )
-        } as LazyValue<T>
     }
 
     override fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot {
@@ -299,9 +288,8 @@ internal class DefaultGraphContext(
     }
 
     override suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T {
-        val previous = activeTrace.get() ?: callSiteTrace
+        val previous = coroutineContext[CascadeTraceElement]?.trace ?: callSiteTrace
         val updated = previous.append(location)
-        activeTrace.set(updated)
 
         val watchdog: Job? = if (stallThresholdMs != null && onStall != null) {
             coroutineScope.launch {
@@ -311,7 +299,9 @@ internal class DefaultGraphContext(
         } else null
 
         return try {
-            block()
+            withContext(CascadeTraceElement(updated)) {
+                block()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: CascadeExecutionException) {
@@ -321,11 +311,6 @@ internal class DefaultGraphContext(
             throw CascadeExecutionException(updated, t)
         } finally {
             watchdog?.cancel()
-            if (previous === callSiteTrace) {
-                activeTrace.remove()
-            } else {
-                activeTrace.set(previous)
-            }
         }
     }
 }

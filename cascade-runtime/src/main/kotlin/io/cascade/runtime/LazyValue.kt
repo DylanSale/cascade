@@ -172,19 +172,10 @@ internal class ValueGateImpl<T>(
 /**
  * Creates a standalone [LazyValue] node inside a [GraphContext].
  */
-@OptIn(InternalCascadeApi::class)
+@InternalCascadeApi
 public fun <T> GraphContext.lazyValue(
     key: Int = 0,
     location: String = "unknown",
     block: suspend () -> T
 ): LazyValue<T> = node(key = key, location = location) { block() }
 
-internal inline fun <T> runCatchingNonCancellation(block: () -> T): Result<T> {
-    return try {
-        Result.success(block())
-    } catch (e: CancellationException) {
-        throw e
-    } catch (t: Throwable) {
-        Result.failure(t)
-    }
-}

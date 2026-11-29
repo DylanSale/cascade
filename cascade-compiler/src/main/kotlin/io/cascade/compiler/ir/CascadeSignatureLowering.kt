@@ -19,6 +19,7 @@ import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.typeWith
+import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.name.CallableId
@@ -58,7 +59,9 @@ internal class CascadeSignatureLowering(
         // Pass 1: Append synthetic `$context: GraphContext` and `$key: Int` to @Cascade functions
         moduleFragment.transform(object : IrElementTransformerVoid() {
             override fun visitSimpleFunction(declaration: IrSimpleFunction): IrStatement {
-                if (declaration.hasAnnotation(cascadeFqName) &&
+                val isCascadeFn = declaration.hasAnnotation(cascadeFqName) ||
+                    declaration.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
+                if (isCascadeFn &&
                     declaration.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }
                 ) {
                     val originalParamCount = declaration.parameters.size
@@ -80,7 +83,6 @@ internal class CascadeSignatureLowering(
             }
         }, null)
 
-        if (transformed.isEmpty()) return
 
         // Pass 2: Thread `$context` and `$key` at every call site to a transformed @Cascade function
         val contextStack = ArrayDeque<IrValueParameter>()
@@ -104,7 +106,37 @@ internal class CascadeSignatureLowering(
 
             override fun visitCall(expression: IrCall): IrExpression {
                 val visited = super.visitCall(expression) as IrCall
-                val originalParamCount = transformed[visited.symbol] ?: return visited
+                val owner = visited.symbol.owner
+                val originalParamCount = transformed[visited.symbol] ?: run {
+                    // Cross-module @Cascade function: Kotlin @Metadata serializes FIR params (before IR lowering),
+                    // so external @Cascade stubs from other modules/JARs don't yet list ($context, $key) in IR.
+                    // Mirror Compose's external-symbol transformer: patch the external stub once so call sites match
+                    // the compiled JVM bytecode signature of Module A (excluding built-in io.cascade.runtime DSL fns).
+                    val isRuntimeBuiltin = owner.fqNameWhenAvailable?.asString()?.startsWith("io.cascade.runtime.") == true
+                    val isExternalCascade = !isRuntimeBuiltin && (
+                        owner.hasAnnotation(cascadeFqName) ||
+                            owner.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
+                        )
+                    if (isExternalCascade && owner.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }) {
+                        val origCount = owner.parameters.size
+                        owner.addValueParameter {
+                            name = Name.identifier(CONTEXT_PARAM_NAME)
+                            type = ctxType
+                            origin = IrDeclarationOrigin.DEFINED
+                            kind = IrParameterKind.Regular
+                        }
+                        owner.addValueParameter {
+                            name = Name.identifier(KEY_PARAM_NAME)
+                            type = pluginContext.irBuiltIns.intType
+                            origin = IrDeclarationOrigin.DEFINED
+                            kind = IrParameterKind.Regular
+                        }
+                        transformed[visited.symbol] = origCount
+                        origCount
+                    } else {
+                        return visited
+                    }
+                }
                 val currentContext = contextStack.lastOrNull()
                 val contextExpr: IrExpression = if (currentContext != null) {
                     IrGetValueImpl(

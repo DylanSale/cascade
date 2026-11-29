@@ -1,5 +1,6 @@
 package io.cascade.runtime
 
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
@@ -14,9 +15,11 @@ internal class CascadeContextElement(
     companion object Key : CoroutineContext.Key<CascadeContextElement>
 }
 
+private val unkeyedNodeSeq = AtomicInteger(0)
+
 /**
  * Retrieves the implicit [GraphContext] for the current `cascade { ... }` coroutine scope.
- * Used by built-in `@Cascade` remember functions and compiler-lowered call sites.
+ * Used by built-in `@Cascade` DSL functions and compiler-lowered call sites.
  */
 @InternalCascadeApi
 public suspend fun currentGraphContext(): GraphContext =
@@ -26,8 +29,10 @@ public suspend fun currentGraphContext(): GraphContext =
         )
 
 /**
- * Remembers a lazily evaluated, memoized [LazyValue] node in the implicit [GraphContext]
- * (analogous to `remember` in Jetpack Compose).
+ * Creates a lazily evaluated [LazyValue] node in the implicit [GraphContext].
+ * When [key] is provided, calls with the same key within the same request share the
+ * memoized node; when [key] is omitted, a fresh unique key is allocated so non-capturing
+ * lambdas never accidentally collide.
  */
 @Cascade
 @OptIn(InternalCascadeApi::class)
@@ -37,12 +42,12 @@ public suspend fun <T> cascadeValue(
     block: suspend () -> T
 ): LazyValue<T> {
     val ctx = currentGraphContext()
-    val nodeKey = key?.hashCode() ?: System.identityHashCode(block)
+    val nodeKey = key?.hashCode() ?: (0x4000_0000 xor unkeyedNodeSeq.incrementAndGet())
     return ctx.node(key = nodeKey, location = location) { block() }
 }
 
 /**
- * Remembers a memoized [WarmStream] backed by a sliding-window blueprint in the implicit
+ * Creates a memoized [WarmStream] backed by a sliding-window blueprint in the implicit
  * [GraphContext].
  */
 @Cascade
@@ -53,12 +58,12 @@ public suspend fun <T> cascadeStream(
     factory: () -> WarmStream<T>
 ): WarmStream<T> {
     val ctx = currentGraphContext()
-    val streamKey = key?.hashCode() ?: System.identityHashCode(factory)
+    val streamKey = key?.hashCode() ?: (0x5000_0000 xor unkeyedNodeSeq.incrementAndGet())
     return ctx.memoizeStream(key = streamKey, location = location, factory = factory)
 }
 
 /**
- * Remembers an O(1)-skippable random-access [WarmStream] in the implicit [GraphContext].
+ * Creates an O(1)-skippable random-access [WarmStream] in the implicit [GraphContext].
  */
 @Cascade
 public suspend fun <T> cascadeRandomAccessStream(
@@ -81,4 +86,24 @@ public suspend fun <T> WarmStream<T>.collectToList(): List<T> {
     val ctx = currentGraphContext()
     ctx.sealBlueprints()
     return awaitCollectToList(ctx)
+}
+
+/**
+ * Prefetches all [LazyValue] nodes in this collection in parallel and awaits their results
+ * in collection order using the implicit [GraphContext].
+ */
+@Cascade
+@OptIn(InternalCascadeApi::class)
+public suspend fun <T> Collection<LazyValue<T>>.awaitAll(): List<T> {
+    if (isEmpty()) return emptyList()
+    val ctx = currentGraphContext()
+    for (node in this) {
+        node.prefetch(ctx)
+    }
+    ctx.sealBlueprints()
+    val out = ArrayList<T>(size)
+    for (node in this) {
+        out.add(node.await())
+    }
+    return out
 }

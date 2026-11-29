@@ -20,6 +20,12 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val BLOCKING_TO_LIST_IN_CASCADE by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT
     )
+    val CASCADE_MUST_BE_SUSPEND by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT
+    )
+    val INVALID_BATCH_GROUP_SIGNATURE by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT
+    )
 
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
@@ -40,7 +46,15 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         )
         map.put(
             CascadeDiagnostics.BLOCKING_TO_LIST_IN_CASCADE,
-            "Use awaitCollectToList() instead of Flow.toList() inside @Cascade."
+            "Use collectToList() instead of Flow.toList() inside @Cascade."
+        )
+        map.put(
+            CascadeDiagnostics.CASCADE_MUST_BE_SUSPEND,
+            "@Cascade functions must be declared as 'suspend'."
+        )
+        map.put(
+            CascadeDiagnostics.INVALID_BATCH_GROUP_SIGNATURE,
+            "@BatchGroup functions must be annotated with @Cascade and have shape 'suspend fun(List<K>): Map<K, V>'."
         )
     }
 }

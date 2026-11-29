@@ -121,8 +121,10 @@ public sealed interface WarmStream<out T> : Flow<T> {
 
     @OptIn(InternalCascadeApi::class)
     public override suspend fun collect(collector: FlowCollector<T>) {
-        // Fallback when collected outside explicit cursor wiring
-        val cursor = openCursor(DefaultGraphContext(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext())))
+        // Reuse the active implicit GraphContext when inside cascade { ... }, else fall back
+        val activeCtx = kotlinx.coroutines.currentCoroutineContext()[CascadeContextElement]?.graphContext
+            ?: DefaultGraphContext(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()))
+        val cursor = openCursor(activeCtx)
         try {
             while (true) {
                 val res = cursor.next()

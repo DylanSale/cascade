@@ -27,6 +27,7 @@ import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.typeOrNull
 import org.jetbrains.kotlin.ir.types.typeWith
+import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.getAnnotation
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
@@ -87,7 +88,9 @@ internal class CascadeBatchGroupLowering(
         val requestAllFn = requestAllSymbol ?: return super.visitSimpleFunction(declaration)
 
         val annotation = declaration.getAnnotation(batchGroupFqName) ?: return super.visitSimpleFunction(declaration)
-        val groupName = (annotation.arguments.getOrNull(0) as? IrConst)?.value as? String
+        val groupName = ((annotation.arguments.getOrNull(0) as? IrConst)?.value as? String)
+            ?.takeIf { it.isNotBlank() }
+            ?: declaration.fqNameWhenAvailable?.asString()
             ?: declaration.name.asString()
         val windowMs = (annotation.arguments.getOrNull(1) as? IrConst)?.value as? Long ?: 2L
 

@@ -21,10 +21,10 @@ class ProductionFeaturesTest {
         val (first, second, third) = cascadeWithContext { context ->
             suspend fun evaluateSafety(text: String, level: Int): String {
                 val memoKey = MemoizeKey("evaluateSafety", listOf(text, level))
-                return context.memoize(memoKey) {
-                    executions.incrementAndGet()
-                    "safe[$level]:$text"
-                }.await()
+                val slot = context.acquireMemoSlot(memoKey)
+                if (!slot.isOwner) return slot.awaitValue() as String
+                executions.incrementAndGet()
+                return context.completeMemoSlot(slot, "safe[$level]:$text")
             }
 
             context.sealBlueprints()

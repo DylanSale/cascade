@@ -8,19 +8,62 @@ import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChec
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
 import org.jetbrains.kotlin.fir.references.toResolvedCallableSymbol
+import org.jetbrains.kotlin.fir.symbols.SymbolInternals
+import org.jetbrains.kotlin.fir.symbols.impl.FirAnonymousFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirFunctionSymbol
+import org.jetbrains.kotlin.fir.types.customAnnotations
+import org.jetbrains.kotlin.fir.types.classId
+import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 
 internal val CASCADE_ANNOTATION_CLASS_ID = ClassId.topLevel(FqName("io.cascade.runtime.Cascade"))
+internal val BATCH_GROUP_ANNOTATION_CLASS_ID = ClassId.topLevel(FqName("io.cascade.runtime.BatchGroup"))
 internal val CASCADE_ENTRY_FQ_NAMES = setOf(
     FqName("io.cascade.runtime.cascade"),
     FqName("io.cascade.runtime.cascadeWithContext")
 )
 
 /**
- * Enforces that @Cascade functions can only be invoked from other @Cascade functions
- * or inside a `cascade { ... }` root entry block.
+ * Returns true if the current FIR checker position is inside:
+ * - a `@Cascade` function,
+ * - an anonymous lambda whose parameter/function type is annotated with `@Cascade`
+ *   (including `cascade { ... }` and any custom user `@Cascade` higher-order helper), or
+ * - a `cascade { ... }` / `cascadeWithContext { ... }` call.
+ */
+@OptIn(SymbolInternals::class)
+internal fun isInsideCascadeContext(context: CheckerContext): Boolean {
+    val inAnnotatedDecl = context.containingDeclarations.any { decl ->
+        when (decl) {
+            is FirAnonymousFunctionSymbol -> {
+                decl.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session) ||
+                    decl.resolvedStatus.let { false } ||
+                    decl.fir.typeRef.coneType.customAnnotations.any {
+                        it.annotationTypeRef.coneType.classId == CASCADE_ANNOTATION_CLASS_ID
+                    }
+            }
+            is FirFunctionSymbol<*> -> decl.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)
+            else -> false
+        }
+    }
+    if (inAnnotatedDecl) return true
+
+    return context.callsOrAssignments.any { call ->
+        val fnCall = call as? FirFunctionCall ?: return@any false
+        val callee = fnCall.calleeReference.toResolvedCallableSymbol() ?: return@any false
+        if (callee.callableId?.asSingleFqName() in CASCADE_ENTRY_FQ_NAMES) return@any true
+        // Support custom user higher-order helpers taking a `@Cascade` lambda parameter!
+        (callee as? FirFunctionSymbol<*>)?.valueParameterSymbols?.any { param ->
+            param.resolvedReturnTypeRef.coneType.customAnnotations.any {
+                it.annotationTypeRef.coneType.classId == CASCADE_ANNOTATION_CLASS_ID
+            }
+        } == true
+    }
+}
+
+/**
+ * Enforces that @Cascade functions can only be invoked from other @Cascade functions,
+ * inside a `cascade { ... }` root entry block, or inside a custom `@Cascade` lambda helper.
  */
 internal object FirCascadeCallChecker : FirFunctionCallChecker(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
@@ -28,17 +71,7 @@ internal object FirCascadeCallChecker : FirFunctionCallChecker(MppCheckerKind.Co
         val calleeSymbol = expression.calleeReference.toResolvedCallableSymbol() ?: return
         if (!calleeSymbol.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)) return
 
-        val isInsideCascade = context.containingDeclarations.any { decl ->
-            decl is FirFunctionSymbol<*> && decl.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)
-        } || context.callsOrAssignments.any { call ->
-            (call as? FirFunctionCall)
-                ?.calleeReference
-                ?.toResolvedCallableSymbol()
-                ?.callableId
-                ?.asSingleFqName() in CASCADE_ENTRY_FQ_NAMES
-        }
-
-        if (!isInsideCascade) {
+        if (!isInsideCascadeContext(context)) {
             reporter.reportOn(expression.source, CascadeDiagnostics.CASCADE_CALL_OUTSIDE_CONTEXT)
         }
     }

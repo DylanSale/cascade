@@ -274,10 +274,12 @@ class CascadeRuntimePropertyTest {
                 ctx.sealBlueprints()
 
                 args.map { arg ->
-                    ctx.memoize(MemoizeKey("propMemo", listOf(arg))) {
+                    val slot = ctx.acquireMemoSlot(MemoizeKey("propMemo", listOf(arg)))
+                    if (!slot.isOwner) slot.awaitValue() as Int?
+                    else {
                         computeCalls.incrementAndGet()
-                        arg?.let { it * 2 }
-                    }.await()
+                        ctx.completeMemoSlot(slot, arg?.let { it * 2 })
+                    }
                 }
             }
 

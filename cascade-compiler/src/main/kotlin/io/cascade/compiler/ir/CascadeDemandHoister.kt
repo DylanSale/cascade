@@ -175,6 +175,136 @@ internal class CascadeDemandHoister(
         builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("sealBlueprints"))).firstOrNull()
     }
 
+    private val currentGraphContextSymbol: IrSimpleFunctionSymbol? by lazy {
+        builtinsFinder.findFunctions(CallableId(FqName("io.cascade.runtime"), Name.identifier("currentGraphContext"))).firstOrNull()
+    }
+
+    private val cascadeEntryFqName = FqName("io.cascade.runtime.cascade")
+
+    override fun visitCall(expression: IrCall): IrExpression {
+        if (expression.symbol.owner.fqNameWhenAvailable == cascadeEntryFqName) {
+            val lambdaExpr = expression.arguments.filterIsInstance<IrFunctionExpression>().lastOrNull()
+            if (lambdaExpr != null) {
+                hoistCascadeLambda(lambdaExpr.function)
+            }
+        }
+        return super.visitCall(expression)
+    }
+
+    private fun hoistCascadeLambda(lambdaFn: IrFunction) {
+        val body = lambdaFn.body as? IrBlockBody ?: return
+        val prefetchFn = prefetchSymbol ?: return
+        val getCtxFn = currentGraphContextSymbol ?: return
+        val ctxClass = builtinsFinder.findClass(graphContextClassId) ?: return
+
+        // Find top-level local LazyValue vals initialized before first .await() and hoist their prefetches!
+        val localVals = mutableSetOf<IrValueSymbol>()
+        var firstAwaitStmtIdx = -1
+        for ((idx, stmt) in body.statements.withIndex()) {
+            if (containsLazyAwait(stmt)) {
+                firstAwaitStmtIdx = idx
+                break
+            }
+            if (stmt is IrVariable && !stmt.isVar) {
+                localVals.add(stmt.symbol)
+            }
+        }
+        if (firstAwaitStmtIdx < 0 || localVals.isEmpty()) return
+
+        val awaitedReceivers = mutableListOf<IrValueSymbol>()
+        for (idx in firstAwaitStmtIdx until body.statements.size) {
+            val stmt = body.statements[idx]
+            stmt.accept(object : IrVisitorVoid() {
+                override fun visitElement(element: IrElement) {
+                    element.acceptChildrenVoid(this)
+                }
+                override fun visitWhen(expression: IrWhen) {
+                    // Only hoist unconditional Tier-1 awaits inside root cascade lambdas
+                }
+                override fun visitLoop(loop: IrLoop) {}
+                override fun visitFunctionExpression(expression: IrFunctionExpression) {}
+                override fun visitTry(aTry: IrTry) {
+                    aTry.tryResult.accept(this, null)
+                }
+                override fun visitCall(expression: IrCall) {
+                    if (expression.symbol.owner.fqNameWhenAvailable == lazyValueAwaitFqName) {
+                        val recv = (expression.dispatchReceiver as? IrGetValue)?.symbol
+                        if (recv != null && recv in localVals && recv !in awaitedReceivers) {
+                            awaitedReceivers.add(recv)
+                        }
+                    }
+                    super.visitCall(expression)
+                }
+            }, null)
+            if (containsEarlyExit(stmt)) break
+        }
+        if (awaitedReceivers.size < 2) return
+
+        val ctxVar = IrVariableImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            origin = IrDeclarationOrigin.DEFINED,
+            symbol = IrVariableSymbolImpl(),
+            name = Name.identifier("_cascadeLambdaCtx"),
+            type = ctxClass.typeWith(),
+            isVar = false,
+            isConst = false,
+            isLateinit = false
+        ).apply {
+            parent = lambdaFn
+            initializer = IrCallImpl(
+                UNDEFINED_OFFSET,
+                UNDEFINED_OFFSET,
+                ctxClass.typeWith(),
+                getCtxFn,
+                typeArgumentsCount = 0
+            )
+        }
+        val toInsert = mutableListOf<IrStatement>(ctxVar)
+        for (recv in awaitedReceivers) {
+            toInsert.add(
+                IrCallImpl(
+                    UNDEFINED_OFFSET,
+                    UNDEFINED_OFFSET,
+                    prefetchFn.owner.returnType,
+                    prefetchFn,
+                    typeArgumentsCount = 0
+                ).apply {
+                    dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, recv.owner.type, recv)
+                    arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, ctxVar.type, ctxVar.symbol)
+                }
+            )
+        }
+        sealBlueprintsSymbol?.let { sealFn ->
+            toInsert.add(
+                IrCallImpl(
+                    UNDEFINED_OFFSET,
+                    UNDEFINED_OFFSET,
+                    pluginContext.irBuiltIns.unitType,
+                    sealFn,
+                    typeArgumentsCount = 0
+                ).apply {
+                    dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, ctxVar.type, ctxVar.symbol)
+                }
+            )
+        }
+        body.statements.addAll(firstAwaitStmtIdx, toInsert)
+    }
+
+    private fun containsLazyAwait(element: IrElement): Boolean {
+        var found = false
+        element.accept(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                if (!found) element.acceptChildrenVoid(this)
+            }
+            override fun visitCall(expression: IrCall) {
+                if (expression.symbol.owner.fqNameWhenAvailable == lazyValueAwaitFqName) found = true
+                super.visitCall(expression)
+            }
+        }, null)
+        return found
+    }
+
     override fun visitFunction(declaration: IrFunction): IrStatement {
         if (!declaration.hasAnnotation(cascadeFqName)) {
             return super.visitFunction(declaration)
