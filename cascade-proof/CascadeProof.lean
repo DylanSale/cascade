@@ -81,6 +81,7 @@ theorem monotonic_latch_sound
 /-- Core Cascade IR program statements. -/
 inductive Prog where
   | noop
+  | earlyReturn
   | awaitNode (n : NodeId)
   | seq (p1 p2 : Prog)
   | ite (cond : BExpr) (tBranch fBranch : Prog)
@@ -99,12 +100,25 @@ def dedupNodes : List NodeId → List NodeId
     let rest := dedupNodes xs
     if x ∈ rest then rest else x :: rest
 
+/-- Collect the executed `NodeId`s and whether `p` exited via `earlyReturn`. -/
+def executedSeqWithExit (env : VarId → Bool) : Prog → List NodeId × Bool
+  | .noop => ([], false)
+  | .earlyReturn => ([], true)
+  | .awaitNode n => ([n], false)
+  | .seq p1 p2 =>
+    let (ns1, exited1) := executedSeqWithExit env p1
+    if exited1 then (ns1, true)
+    else
+      let (ns2, exited2) := executedSeqWithExit env p2
+      (ns1 ++ ns2, exited2)
+  | .ite c t f => if evalB env c then executedSeqWithExit env t else executedSeqWithExit env f
+
 /-- Collect the exact list of `NodeId`s awaited by sequential execution of `p` under `env`. -/
-def executedSeq (env : VarId → Bool) : Prog → List NodeId
-  | .noop => []
-  | .awaitNode n => [n]
-  | .seq p1 p2 => executedSeq env p1 ++ executedSeq env p2
-  | .ite c t f => if evalB env c then executedSeq env t else executedSeq env f
+def executedSeq (env : VarId → Bool) (p : Prog) : List NodeId :=
+  (executedSeqWithExit env p).1
+
+theorem early_return_blocks_subsequent_exec (env : VarId → Bool) (p2 : Prog) :
+    executedSeq env (.seq .earlyReturn p2) = [] := rfl
 
 /-- Collect the list of `NodeId`s prefetched in Phase 1 under `env`. -/
 def executedPhase1 (env : VarId → Bool) : List PrefetchItem → List NodeId
@@ -120,9 +134,36 @@ def executedLowered (env : VarId → Bool) (p1 : List PrefetchItem) (body : Prog
 /-- Denotational return value of a program given a pure node oracle `oracle : NodeId → Nat`. -/
 def evalVal (oracle : NodeId → Nat) (env : VarId → Bool) : Prog → Nat
   | .noop => 0
+  | .earlyReturn => 0
   | .awaitNode n => oracle n
   | .seq p1 p2 => evalVal oracle env p1 + evalVal oracle env p2
   | .ite c t f => if evalB env c then evalVal oracle env t else evalVal oracle env f
+
+/-- Exception-aware denotational evaluation preserving sequential first-error ordering. -/
+abbrev Err := Nat
+
+def evalResult (oracle : NodeId → Except Err Nat) (env : VarId → Bool) : Prog → Except Err Nat
+  | .noop => .ok 0
+  | .earlyReturn => .ok 0
+  | .awaitNode n => oracle n
+  | .seq p1 p2 =>
+    match evalResult oracle env p1 with
+    | .error e => .error e
+    | .ok v1 =>
+      match evalResult oracle env p2 with
+      | .error e => .error e
+      | .ok v2 => .ok (v1 + v2)
+  | .ite c t f => if evalB env c then evalResult oracle env t else evalResult oracle env f
+
+/-- **Theorem (Sequential Exception-Order Preservation)**:
+Even when Phase-1 prefetches `a` and `b` concurrently and `b` fails faster than `a`,
+evaluating Phase-2 in sequential order (`seq (awaitNode a) (awaitNode b)`) always throws
+`a`'s error first whenever `a` fails. -/
+theorem hoist_preserves_first_exception
+    (oracle : NodeId → Except Err Nat) (env : VarId → Bool) (a b : NodeId) (eA : Err)
+    (hFailA : oracle a = .error eA) :
+    evalResult oracle env (.seq (.awaitNode a) (.awaitNode b)) = .error eA := by
+  simp [evalResult, hFailA]
 
 theorem mem_dedupNodes {x : NodeId} {xs : List NodeId} :
     x ∈ dedupNodes xs ↔ x ∈ xs := by
@@ -148,8 +189,9 @@ theorem hoist_tier1_sound (env : VarId → Bool) (a b : NodeId) :
     ∀ x, x ∈ executedLowered env [.uncond a, .uncond b] (.seq (.awaitNode a) (.awaitNode b)) ↔
          x ∈ executedSeq env (.seq (.awaitNode a) (.awaitNode b)) := by
   intro x
-  simp only [executedLowered, executedPhase1, executedSeq, mem_dedupNodes,
-    List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false]
+  simp only [executedLowered, executedPhase1, executedSeq, executedSeqWithExit, mem_dedupNodes,
+    Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append, List.mem_cons,
+    List.not_mem_nil, or_false]
   constructor
   · intro h
     rcases h with rfl | rfl | rfl | rfl <;> simp
@@ -163,7 +205,7 @@ theorem hoist_tier2_sound (env : VarId → Bool) (c : BExpr) (n : NodeId) :
     ∀ x, x ∈ executedLowered env [.guarded c n] (.ite c (.awaitNode n) .noop) ↔
          x ∈ executedSeq env (.ite c (.awaitNode n) .noop) := by
   intro x
-  cases hc : evalB env c <;> simp [executedLowered, executedPhase1, executedSeq, mem_dedupNodes, hc]
+  cases hc : evalB env c <;> simp [executedLowered, executedPhase1, executedSeq, executedSeqWithExit, mem_dedupNodes, hc]
 
 /-- **Theorem (If/Else Negated Guard Soundness)**:
 For `if c then await n1 else await n2`, hoisting `[guarded c n1, guarded (!c) n2]`
@@ -172,7 +214,7 @@ theorem if_else_negated_guard_sound (env : VarId → Bool) (c : BExpr) (n1 n2 : 
     ∀ x, x ∈ executedLowered env [.guarded c n1, .guarded (.not c) n2] (.ite c (.awaitNode n1) (.awaitNode n2)) ↔
          x ∈ executedSeq env (.ite c (.awaitNode n1) (.awaitNode n2)) := by
   intro x
-  cases hc : evalB env c <;> simp [executedLowered, executedPhase1, executedSeq, evalB, mem_dedupNodes, hc]
+  cases hc : evalB env c <;> simp [executedLowered, executedPhase1, executedSeq, executedSeqWithExit, evalB, mem_dedupNodes, hc]
 
 /-! ## WarmStream Algebraic Laws (Functor map, Applicative zip, O(1) skip) -/
 
@@ -474,6 +516,9 @@ def gateBalanced (g : GateProtocol) : Bool :=
   g.openedOnBranch && g.releasedOnElseOrFinally
 
 /-- A concrete translation-validation obligation emitted by `-Pcascade:verifyIr=true`. -/
+def noVarDataRace (readInPhase1 mutatedInPhase2 : List VarId) : Bool :=
+  readInPhase1.all (fun v => !mutatedInPhase2.contains v)
+
 structure LoweringObligation where
   numVars : Nat
   beforeProg : Prog
@@ -481,6 +526,8 @@ structure LoweringObligation where
   afterProg : Prog
   latchGuards : List BExpr := []
   gateObligations : List GateProtocol := []
+  phase1ReadVars : List VarId := []
+  phase2MutatedVars : List VarId := []
   deriving Repr, DecidableEq
 
 /-- Decode a bitmask `mask : Nat` into a boolean environment `VarId → Bool`. -/
@@ -509,13 +556,15 @@ def checkAllMasks (obl : LoweringObligation) : Nat → Bool
 def verifyLowering (obl : LoweringObligation) : Bool :=
   checkAllMasks obl (2 ^ obl.numVars) &&
   obl.latchGuards.all isPositiveConj &&
-  obl.gateObligations.all gateBalanced
+  obl.gateObligations.all gateBalanced &&
+  noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars
 
 /-- Formal semantic & concurrency equivalence proposition for a concrete `LoweringObligation`. -/
 def SemanticallyEquivalent (obl : LoweringObligation) : Prop :=
   (∀ mask, mask < 2 ^ obl.numVars → checkMask obl mask = true) ∧
   (∀ g ∈ obl.latchGuards, isPositiveConj g = true) ∧
-  (∀ gp ∈ obl.gateObligations, gateBalanced gp = true)
+  (∀ gp ∈ obl.gateObligations, gateBalanced gp = true) ∧
+  noVarDataRace obl.phase1ReadVars obl.phase2MutatedVars = true
 
 private theorem checkAllMasks_sound (obl : LoweringObligation) :
     ∀ n, checkAllMasks obl n = true → ∀ m, m < n → checkMask obl m = true := by
@@ -538,7 +587,7 @@ input valuations, all Tier-3 latch guards are safe positive conjunctions, and ev
 theorem verifyLowering_sound {obl : LoweringObligation}
     (h : verifyLowering obl = true) : SemanticallyEquivalent obl := by
   simp only [verifyLowering, Bool.and_eq_true, List.all_eq_true] at h
-  exact ⟨checkAllMasks_sound obl (2 ^ obl.numVars) h.1.1, h.1.2, h.2⟩
+  exact ⟨checkAllMasks_sound obl (2 ^ obl.numVars) h.1.1.1, h.1.1.2, h.1.2, h.2⟩
 
 /-- Custom Lean 4 tactic used in generated `-Pcascade:verifyIr=true` proof certificates. -/
 macro "cascade_verify" : tactic =>

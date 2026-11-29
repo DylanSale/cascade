@@ -4,19 +4,26 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
-import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.impl.IrVariableImpl
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrReturn
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
+import org.jetbrains.kotlin.ir.expressions.impl.IrBlockImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrBranchImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrCallImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrCatchImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstructorCallImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrGetValueImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrReturnImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrThrowImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrTryImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrVarargImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrWhenImpl
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.symbols.impl.IrVariableSymbolImpl
 import org.jetbrains.kotlin.ir.types.classFqName
@@ -31,8 +38,10 @@ import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 
 /**
- * Lowers `@Cascade @Memoize` functions so identical input argument permutations within
- * the same [io.cascade.runtime.GraphContext] share a cached result.
+ * Lowers `@Cascade @Memoize` functions using an atomic [io.cascade.runtime.MemoSlot]:
+ * - Prevents thundering-herd duplicate execution across concurrent coroutines.
+ * - Caches `null` return values accurately.
+ * - Propagates exceptions to concurrent waiters without deadlocking.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 class CascadeMemoizeLowering(
@@ -43,15 +52,33 @@ class CascadeMemoizeLowering(
     private val memoizeFqName = FqName("io.cascade.runtime.Memoize")
     private val graphContextClassId = ClassId.topLevel(FqName("io.cascade.runtime.GraphContext"))
     private val memoizeKeyClassId = ClassId.topLevel(FqName("io.cascade.runtime.MemoizeKey"))
+    private val memoSlotClassId = ClassId.topLevel(FqName("io.cascade.runtime.MemoSlot"))
 
     private val builtinsFinder by lazy { pluginContext.finderForBuiltins() }
 
-    private val lookupMemoizedSymbol by lazy {
-        builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("lookupMemoized"))).firstOrNull()
+    private val acquireSlotSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("acquireMemoSlot"))).firstOrNull()
     }
 
-    private val storeMemoizedSymbol by lazy {
-        builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("storeMemoized"))).firstOrNull()
+    private val completeSlotSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("completeMemoSlot"))).firstOrNull()
+    }
+
+    private val failSlotSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("failMemoSlot"))).firstOrNull()
+    }
+
+    private val memoSlotClassSymbol by lazy {
+        builtinsFinder.findClass(memoSlotClassId)
+    }
+
+    private val isOwnerGetterSymbol by lazy {
+        builtinsFinder.findProperties(CallableId(memoSlotClassId, Name.identifier("isOwner")))
+            .firstOrNull()?.owner?.getter?.symbol
+    }
+
+    private val awaitValueSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(memoSlotClassId, Name.identifier("awaitValue"))).firstOrNull()
     }
 
     private val memoizeKeyClassSymbol by lazy {
@@ -76,8 +103,12 @@ class CascadeMemoizeLowering(
             it.type.classFqName == graphContextClassId.asSingleFqName()
         } ?: return super.visitSimpleFunction(declaration)
 
-        val lookupFn = lookupMemoizedSymbol ?: return super.visitSimpleFunction(declaration)
-        val storeFn = storeMemoizedSymbol ?: return super.visitSimpleFunction(declaration)
+        val acquireFn = acquireSlotSymbol ?: return super.visitSimpleFunction(declaration)
+        val completeFn = completeSlotSymbol ?: return super.visitSimpleFunction(declaration)
+        val failFn = failSlotSymbol ?: return super.visitSimpleFunction(declaration)
+        val slotClass = memoSlotClassSymbol ?: return super.visitSimpleFunction(declaration)
+        val isOwnerGetter = isOwnerGetterSymbol ?: return super.visitSimpleFunction(declaration)
+        val awaitValueFn = awaitValueSymbol ?: return super.visitSimpleFunction(declaration)
         val keyClass = memoizeKeyClassSymbol ?: return super.visitSimpleFunction(declaration)
         val keyCtor = keyClass.constructors.firstOrNull() ?: return super.visitSimpleFunction(declaration)
         val listOfFn = listOfSymbol ?: return super.visitSimpleFunction(declaration)
@@ -145,91 +176,102 @@ class CascadeMemoizeLowering(
             initializer = memoKeyCtorCall
         }
 
-        // val _cached = context.lookupMemoized<R>(_cascadeMemoKey)
-        // if (_cached != null) return _cached
-        val lookupCall = IrCallImpl(
+        val slotType = slotClass.typeWith()
+        val acquireCall = IrCallImpl(
             startOffset = UNDEFINED_OFFSET,
             endOffset = UNDEFINED_OFFSET,
-            type = anyNullableType,
-            symbol = lookupFn,
+            type = slotType,
+            symbol = acquireFn,
             typeArgumentsCount = 0
         ).apply {
             dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
             arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, memoKeyVar.type, memoKeyVar.symbol)
         }
 
-        val cachedVar = IrVariableImpl(
+        val slotVar = IrVariableImpl(
             startOffset = UNDEFINED_OFFSET,
             endOffset = UNDEFINED_OFFSET,
             origin = IrDeclarationOrigin.DEFINED,
             symbol = IrVariableSymbolImpl(),
-            name = Name.identifier("_cascadeCached"),
-            type = anyNullableType,
+            name = Name.identifier("_cascadeMemoSlot"),
+            type = slotType,
             isVar = false,
             isConst = false,
             isLateinit = false
         ).apply {
             parent = declaration
-            initializer = lookupCall
+            initializer = acquireCall
         }
 
-        val isNotNull = IrCallImpl(
+        // if (!_cascadeMemoSlot.isOwner) return _cascadeMemoSlot.awaitValue() as R
+        val isOwnerCall = IrCallImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            type = pluginContext.irBuiltIns.booleanType,
+            symbol = isOwnerGetter,
+            typeArgumentsCount = 0
+        ).apply {
+            dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, slotVar.type, slotVar.symbol)
+        }
+
+        val notOwner = IrCallImpl(
             startOffset = UNDEFINED_OFFSET,
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.booleanType,
             symbol = pluginContext.irBuiltIns.booleanNotSymbol,
             typeArgumentsCount = 0
         ).apply {
-            dispatchReceiver = IrCallImpl(
-                UNDEFINED_OFFSET,
-                UNDEFINED_OFFSET,
-                pluginContext.irBuiltIns.booleanType,
-                pluginContext.irBuiltIns.eqeqSymbol,
-                typeArgumentsCount = 0
-            ).apply {
-                arguments[0] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, cachedVar.type, cachedVar.symbol)
-                arguments[1] = IrConstImpl.constNull(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.nothingNType)
-            }
+            dispatchReceiver = isOwnerCall
         }
 
-        val earlyReturn = org.jetbrains.kotlin.ir.expressions.impl.IrWhenImpl(
+        val awaitCall = IrCallImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            type = anyNullableType,
+            symbol = awaitValueFn,
+            typeArgumentsCount = 0
+        ).apply {
+            dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, slotVar.type, slotVar.symbol)
+        }
+
+        val waitReturn = IrWhenImpl(
             startOffset = UNDEFINED_OFFSET,
             endOffset = UNDEFINED_OFFSET,
             type = pluginContext.irBuiltIns.unitType,
             origin = null,
             branches = listOf(
-                org.jetbrains.kotlin.ir.expressions.impl.IrBranchImpl(
+                IrBranchImpl(
                     startOffset = UNDEFINED_OFFSET,
                     endOffset = UNDEFINED_OFFSET,
-                    condition = isNotNull,
+                    condition = notOwner,
                     result = IrReturnImpl(
                         startOffset = UNDEFINED_OFFSET,
                         endOffset = UNDEFINED_OFFSET,
                         type = pluginContext.irBuiltIns.nothingType,
                         returnTargetSymbol = declaration.symbol,
-                        value = org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl(
+                        value = IrTypeOperatorCallImpl(
                             UNDEFINED_OFFSET,
                             UNDEFINED_OFFSET,
                             declaration.returnType,
-                            org.jetbrains.kotlin.ir.expressions.IrTypeOperator.CAST,
+                            IrTypeOperator.CAST,
                             declaration.returnType,
-                            IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, cachedVar.type, cachedVar.symbol)
+                            awaitCall
                         )
                     )
                 )
             )
         )
 
-        // Rewrite every `return expr` targeting `declaration` to `return context.storeMemoized(_cascadeMemoKey, expr)`
+        // Rewrite every `return expr` targeting `declaration` to `return context.completeMemoSlot(_cascadeMemoSlot, expr)`
         body.transformChildren(object : IrElementTransformerVoid() {
             override fun visitReturn(expression: IrReturn): IrExpression {
                 val transformed = super.visitReturn(expression) as IrReturn
                 if (transformed.returnTargetSymbol == declaration.symbol) {
-                    val storeCall = IrCallImpl(
+                    val completeCall = IrCallImpl(
                         startOffset = transformed.startOffset,
                         endOffset = transformed.endOffset,
                         type = declaration.returnType,
-                        symbol = storeFn,
+                        symbol = completeFn,
                         typeArgumentsCount = 1
                     ).apply {
                         typeArguments[0] = declaration.returnType
@@ -242,8 +284,8 @@ class CascadeMemoizeLowering(
                         arguments[1] = IrGetValueImpl(
                             UNDEFINED_OFFSET,
                             UNDEFINED_OFFSET,
-                            memoKeyVar.type,
-                            memoKeyVar.symbol
+                            slotVar.type,
+                            slotVar.symbol
                         )
                         arguments[2] = transformed.value
                     }
@@ -252,14 +294,70 @@ class CascadeMemoizeLowering(
                         endOffset = transformed.endOffset,
                         type = transformed.type,
                         returnTargetSymbol = transformed.returnTargetSymbol,
-                        value = storeCall
+                        value = completeCall
                     )
                 }
                 return transformed
             }
         }, null)
 
-        body.statements.addAll(0, listOf(memoKeyVar, cachedVar, earlyReturn))
+        // Wrap owner body in `try { ... } catch (t: Throwable) { $context.failMemoSlot(_cascadeMemoSlot, t); throw t }`
+        val existingStmts = body.statements.toList()
+        val tryBlock = IrBlockImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            type = pluginContext.irBuiltIns.unitType,
+            origin = null,
+            statements = existingStmts
+        )
+        val catchParam = IrVariableImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            origin = IrDeclarationOrigin.CATCH_PARAMETER,
+            symbol = IrVariableSymbolImpl(),
+            name = Name.identifier("_cascadeMemoErr"),
+            type = pluginContext.irBuiltIns.throwableType,
+            isVar = false,
+            isConst = false,
+            isLateinit = false
+        ).apply {
+            parent = declaration
+        }
+        val failCall = IrCallImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            type = pluginContext.irBuiltIns.unitType,
+            symbol = failFn,
+            typeArgumentsCount = 0
+        ).apply {
+            dispatchReceiver = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
+            arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, slotVar.type, slotVar.symbol)
+            arguments[2] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, catchParam.type, catchParam.symbol)
+        }
+        val rethrowExpr = IrThrowImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            type = pluginContext.irBuiltIns.nothingType,
+            value = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, catchParam.type, catchParam.symbol)
+        )
+        val catchBlock = IrBlockImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            type = pluginContext.irBuiltIns.nothingType,
+            origin = null,
+            statements = listOf(failCall, rethrowExpr)
+        )
+        val tryCatch = IrTryImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            type = pluginContext.irBuiltIns.unitType,
+            tryResult = tryBlock,
+            catches = listOf(IrCatchImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, catchParam, catchBlock)),
+            finallyExpression = null
+        )
+
+        body.statements.clear()
+        body.statements.addAll(listOf(memoKeyVar, slotVar, waitReturn, tryCatch))
         return super.visitSimpleFunction(declaration)
     }
 }

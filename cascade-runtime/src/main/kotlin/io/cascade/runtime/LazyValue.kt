@@ -2,8 +2,9 @@ package io.cascade.runtime
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -84,14 +85,23 @@ internal class LazyValueImpl<T>(
                 }
             }
             val traceForJob = parentTracePrefix
-            val job = context.coroutineScope.async(start = CoroutineStart.UNDISPATCHED) {
+            val resultDeferred = CompletableDeferred<T>()
+            deferred = resultDeferred
+            context.coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 val fullLoc = (traceForJob + location).joinToString(" -> ")
-                context.withTraceFrame(fullLoc) {
-                    compute(tickets)
+                try {
+                    val value = context.withTraceFrame(fullLoc) {
+                        compute(tickets)
+                    }
+                    resultDeferred.complete(value)
+                } catch (e: CancellationException) {
+                    resultDeferred.cancel(e)
+                    throw e
+                } catch (t: Throwable) {
+                    resultDeferred.completeExceptionally(t)
                 }
             }
-            deferred = job
-            return job
+            return resultDeferred
         }
     }
 

@@ -31,6 +31,26 @@ class CascadeExecutionException(
 /**
  * Composite key for per-request [@Memoize] slot caching.
  */
+
+/**
+ * Atomic per-request memoization slot preventing thundering-herd duplicate execution,
+ * caching `null` return values, and propagating exceptions to concurrent waiters.
+ */
+class MemoSlot(
+    val isOwner: Boolean,
+    private val deferred: CompletableDeferred<Any?>
+) {
+    suspend fun awaitValue(): Any? = deferred.await()
+
+    internal fun complete(value: Any?) {
+        deferred.complete(value)
+    }
+
+    internal fun fail(error: Throwable) {
+        deferred.completeExceptionally(error)
+    }
+}
+
 data class MemoizeKey(
     val functionId: String,
     val args: List<Any?>
@@ -142,6 +162,15 @@ interface GraphContext {
     /** Direct slot store used by IR-lowered `@Memoize` functions. */
     fun <T> storeMemoized(memoKey: MemoizeKey, value: T): T
 
+    /** Atomically acquires a per-request memoization slot (owner computes, others await). */
+    fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot
+
+    /** Completes an owned memoization slot with [value] (including `null`). */
+    fun <T> completeMemoSlot(slot: MemoSlot, value: T): T
+
+    /** Completes an owned memoization slot exceptionally so concurrent waiters never hang. */
+    fun failMemoSlot(slot: MemoSlot, error: Throwable)
+
     fun <K, V> batchQueue(
         groupName: String,
         windowMs: Long = 2L,
@@ -164,6 +193,7 @@ internal class DefaultGraphContext(
     private val streamBlueprints = ConcurrentHashMap<Int, WarmStreamBlueprint<*>>()
     private val memoizedSlots = ConcurrentHashMap<MemoizeKey, LazyValue<*>>()
     private val directMemoCache = ConcurrentHashMap<MemoizeKey, Any>()
+    private val memoSlotCache = ConcurrentHashMap<MemoizeKey, CompletableDeferred<Any?>>()
     private val batchSchedulers = ConcurrentHashMap<String, BatchGroupScheduler<*, *>>()
     private val activeTrace = ThreadLocal<CascadeStackTrace>()
 
@@ -221,6 +251,25 @@ internal class DefaultGraphContext(
     override fun <T> storeMemoized(memoKey: MemoizeKey, value: T): T {
         directMemoCache[memoKey] = value ?: NullSentinel
         return value
+    }
+
+    override fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot {
+        val candidate = CompletableDeferred<Any?>()
+        val existing = memoSlotCache.putIfAbsent(memoKey, candidate)
+        return if (existing == null) {
+            MemoSlot(isOwner = true, deferred = candidate)
+        } else {
+            MemoSlot(isOwner = false, deferred = existing)
+        }
+    }
+
+    override fun <T> completeMemoSlot(slot: MemoSlot, value: T): T {
+        slot.complete(value)
+        return value
+    }
+
+    override fun failMemoSlot(slot: MemoSlot, error: Throwable) {
+        slot.fail(error)
     }
 
     @Suppress("UNCHECKED_CAST")

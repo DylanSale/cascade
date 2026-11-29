@@ -215,4 +215,47 @@ class CascadeLeanVerifyIrTest {
             "Expected Lean 4 rejection for leaked ValueGate, got: ${ex.message}"
         )
     }
+
+    @Test
+    fun `verifyIr rejects hoisting past early return`() {
+        val verifier = CascadeIrVerifier(leanBinary, leanProofDir)
+        // Original: if (v0) earlyReturn else noop; awaitNode 1
+        // Buggy lowering hoists `uncond 1` before the early return!
+        val beforeProg = LeanProg.Seq(
+            LeanProg.Ite(LeanBExpr.Var(0), LeanProg.EarlyReturn, LeanProg.Noop),
+            LeanProg.AwaitNode(1)
+        )
+        val buggyCertificate = verifier.emitCertificate(
+            fnName = "buggyEarlyReturnHoist",
+            numVars = 1,
+            beforeProg = beforeProg,
+            phase1 = listOf(LeanPrefetch.Uncond(1)),
+            afterProg = beforeProg,
+            latchGuards = emptyList()
+        )
+        val ex = assertThrows(IllegalStateException::class.java) {
+            verifier.runLeanCheck("buggyEarlyReturnHoist", buggyCertificate)
+        }
+        assertTrue(ex.message?.contains("Lean 4 verifyIr failed") == true)
+    }
+
+    @Test
+    fun `verifyIr rejects Phase-1 read racing with Phase-2 mutable var write`() {
+        val verifier = CascadeIrVerifier(leanBinary, leanProofDir)
+        val prog = LeanProg.AwaitNode(0)
+        val buggyCertificate = verifier.emitCertificate(
+            fnName = "buggyVarDataRace",
+            numVars = 1,
+            beforeProg = prog,
+            phase1 = emptyList(),
+            afterProg = prog,
+            latchGuards = emptyList(),
+            phase1ReadVars = listOf(0),
+            phase2MutatedVars = listOf(0)
+        )
+        val ex = assertThrows(IllegalStateException::class.java) {
+            verifier.runLeanCheck("buggyVarDataRace", buggyCertificate)
+        }
+        assertTrue(ex.message?.contains("Lean 4 verifyIr failed") == true)
+    }
 }

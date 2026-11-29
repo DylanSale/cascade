@@ -10,6 +10,8 @@ import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrElseBranch
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrReturn
+import org.jetbrains.kotlin.ir.expressions.IrSetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrTry
 import org.jetbrains.kotlin.ir.expressions.IrWhen
@@ -41,12 +43,14 @@ sealed class LeanBExpr {
 
 sealed class LeanProg {
     data object Noop : LeanProg()
+    data object EarlyReturn : LeanProg()
     data class AwaitNode(val nodeId: Int) : LeanProg()
     data class Seq(val p1: LeanProg, val p2: LeanProg) : LeanProg()
     data class Ite(val cond: LeanBExpr, val t: LeanProg, val f: LeanProg) : LeanProg()
 
     fun toLean(): String = when (this) {
         Noop -> "Prog.noop"
+        EarlyReturn -> "Prog.earlyReturn"
         is AwaitNode -> "(Prog.awaitNode $nodeId)"
         is Seq -> "(Prog.seq ${p1.toLean()} ${p2.toLean()})"
         is Ite -> "(Prog.ite ${cond.toLean()} ${t.toLean()} ${f.toLean()})"
@@ -171,6 +175,15 @@ class CascadeIrVerifier(
             )
         }
 
+        val phase1ReadVars = mutableSetOf<Int>()
+        for (p in phase1) {
+            if (p is LeanPrefetch.Guarded) collectBExprVars(p.cond, phase1ReadVars)
+        }
+        val phase2MutatedVars = mutableSetOf<Int>()
+        for (stmt in phase2Stmts) {
+            collectMutatedVars(stmt, snap.varIds, phase2MutatedVars)
+        }
+
         val afterProg = extractStmtList(phase2Stmts, snap.nodeIds, snap.varIds, condVarAliases, gateVarToNodeId)
         val leanSource = emitCertificate(
             fnName = snap.fnName,
@@ -179,7 +192,9 @@ class CascadeIrVerifier(
             phase1 = phase1,
             afterProg = afterProg,
             latchGuards = latchGuards,
-            gateObligations = gateObligations
+            gateObligations = gateObligations,
+            phase1ReadVars = phase1ReadVars.sorted(),
+            phase2MutatedVars = phase2MutatedVars.sorted()
         )
         runLeanCheck(snap.fnName, leanSource)
     }
@@ -218,6 +233,41 @@ class CascadeIrVerifier(
         }
     }
 
+
+
+    private fun collectBExprVars(expr: LeanBExpr, out: MutableSet<Int>) {
+        when (expr) {
+            is LeanBExpr.Const -> Unit
+            is LeanBExpr.Var -> out.add(expr.id)
+            is LeanBExpr.Not -> collectBExprVars(expr.inner, out)
+            is LeanBExpr.And -> {
+                collectBExprVars(expr.left, out)
+                collectBExprVars(expr.right, out)
+            }
+            is LeanBExpr.Or -> {
+                collectBExprVars(expr.left, out)
+                collectBExprVars(expr.right, out)
+            }
+        }
+    }
+
+    private fun collectMutatedVars(
+        element: IrElement,
+        varIds: Map<String, Int>,
+        out: MutableSet<Int>
+    ) {
+        element.accept(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                element.acceptChildrenVoid(this)
+            }
+
+            override fun visitSetValue(expression: IrSetValue) {
+                val key = "var:${expression.symbol.owner.name.asString()}"
+                varIds[key]?.let { out.add(it) }
+                super.visitSetValue(expression)
+            }
+        }, null)
+    }
 
     private fun collectGateLifecycleCalls(
         element: IrElement,
@@ -404,12 +454,16 @@ class CascadeIrVerifier(
         phase1: List<LeanPrefetch>,
         afterProg: LeanProg,
         latchGuards: List<LeanBExpr>,
-        gateObligations: List<LeanGateProtocol> = emptyList()
+        gateObligations: List<LeanGateProtocol> = emptyList(),
+        phase1ReadVars: List<Int> = emptyList(),
+        phase2MutatedVars: List<Int> = emptyList()
     ): String {
         val safeName = fnName.replace(Regex("[^A-Za-z0-9_]"), "_")
         val phase1List = phase1.joinToString(", ") { it.toLean() }
         val latchList = latchGuards.joinToString(", ") { it.toLean() }
         val gateList = gateObligations.joinToString(", ") { it.toLean() }
+        val readVarsList = phase1ReadVars.joinToString(", ")
+        val mutatedVarsList = phase2MutatedVars.joinToString(", ")
         return """
             import CascadeProof
             open CascadeProof
@@ -420,7 +474,9 @@ class CascadeIrVerifier(
               phase1 := [$phase1List],
               afterProg := ${afterProg.toLean()},
               latchGuards := [$latchList],
-              gateObligations := [$gateList]
+              gateObligations := [$gateList],
+              phase1ReadVars := [$readVarsList],
+              phase2MutatedVars := [$mutatedVarsList]
             }
 
             theorem verify_$safeName : SemanticallyEquivalent obl_$safeName := by

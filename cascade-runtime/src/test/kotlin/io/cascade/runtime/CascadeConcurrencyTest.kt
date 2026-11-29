@@ -195,4 +195,115 @@ class CascadeConcurrencyTest {
                 assertEquals(0, log.currentWindowSize, "Sliding window must flush to 0 after all tickets release")
             }
         }
+
+    @Test
+    fun `Lincheck verifies MemoSlot prevents thundering herd across concurrent callers`() =
+        Lincheck.runConcurrentTest {
+            val owners = AtomicInteger(0)
+            runBlocking {
+                val ctx = DefaultGraphContext(this)
+                val key = MemoizeKey("fn", listOf("k"))
+                val r1 = AtomicInteger(-1)
+                val r2 = AtomicInteger(-1)
+
+                val t1 = thread {
+                    runBlocking {
+                        val slot = ctx.acquireMemoSlot(key)
+                        if (slot.isOwner) {
+                            owners.incrementAndGet()
+                            r1.set(ctx.completeMemoSlot(slot, 77))
+                        } else {
+                            r1.set(slot.awaitValue() as Int)
+                        }
+                    }
+                }
+                val t2 = thread {
+                    runBlocking {
+                        val slot = ctx.acquireMemoSlot(key)
+                        if (slot.isOwner) {
+                            owners.incrementAndGet()
+                            r2.set(ctx.completeMemoSlot(slot, 77))
+                        } else {
+                            r2.set(slot.awaitValue() as Int)
+                        }
+                    }
+                }
+                t1.join()
+                t2.join()
+
+                assertEquals(1, owners.get(), "Exactly one thread must own the MemoSlot")
+                assertEquals(77, r1.get())
+                assertEquals(77, r2.get())
+            }
+        }
+
+    @Test
+    fun `Multi-threaded stress hammer verifies BatchGroupScheduler coalescing, multi-window flush, and failure isolation`() =
+        runBlocking(Dispatchers.Default) {
+            // 1. Duplicate key coalescing + multi-window back-to-back flush
+            val batchCalls = AtomicInteger(0)
+            val totalKeysSent = AtomicInteger(0)
+            cascade { ctx ->
+                val scheduler = ctx.batchQueue<Int, String>(groupName = "hammer-batch", windowMs = 10L) { keys ->
+                    batchCalls.incrementAndGet()
+                    totalKeysSent.addAndGet(keys.size)
+                    delay(5)
+                    keys.associateWith { "v-$it" }
+                }
+
+                // Wave 1: 32 coroutines requesting only 4 distinct keys concurrently
+                val wave1 = coroutineScope {
+                    List(32) { idx ->
+                        async(Dispatchers.Default) {
+                            scheduler.request(idx % 4)
+                        }
+                    }.awaitAll()
+                }
+                for (i in wave1.indices) {
+                    assertEquals("v-${i % 4}", wave1[i])
+                }
+                assertTrue(totalKeysSent.get() <= 8, "Duplicate keys must coalesce within windows")
+
+                // Wave 2: immediately after flush, new requests must cleanly open a fresh window
+                val wave2 = coroutineScope {
+                    List(16) { idx ->
+                        async(Dispatchers.Default) {
+                            scheduler.request(100 + (idx % 4))
+                        }
+                    }.awaitAll()
+                }
+                for (i in wave2.indices) {
+                    assertEquals("v-${100 + (i % 4)}", wave2[i])
+                }
+            }
+
+            // 2. Partial/failing batch isolates failure without poisoning subsequent batches
+            val shouldFail = AtomicBoolean(true)
+            cascade { ctx ->
+                val scheduler = ctx.batchQueue<Int, String>(groupName = "fail-batch", windowMs = 5L) { keys ->
+                    if (shouldFail.get()) {
+                        throw IllegalStateException("BATCH_DOWN")
+                    }
+                    keys.associateWith { "ok-$it" }
+                }
+
+                val failedWave = coroutineScope {
+                    List(8) { idx ->
+                        async(Dispatchers.Default) {
+                            runCatching { scheduler.request(idx) }.exceptionOrNull()
+                        }
+                    }.awaitAll()
+                }
+                assertTrue(failedWave.all { it is IllegalStateException && it.message == "BATCH_DOWN" })
+
+                // Next batch recovers cleanly
+                shouldFail.set(false)
+                val recoveredWave = coroutineScope {
+                    List(8) { idx ->
+                        async(Dispatchers.Default) { scheduler.request(idx) }
+                    }.awaitAll()
+                }
+                assertEquals((0 until 8).map { "ok-$it" }, recoveredWave)
+            }
+        }
 }

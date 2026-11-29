@@ -9,7 +9,13 @@ import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.declarations.impl.IrVariableImpl
+import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
+import org.jetbrains.kotlin.ir.expressions.IrLoop
+import org.jetbrains.kotlin.ir.expressions.IrReturn
+import org.jetbrains.kotlin.ir.expressions.IrThrow
+import org.jetbrains.kotlin.ir.expressions.IrTry
 import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
@@ -703,6 +709,29 @@ class CascadeDemandHoister(
         }, null)
     }
 
+
+    private fun containsEarlyExit(element: IrElement): Boolean {
+        var found = false
+        element.accept(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                if (!found) element.acceptChildrenVoid(this)
+            }
+
+            override fun visitFunctionExpression(expression: IrFunctionExpression) {
+                // Returns inside a nested lambda do not exit the enclosing @Cascade function
+            }
+
+            override fun visitReturn(expression: IrReturn) {
+                found = true
+            }
+
+            override fun visitThrow(expression: IrThrow) {
+                found = true
+            }
+        }, null)
+        return found
+    }
+
     private fun isConstTrue(expr: IrExpression): Boolean =
         expr is IrConst && expr.value == true
 
@@ -719,10 +748,42 @@ class CascadeDemandHoister(
                 element.acceptChildrenVoid(this)
             }
 
+            override fun visitBlockBody(body: IrBlockBody) {
+                for (stmt in body.statements) {
+                    stmt.accept(this, null)
+                    if (containsEarlyExit(stmt)) break
+                }
+            }
+
+            override fun visitBlock(expression: IrBlock) {
+                if (expression.origin == IrStatementOrigin.ELVIS) {
+                    // Only visit the LHS initializer of `a ?: b`; never hoist the short-circuited fallback RHS
+                    expression.statements.firstOrNull()?.accept(this, null)
+                    return
+                }
+                for (stmt in expression.statements) {
+                    stmt.accept(this, null)
+                    if (containsEarlyExit(stmt)) break
+                }
+            }
+
+            override fun visitLoop(loop: IrLoop) {
+                // Never hoist demands out of `for` / `while` / `do-while` loops
+            }
+
+            override fun visitFunctionExpression(expression: IrFunctionExpression) {
+                // Never hoist demands out of nested lambdas / anonymous functions
+            }
+
+            override fun visitTry(aTry: IrTry) {
+                // Only inspect the try body; never speculatively hoist demands from catch/finally
+                aTry.tryResult.accept(this, null)
+            }
+
             override fun visitWhen(expression: IrWhen) {
-                // Skip synthetic ANDAND/OROR boolean operator whens inside expressions
+                // For short-circuit `&&` / `||`, only visit the LHS condition; never hoist short-circuited RHS
                 if (expression.origin == IrStatementOrigin.ANDAND || expression.origin == IrStatementOrigin.OROR) {
-                    super.visitWhen(expression)
+                    expression.branches.firstOrNull()?.condition?.accept(this, null)
                     return
                 }
                 val priorNegated = mutableListOf<PathClause>()
