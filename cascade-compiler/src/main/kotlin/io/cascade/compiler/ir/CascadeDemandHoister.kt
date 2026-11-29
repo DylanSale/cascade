@@ -10,12 +10,14 @@ import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.declarations.impl.IrVariableImpl
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrElseBranch
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrSetValue
+import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.impl.IrBlockImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrBranchImpl
@@ -53,10 +55,10 @@ enum class DemandTier {
     /** Top-level unconditional .await() or .collect() -> hoist to Phase 1 Demand Header. */
     TIER_1_UNCONDITIONAL,
 
-    /** Enclosing IrWhen references only immutable params/vals initialized before first suspension -> clone condition to Line 0. */
+    /** Enclosing IrWhen references only immutable params/vals initialized before first suspension -> hoist condition once to Line 0. */
     TIER_2_LOOP_INVARIANT,
 
-    /** Enclosing IrWhen references mutable var or post-suspension val -> reserve ValueGate at Line 0 + monotonic latch + else/finally release. */
+    /** Enclosing IrWhen references mutable var or post-suspension val -> reserve ValueGate at Line 0 + safe latch + else/finally release. */
     TIER_3_DATA_DEPENDENT;
 
     companion object {
@@ -71,12 +73,17 @@ enum class DemandTier {
     }
 }
 
+private data class PathClause(
+    val branch: IrBranch,
+    val negated: Boolean
+)
+
 private data class DiscoveredDemand(
     val receiverSymbol: IrValueSymbol,
     val tier: DemandTier,
     val awaitCall: IrCall,
     val enclosingWhen: IrWhen? = null,
-    val guardCondition: IrExpression? = null
+    val pathClauses: List<PathClause> = emptyList()
 )
 
 private data class DiscoveredStreamCollect(
@@ -88,14 +95,18 @@ private data class DiscoveredStreamCollect(
 private data class Tier3GateBinding(
     val demand: DiscoveredDemand,
     val gateVariable: IrVariable,
-    val latchVars: Set<IrValueSymbol>
+    val latchVars: Set<IrValueSymbol>,
+    val latchGuardCondition: IrExpression? // null => unconditional trigger; non-null => guard with `if (cond)`
 )
 
 /**
  * Inspects @Cascade function bodies and performs:
+ * - Pre-suspension immutable local `val` discovery for Tier-2 loop-invariant hoisting
  * - Stream `.collect { ... }` hoisting into Phase 1 `openCursor($context)` + `collectWith(...)`
- * - 3-tier `LazyValue.await()` demand hoisting (Tier 1 prefetch, Tier 2 loop-invariant prefetch,
- *   Tier 3 `ValueGate` reservation + monotonic latch early-prefetch + `else`/`finally` flush)
+ * - 3-tier `LazyValue.await()` demand hoisting:
+ *   - Tier 1: unconditional `prefetch($context)`
+ *   - Tier 2: single-evaluation synthetic `val _cascadeCond_N` + conjoined/negated nested `if`/`else` guards
+ *   - Tier 3: `ValueGate` reservation + safe positive/compound monotonic latch early-prefetch + `else`/`finally` flush
  * - Automatic `$context.sealBlueprints()` barrier at the end of Phase 1.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
@@ -170,11 +181,35 @@ class CascadeDemandHoister(
 
         val prefetchFn = prefetchSymbol ?: return super.visitFunction(declaration)
 
-        val paramSymbols = declaration.parameters.map { it.symbol }.toSet()
+        // Seed immutableSymbols with function parameters + pre-suspension immutable local `val`s
+        val immutableSymbols: MutableSet<IrValueSymbol> = declaration.parameters.map { it.symbol }.toMutableSet()
+        var phase1InsertIndex = 0
+        for ((idx, stmt) in body.statements.withIndex()) {
+            if (containsSuspendCall(stmt)) break
+            if (stmt is IrVariable && !stmt.isVar) {
+                val init = stmt.initializer
+                if (init == null || isLoopInvariantCondition(init, immutableSymbols)) {
+                    immutableSymbols.add(stmt.symbol)
+                    phase1InsertIndex = idx + 1
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+
         val demands = mutableListOf<DiscoveredDemand>()
         val streamCollects = mutableListOf<DiscoveredStreamCollect>()
 
-        collectDemands(body, paramSymbols, enclosingWhen = null, enclosingCondition = null, demands = demands, streamCollects = streamCollects)
+        collectDemands(
+            element = body,
+            immutableSymbols = immutableSymbols,
+            enclosingWhen = null,
+            pathClauses = emptyList(),
+            demands = demands,
+            streamCollects = streamCollects
+        )
 
         if (demands.isEmpty() && streamCollects.isEmpty()) {
             return super.visitFunction(declaration)
@@ -184,8 +219,10 @@ class CascadeDemandHoister(
         val seenReceivers = mutableSetOf<IrValueSymbol>()
         val tier3Bindings = mutableListOf<Tier3GateBinding>()
         val collectToCursor = mutableMapOf<IrCall, IrVariable>()
+        val hoistedCondVars = mutableMapOf<IrBranch, IrVariable>()
         var gateCounter = 0
         var cursorCounter = 0
+        var condCounter = 0
 
         // 1. Hoist WarmStream.collect { ... } into Phase 1 `val _cascadeCursor_N = stream.openCursor($context)`
         val openCursorFn = openCursorSymbol
@@ -240,7 +277,43 @@ class CascadeDemandHoister(
                     hoistedStatements.add(buildPrefetchCall(prefetchFn, demand.receiverSymbol, contextParam))
                 }
                 DemandTier.TIER_2_LOOP_INVARIANT -> {
-                    val cond = demand.guardCondition?.deepCopyWithSymbols(declaration) ?: continue
+                    if (demand.pathClauses.isEmpty()) continue
+                    val clauseExprs = demand.pathClauses.map { clause ->
+                        val condVar = hoistedCondVars.getOrPut(clause.branch) {
+                            val originalCond = clause.branch.condition
+                            val syntheticVar = IrVariableImpl(
+                                startOffset = UNDEFINED_OFFSET,
+                                endOffset = UNDEFINED_OFFSET,
+                                origin = IrDeclarationOrigin.DEFINED,
+                                symbol = IrVariableSymbolImpl(),
+                                name = Name.identifier("_cascadeCond_${condCounter++}"),
+                                type = pluginContext.irBuiltIns.booleanType,
+                                isVar = false,
+                                isConst = false,
+                                isLateinit = false
+                            ).apply {
+                                parent = declaration
+                                initializer = originalCond
+                            }
+                            // Replace original branch condition with synthetic val so it is evaluated ONCE
+                            clause.branch.condition = IrGetValueImpl(
+                                UNDEFINED_OFFSET,
+                                UNDEFINED_OFFSET,
+                                syntheticVar.type,
+                                syntheticVar.symbol
+                            )
+                            hoistedStatements.add(syntheticVar)
+                            syntheticVar
+                        }
+                        val getCond = IrGetValueImpl(
+                            UNDEFINED_OFFSET,
+                            UNDEFINED_OFFSET,
+                            condVar.type,
+                            condVar.symbol
+                        )
+                        if (clause.negated) negateBoolean(getCond) else getCond
+                    }
+                    val combinedGuard = conjoinBooleans(clauseExprs)
                     val prefetchCall = buildPrefetchCall(prefetchFn, demand.receiverSymbol, contextParam)
                     hoistedStatements.add(
                         IrWhenImpl(
@@ -252,7 +325,7 @@ class CascadeDemandHoister(
                                 IrBranchImpl(
                                     startOffset = UNDEFINED_OFFSET,
                                     endOffset = UNDEFINED_OFFSET,
-                                    condition = cond,
+                                    condition = combinedGuard,
                                     result = prefetchCall
                                 )
                             )
@@ -280,10 +353,9 @@ class CascadeDemandHoister(
                     }
                     hoistedStatements.add(gateVar)
 
-                    val latchVars = demand.guardCondition
-                        ?.let { findMonotonicTrueLatchVars(it, body) }
-                        ?: emptySet()
-                    tier3Bindings.add(Tier3GateBinding(demand, gateVar, latchVars))
+                    // Only attach monotonic true latches for single positive conditions or pure positive && conjunctions
+                    val (latchVars, latchGuard) = analyzeSafeMonotonicLatches(demand.pathClauses, body)
+                    tier3Bindings.add(Tier3GateBinding(demand, gateVar, latchVars, latchGuard))
                 }
             }
         }
@@ -316,23 +388,25 @@ class CascadeDemandHoister(
 
         // 5. Rewrite Tier-3 `.await()`, monotonic latches, and `else` flush
         if (tier3Bindings.isNotEmpty()) {
-            applyTier3Rewrites(body, tier3Bindings)
+            applyTier3Rewrites(declaration, body, tier3Bindings)
         }
 
-        // 6. Emit Phase 1 header + Phase 2 body (with `finally { _gate.releaseUnused() }` when Tier 3 gates exist)
+        // 6. Splice Phase 1 header after pre-suspension local vals (still before first suspension)
         if (hoistedStatements.isNotEmpty()) {
+            val prefixStatements = body.statements.subList(0, phase1InsertIndex).toList()
+            val remainingStatements = body.statements.subList(phase1InsertIndex, body.statements.size).toList()
+            body.statements.clear()
+            body.statements.addAll(prefixStatements)
+            body.statements.addAll(hoistedStatements)
+
             val releaseFn = releaseUnusedSymbol
             if (tier3Bindings.isNotEmpty() && releaseFn != null) {
-                val originalStatements = body.statements.toList()
-                body.statements.clear()
-                body.statements.addAll(hoistedStatements)
-
                 val tryBlock = IrBlockImpl(
                     startOffset = UNDEFINED_OFFSET,
                     endOffset = UNDEFINED_OFFSET,
                     type = pluginContext.irBuiltIns.unitType,
                     origin = null,
-                    statements = originalStatements
+                    statements = remainingStatements
                 )
                 val finallyBlock = IrBlockImpl(
                     startOffset = UNDEFINED_OFFSET,
@@ -354,11 +428,128 @@ class CascadeDemandHoister(
                     )
                 )
             } else {
-                body.statements.addAll(0, hoistedStatements)
+                body.statements.addAll(remainingStatements)
             }
         }
 
         return super.visitFunction(declaration)
+    }
+
+    private fun containsSuspendCall(element: IrElement): Boolean {
+        var found = false
+        element.accept(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                if (!found) element.acceptChildrenVoid(this)
+            }
+
+            override fun visitCall(expression: IrCall) {
+                if (expression.symbol.owner.isSuspend) {
+                    found = true
+                    return
+                }
+                super.visitCall(expression)
+            }
+        }, null)
+        return found
+    }
+
+    private fun negateBoolean(expr: IrExpression): IrExpression =
+        IrCallImpl(
+            startOffset = UNDEFINED_OFFSET,
+            endOffset = UNDEFINED_OFFSET,
+            type = pluginContext.irBuiltIns.booleanType,
+            symbol = pluginContext.irBuiltIns.booleanNotSymbol,
+            typeArgumentsCount = 0
+        ).apply {
+            dispatchReceiver = expr
+        }
+
+    private fun conjoinBooleans(exprs: List<IrExpression>): IrExpression {
+        require(exprs.isNotEmpty())
+        return exprs.reduce { acc, next ->
+            IrWhenImpl(
+                startOffset = UNDEFINED_OFFSET,
+                endOffset = UNDEFINED_OFFSET,
+                type = pluginContext.irBuiltIns.booleanType,
+                origin = IrStatementOrigin.ANDAND,
+                branches = listOf(
+                    IrBranchImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, acc, next),
+                    IrElseBranchImpl(
+                        UNDEFINED_OFFSET,
+                        UNDEFINED_OFFSET,
+                        IrConstImpl.boolean(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.booleanType, true),
+                        IrConstImpl.boolean(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.booleanType, false)
+                    )
+                )
+            )
+        }
+    }
+
+    /**
+     * Extracts safe positive monotonic true latch vars for Tier-3 early prefetch.
+     * - Rejects any negated branch or negated expression (e.g. `if (!sawError)`).
+     * - For a single positive var (`if (triggered)`), returns `(setOf(triggered), null)` for direct trigger.
+     * - For a pure positive conjunction (`if (a && b)`), returns `(setOf(a, b), condition)` so early prefetch
+     *   is guarded by `if (a && b) _gate.triggerEarlyPrefetch()`.
+     */
+    private fun analyzeSafeMonotonicLatches(
+        pathClauses: List<PathClause>,
+        body: IrBlockBody
+    ): Pair<Set<IrValueSymbol>, IrExpression?> {
+        if (pathClauses.size != 1) return emptySet<IrValueSymbol>() to null
+        val clause = pathClauses[0]
+        if (clause.negated) return emptySet<IrValueSymbol>() to null
+
+        val condition = clause.branch.condition
+        val positiveVars = extractPositiveConjunctionVars(condition) ?: return emptySet<IrValueSymbol>() to null
+        if (positiveVars.isEmpty()) return emptySet<IrValueSymbol>() to null
+
+        // Verify every var in the conjunction is monotonically set only to `true`
+        val nonMonotonic = mutableSetOf<IrValueSymbol>()
+        body.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                element.acceptChildrenVoid(this)
+            }
+
+            override fun visitSetValue(expression: IrSetValue) {
+                if (expression.symbol in positiveVars && !isConstTrue(expression.value)) {
+                    nonMonotonic.add(expression.symbol)
+                }
+                super.visitSetValue(expression)
+            }
+        })
+
+        if (nonMonotonic.isNotEmpty()) return emptySet<IrValueSymbol>() to null
+
+        return if (positiveVars.size == 1 && condition is IrGetValue) {
+            positiveVars to null
+        } else {
+            positiveVars to condition
+        }
+    }
+
+    /**
+     * If [expr] is a single `Boolean` `var` read or a pure `&&` conjunction of `Boolean` `var` reads,
+     * returns all referenced `IrValueSymbol`s; otherwise returns null (e.g. if negated or uses `||`).
+     */
+    private fun extractPositiveConjunctionVars(expr: IrExpression): Set<IrValueSymbol>? {
+        return when (expr) {
+            is IrGetValue -> {
+                val owner = expr.symbol.owner
+                if (owner is IrVariable && owner.isVar && owner.type == pluginContext.irBuiltIns.booleanType) {
+                    setOf(expr.symbol)
+                } else {
+                    null
+                }
+            }
+            is IrWhen -> {
+                if (expr.origin != IrStatementOrigin.ANDAND || expr.branches.size != 2) return null
+                val left = extractPositiveConjunctionVars(expr.branches[0].condition) ?: return null
+                val right = extractPositiveConjunctionVars(expr.branches[0].result) ?: return null
+                left + right
+            }
+            else -> null
+        }
     }
 
     private fun applyStreamCollectRewrites(body: IrBlockBody, collectToCursor: Map<IrCall, IrVariable>) {
@@ -389,7 +580,11 @@ class CascadeDemandHoister(
         }, null)
     }
 
-    private fun applyTier3Rewrites(body: IrBlockBody, bindings: List<Tier3GateBinding>) {
+    private fun applyTier3Rewrites(
+        declaration: IrFunction,
+        body: IrBlockBody,
+        bindings: List<Tier3GateBinding>
+    ) {
         val openFn = openAndAwaitSymbol ?: return
         val releaseFn = releaseUnusedSymbol ?: return
         val earlyPrefetchFn = triggerEarlyPrefetchSymbol ?: return
@@ -398,10 +593,10 @@ class CascadeDemandHoister(
         val whenToBindings = bindings
             .filter { it.demand.enclosingWhen != null }
             .groupBy { it.demand.enclosingWhen!! }
-        val latchVarToGates = mutableMapOf<IrValueSymbol, MutableList<IrVariable>>()
+        val latchVarToBindings = mutableMapOf<IrValueSymbol, MutableList<Tier3GateBinding>>()
         for (binding in bindings) {
             for (v in binding.latchVars) {
-                latchVarToGates.getOrPut(v) { mutableListOf() }.add(binding.gateVariable)
+                latchVarToBindings.getOrPut(v) { mutableListOf() }.add(binding)
             }
         }
 
@@ -429,11 +624,32 @@ class CascadeDemandHoister(
 
             override fun visitSetValue(expression: IrSetValue): IrExpression {
                 val transformed = super.visitSetValue(expression)
-                val gates = latchVarToGates[expression.symbol]
-                if (gates != null && isConstTrue(expression.value)) {
+                val attachedBindings = latchVarToBindings[expression.symbol]
+                if (attachedBindings != null && isConstTrue(expression.value)) {
                     val statements = mutableListOf<IrStatement>(transformed)
-                    for (gateVar in gates) {
-                        statements.add(buildGateUnitCall(earlyPrefetchFn, gateVar))
+                    for (binding in attachedBindings) {
+                        val triggerCall = buildGateUnitCall(earlyPrefetchFn, binding.gateVariable)
+                        val guard = binding.latchGuardCondition
+                        if (guard != null) {
+                            statements.add(
+                                IrWhenImpl(
+                                    startOffset = UNDEFINED_OFFSET,
+                                    endOffset = UNDEFINED_OFFSET,
+                                    type = pluginContext.irBuiltIns.unitType,
+                                    origin = null,
+                                    branches = listOf(
+                                        IrBranchImpl(
+                                            UNDEFINED_OFFSET,
+                                            UNDEFINED_OFFSET,
+                                            guard.deepCopyWithSymbols(declaration),
+                                            triggerCall
+                                        )
+                                    )
+                                )
+                            )
+                        } else {
+                            statements.add(triggerCall)
+                        }
                     }
                     return IrBlockImpl(
                         startOffset = expression.startOffset,
@@ -487,40 +703,6 @@ class CascadeDemandHoister(
         }, null)
     }
 
-    private fun findMonotonicTrueLatchVars(condition: IrExpression, body: IrBlockBody): Set<IrValueSymbol> {
-        val candidateVars = mutableSetOf<IrValueSymbol>()
-        condition.accept(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
-
-            override fun visitGetValue(expression: IrGetValue) {
-                val owner = expression.symbol.owner
-                if (owner is IrVariable && owner.isVar && owner.type == pluginContext.irBuiltIns.booleanType) {
-                    candidateVars.add(expression.symbol)
-                }
-            }
-        }, null)
-
-        if (candidateVars.isEmpty()) return emptySet()
-
-        val nonMonotonic = mutableSetOf<IrValueSymbol>()
-        body.acceptChildrenVoid(object : IrVisitorVoid() {
-            override fun visitElement(element: IrElement) {
-                element.acceptChildrenVoid(this)
-            }
-
-            override fun visitSetValue(expression: IrSetValue) {
-                if (expression.symbol in candidateVars && !isConstTrue(expression.value)) {
-                    nonMonotonic.add(expression.symbol)
-                }
-                super.visitSetValue(expression)
-            }
-        })
-
-        return candidateVars - nonMonotonic
-    }
-
     private fun isConstTrue(expr: IrExpression): Boolean =
         expr is IrConst && expr.value == true
 
@@ -528,7 +710,7 @@ class CascadeDemandHoister(
         element: IrElement,
         immutableSymbols: Set<IrValueSymbol>,
         enclosingWhen: IrWhen?,
-        enclosingCondition: IrExpression?,
+        pathClauses: List<PathClause>,
         demands: MutableList<DiscoveredDemand>,
         streamCollects: MutableList<DiscoveredStreamCollect>
     ) {
@@ -538,11 +720,21 @@ class CascadeDemandHoister(
             }
 
             override fun visitWhen(expression: IrWhen) {
+                // Skip synthetic ANDAND/OROR boolean operator whens inside expressions
+                if (expression.origin == IrStatementOrigin.ANDAND || expression.origin == IrStatementOrigin.OROR) {
+                    super.visitWhen(expression)
+                    return
+                }
+                val priorNegated = mutableListOf<PathClause>()
                 for (branch in expression.branches) {
-                    val isElse = branch is IrElseBranch
-                    val effectiveWhen = if (isElse) enclosingWhen else expression
-                    val effectiveCond = if (isElse) enclosingCondition else branch.condition
-                    collectDemands(branch.result, immutableSymbols, effectiveWhen, effectiveCond, demands, streamCollects)
+                    if (branch is IrElseBranch) {
+                        val effectivePath = pathClauses + priorNegated
+                        collectDemands(branch.result, immutableSymbols, expression, effectivePath, demands, streamCollects)
+                    } else {
+                        val effectivePath = pathClauses + priorNegated + PathClause(branch, negated = false)
+                        collectDemands(branch.result, immutableSymbols, expression, effectivePath, demands, streamCollects)
+                        priorNegated.add(PathClause(branch, negated = true))
+                    }
                 }
             }
 
@@ -551,9 +743,10 @@ class CascadeDemandHoister(
                 if (calleeFqName == lazyValueAwaitFqName) {
                     val receiver = expression.dispatchReceiver as? IrGetValue
                     if (receiver != null && receiver.symbol in immutableSymbols) {
-                        val hasWhen = enclosingCondition != null
-                        val refsMutable = enclosingCondition != null &&
-                            !isLoopInvariantCondition(enclosingCondition, immutableSymbols)
+                        val hasWhen = pathClauses.isNotEmpty()
+                        val refsMutable = hasWhen && pathClauses.any {
+                            !isLoopInvariantCondition(it.branch.condition, immutableSymbols)
+                        }
                         val tier = DemandTier.fromConditionFlags(hasWhen, refsMutable)
                         demands.add(
                             DiscoveredDemand(
@@ -561,11 +754,11 @@ class CascadeDemandHoister(
                                 tier = tier,
                                 awaitCall = expression,
                                 enclosingWhen = enclosingWhen,
-                                guardCondition = enclosingCondition
+                                pathClauses = pathClauses
                             )
                         )
                     }
-                } else if (expression.symbol.owner.name.asString() == "collect" && enclosingCondition == null) {
+                } else if (expression.symbol.owner.name.asString() == "collect" && pathClauses.isEmpty()) {
                     val receiver = expression.dispatchReceiver as? IrGetValue
                     if (receiver != null &&
                         receiver.symbol in immutableSymbols &&
