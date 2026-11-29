@@ -268,7 +268,9 @@ class CascadePerformanceBenchmarkTest {
             cascadeWithContext { ctx ->
                 val a = ctx.lazyValue(1, "a") { r + 1 }
                 val b = ctx.lazyValue(2, "b") { r + 2 }
-                a.prefetch(ctx); b.prefetch(ctx); ctx.sealBlueprints()
+                a.prefetch(ctx)
+                b.prefetch(ctx)
+                ctx.sealBlueprints()
                 a.await() + b.await()
             }
         }
@@ -284,7 +286,10 @@ class CascadePerformanceBenchmarkTest {
                             val n2 = ctx.lazyValue(2, "n2") { reqId * 2 }
                             val n3 = ctx.lazyValue(3, "n3") { reqId + 3 }
                             val n4 = ctx.lazyValue(4, "n4") { reqId + 4 }
-                            n1.prefetch(ctx); n2.prefetch(ctx); n3.prefetch(ctx); n4.prefetch(ctx)
+                            n1.prefetch(ctx)
+                            n2.prefetch(ctx)
+                            n3.prefetch(ctx)
+                            n4.prefetch(ctx)
                             ctx.sealBlueprints()
 
                             // MemoSlot shared across two calls in same request

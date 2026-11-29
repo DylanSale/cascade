@@ -234,7 +234,11 @@ internal class CascadeDemandHoister(
                             if (branch is IrElseBranch) continue
                             if (!containsSuspendCall(branch.condition) && !referencesMutableVar(branch.condition)) {
                                 currentGuard = branch.condition
-                                try { branch.result.accept(this, null) } finally { currentGuard = null }
+                                try {
+                                    branch.result.accept(this, null)
+                                } finally {
+                                    currentGuard = null
+                                }
                             }
                         }
                     }

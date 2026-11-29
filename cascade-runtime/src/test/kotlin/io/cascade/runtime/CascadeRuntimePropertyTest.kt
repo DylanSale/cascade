@@ -51,7 +51,10 @@ class CascadeRuntimePropertyTest {
                 }
 
                 // Law 1: s.map(f).skip(a).skip(b).take(n) == s.skip(a + b).map(f).take(n)
-                val c1 = left.map { v -> transformCalls.incrementAndGet(); v + 7 }
+                val c1 = left.map { v ->
+                    transformCalls.incrementAndGet()
+                    v + 7
+                }
                     .skip(skipA)
                     .skip(skipB)
                     .take(takeN)
@@ -79,7 +82,10 @@ class CascadeRuntimePropertyTest {
                 try {
                     listOf(c1.collectToList(), c2.collectToList(), c3.collectToList(), c4.collectToList())
                 } finally {
-                    c1.close(); c2.close(); c3.close(); c4.close()
+                    c1.close()
+                    c2.close()
+                    c3.close()
+                    c4.close()
                 }
             }
 
@@ -180,7 +186,11 @@ class CascadeRuntimePropertyTest {
                     auditCalls.incrementAndGet()
                     @Suppress("UNCHECKED_CAST")
                     val c = (tickets[0] as StreamTicket<Int>).openCursor(ctx)
-                    try { c.collectToList().size } finally { c.close() }
+                    try {
+                        c.collectToList().size
+                    } finally {
+                        c.close()
+                    }
                 }
 
                 val cursor = bp.openCursor(ctx)

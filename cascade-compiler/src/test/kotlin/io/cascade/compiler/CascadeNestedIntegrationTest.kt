@@ -132,8 +132,10 @@ import io.cascade.runtime.cascadeWithContext
         assertEquals(34L, elapsed, "Tier-2 hoisted summaryNode (30ms) must overlap with nested batch pipeline (34ms)")
 
         // Case 2: includeSummary = false -> summaryNode never runs
-        val b2 = AtomicInteger(0); val bs2 = CopyOnWriteArrayList<Int>()
-        val n2 = AtomicInteger(0); val s2 = AtomicInteger(0)
+        val b2 = AtomicInteger(0)
+        val bs2 = CopyOnWriteArrayList<Int>()
+        val n2 = AtomicInteger(0)
+        val s2 = AtomicInteger(0)
         val inst2 = ctor.newInstance(b2, bs2, n2, s2)
         val (_, summaryOff) = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Pair<List<String>, String>> { cont ->
             exec.invoke(inst2, listOf("p1", "p2"), false, cont)

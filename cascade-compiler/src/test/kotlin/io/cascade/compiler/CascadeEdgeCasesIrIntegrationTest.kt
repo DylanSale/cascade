@@ -275,7 +275,8 @@ import io.cascade.runtime.cascadeWithContext
         val exec = clazz.getMethod("execute", Boolean::class.javaPrimitiveType, kotlin.coroutines.Continuation::class.java)
 
         // Case 1: usePrimary = true
-        val p1 = AtomicInteger(0); val f1 = AtomicInteger(0)
+        val p1 = AtomicInteger(0)
+        val f1 = AtomicInteger(0)
         val inst1 = clazz.getDeclaredConstructor(AtomicInteger::class.java, AtomicInteger::class.java).newInstance(p1, f1)
         val t1 = currentTime
         val r1 = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
@@ -287,7 +288,8 @@ import io.cascade.runtime.cascadeWithContext
         assertEquals(0, f1.get(), "Fallback branch must NOT be prefetched when usePrimary = true")
 
         // Case 2: usePrimary = false
-        val p2 = AtomicInteger(0); val f2 = AtomicInteger(0)
+        val p2 = AtomicInteger(0)
+        val f2 = AtomicInteger(0)
         val inst2 = clazz.getDeclaredConstructor(AtomicInteger::class.java, AtomicInteger::class.java).newInstance(p2, f2)
         val t2 = currentTime
         val r2 = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->

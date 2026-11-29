@@ -19,13 +19,14 @@ spotless {
         ktlint().editorConfigOverride(
             mapOf(
                 "ktlint_standard_max-line-length" to "disabled",
-                "ktlint_standard_no-wildcard-imports" to "disabled",
                 "ktlint_standard_filename" to "disabled",
-                "ktlint_standard_multiline-expression-wrapping" to "disabled",
-                "ktlint_standard_statement-wrapping" to "disabled",
-                "ktlint_standard_property-naming" to "disabled",
             ),
         )
+        suppressLintsFor {
+            step = "ktlint"
+            shortCode = "standard:property-naming"
+            path = "cascade-compiler/src/main/kotlin/io/cascade/compiler/fir/CascadeDiagnostics.kt"
+        }
         trimTrailingWhitespace()
         endWithNewline()
     }

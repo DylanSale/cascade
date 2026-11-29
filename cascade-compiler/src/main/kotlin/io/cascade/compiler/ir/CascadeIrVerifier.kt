@@ -297,7 +297,11 @@ internal class CascadeIrVerifier(
                 override fun visitFunctionExpression(expression: IrFunctionExpression) {}
                 override fun visitLoop(loop: IrLoop) {
                     dynamicDepth++
-                    try { super.visitLoop(loop) } finally { dynamicDepth-- }
+                    try {
+                        super.visitLoop(loop)
+                    } finally {
+                        dynamicDepth--
+                    }
                 }
                 override fun visitWhen(expression: IrWhen) {
                     if (expression.origin == IrStatementOrigin.ANDAND || expression.origin == IrStatementOrigin.OROR) {
@@ -309,7 +313,11 @@ internal class CascadeIrVerifier(
                     }
                     if (anyDynamicBranch) {
                         dynamicDepth++
-                        try { super.visitWhen(expression) } finally { dynamicDepth-- }
+                        try {
+                            super.visitWhen(expression)
+                        } finally {
+                            dynamicDepth--
+                        }
                     } else {
                         super.visitWhen(expression)
                     }
