@@ -70,39 +70,46 @@ internal class LazyValueImpl<T>(
     private var parentTracePrefix: List<String> = emptyList()
 
     fun prefetchWithTrace(context: GraphContext, callerTrace: List<String>): Deferred<T> {
+        val resultDeferred: CompletableDeferred<T>
+        val childTrace: List<String>
+        val depsToPrefetch: List<LazyValue<*>>
+        val tickets: List<StreamTicket<*>>
+        val traceForJob: List<String>
         synchronized(lock) {
             if (deferred == null && callerTrace.isNotEmpty()) {
                 parentTracePrefix = callerTrace
             }
             deferred?.let { return it }
-            val tickets = reserveTicketsOnce()
-            val childTrace = parentTracePrefix + location
-            for (dep in prefetchDeps()) {
-                if (dep is LazyValueImpl<*>) {
-                    dep.prefetchWithTrace(context, childTrace)
-                } else {
-                    dep.prefetch(context)
-                }
-            }
-            val traceForJob = parentTracePrefix
-            val resultDeferred = CompletableDeferred<T>()
+            tickets = reserveTicketsOnce()
+            childTrace = parentTracePrefix + location
+            depsToPrefetch = prefetchDeps()
+            traceForJob = parentTracePrefix
+            resultDeferred = CompletableDeferred()
             deferred = resultDeferred
-            context.coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                val fullLoc = (traceForJob + location).joinToString(" -> ")
-                try {
-                    val value = context.withTraceFrame(fullLoc) {
-                        compute(tickets)
-                    }
-                    resultDeferred.complete(value)
-                } catch (e: CancellationException) {
-                    resultDeferred.cancel(e)
-                    throw e
-                } catch (t: Throwable) {
-                    resultDeferred.completeExceptionally(t)
-                }
-            }
-            return resultDeferred
         }
+        // Recurse into dependencies OUTSIDE synchronized(lock) to prevent AB-BA monitor deadlocks
+        for (dep in depsToPrefetch) {
+            if (dep is LazyValueImpl<*>) {
+                dep.prefetchWithTrace(context, childTrace)
+            } else {
+                dep.prefetch(context)
+            }
+        }
+        context.coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val fullLoc = (traceForJob + location).joinToString(" -> ")
+            try {
+                val value = context.withTraceFrame(fullLoc) {
+                    compute(tickets)
+                }
+                resultDeferred.complete(value)
+            } catch (e: CancellationException) {
+                resultDeferred.cancel(e)
+                throw e
+            } catch (t: Throwable) {
+                resultDeferred.completeExceptionally(t)
+            }
+        }
+        return resultDeferred
     }
 
     override fun prefetch(context: GraphContext): Deferred<T> =

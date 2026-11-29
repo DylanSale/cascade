@@ -232,20 +232,23 @@ class GatedEvictingLog<T> {
 
     fun markFailed(t: Throwable) {
         val toNotify: List<CompletableDeferred<Unit>>
+        val spaceToNotify: List<CompletableDeferred<Unit>>
         synchronized(lock) {
             failure = t
             completed = true
             toNotify = waiters.toList()
             waiters.clear()
+            spaceToNotify = spaceWaiters.toList()
+            spaceWaiters.clear()
         }
         toNotify.forEach { it.complete(Unit) }
+        spaceToNotify.forEach { it.complete(Unit) }
     }
 
     suspend fun readAt(ticketId: Int, index: Int): CursorResult<T> {
         while (true) {
             val waiter: CompletableDeferred<Unit>
             synchronized(lock) {
-                failure?.let { throw it }
                 if (index < totalEmitted) {
                     val bufIdx = index - baseOffset
                     val item = buffer[bufIdx]
@@ -253,6 +256,7 @@ class GatedEvictingLog<T> {
                     evictLocked()
                     return CursorResult.Item(item)
                 }
+                failure?.let { throw it }
                 if (completed) {
                     return CursorResult.Done
                 }
@@ -356,6 +360,7 @@ class WarmStreamBlueprint<T>(
                 }
                 log.markCompleted()
             } catch (e: CancellationException) {
+                log.markFailed(e)
                 throw e
             } catch (t: Throwable) {
                 log.markFailed(t)

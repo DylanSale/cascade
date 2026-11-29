@@ -38,7 +38,8 @@ class CascadeExecutionException(
  */
 class MemoSlot(
     val isOwner: Boolean,
-    private val deferred: CompletableDeferred<Any?>
+    internal val key: MemoizeKey,
+    internal val deferred: CompletableDeferred<Any?>
 ) {
     suspend fun awaitValue(): Any? = deferred.await()
 
@@ -48,6 +49,10 @@ class MemoSlot(
 
     internal fun fail(error: Throwable) {
         deferred.completeExceptionally(error)
+    }
+
+    internal fun cancel(error: CancellationException) {
+        deferred.cancel(error)
     }
 }
 
@@ -122,6 +127,7 @@ class BatchGroupScheduler<K, V>(
                 }
             }
         } catch (e: CancellationException) {
+            batchToExecute.values.forEach { it.cancel(e) }
             throw e
         } catch (t: Throwable) {
             batchToExecute.values.forEach { it.completeExceptionally(t) }
@@ -254,13 +260,13 @@ internal class DefaultGraphContext(
     }
 
     override fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot {
-        memoSlotCache[memoKey]?.let { return MemoSlot(isOwner = false, deferred = it) }
+        memoSlotCache[memoKey]?.let { return MemoSlot(isOwner = false, key = memoKey, deferred = it) }
         val candidate = CompletableDeferred<Any?>()
         val existing = memoSlotCache.putIfAbsent(memoKey, candidate)
         return if (existing == null) {
-            MemoSlot(isOwner = true, deferred = candidate)
+            MemoSlot(isOwner = true, key = memoKey, deferred = candidate)
         } else {
-            MemoSlot(isOwner = false, deferred = existing)
+            MemoSlot(isOwner = false, key = memoKey, deferred = existing)
         }
     }
 
@@ -270,7 +276,12 @@ internal class DefaultGraphContext(
     }
 
     override fun failMemoSlot(slot: MemoSlot, error: Throwable) {
-        slot.fail(error)
+        if (error is CancellationException) {
+            memoSlotCache.remove(slot.key, slot.deferred)
+            slot.cancel(error)
+        } else {
+            slot.fail(error)
+        }
     }
 
     @Suppress("UNCHECKED_CAST")
