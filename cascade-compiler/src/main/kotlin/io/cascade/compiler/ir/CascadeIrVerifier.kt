@@ -71,10 +71,10 @@ sealed class LeanPrefetch {
 data class LeanGateProtocol(
     val gateId: Int,
     val openedOnBranch: Boolean,
-    val releasedOnElseOrFinally: Boolean
+    val releasedInFinally: Boolean
 ) {
     fun toLean(): String =
-        "{ gateId := $gateId, openedOnBranch := $openedOnBranch, releasedOnElseOrFinally := $releasedOnElseOrFinally }"
+        "{ gateId := $gateId, openedOnBranch := $openedOnBranch, releasedInFinally := $releasedInFinally }"
 }
 
 data class FunctionSnapshot(
@@ -171,7 +171,7 @@ class CascadeIrVerifier(
             LeanGateProtocol(
                 gateId = idx,
                 openedOnBranch = sym in openedGates,
-                releasedOnElseOrFinally = sym in releasedGates
+                releasedInFinally = sym in releasedGates
             )
         }
 
@@ -272,20 +272,35 @@ class CascadeIrVerifier(
     private fun collectGateLifecycleCalls(
         element: IrElement,
         openedGates: MutableSet<IrValueSymbol>,
-        releasedGates: MutableSet<IrValueSymbol>
+        releasedInFinallyGates: MutableSet<IrValueSymbol>
     ) {
+        var insideFinallyDepth = 0
         element.accept(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
                 element.acceptChildrenVoid(this)
+            }
+
+            override fun visitTry(aTry: IrTry) {
+                aTry.tryResult.accept(this, null)
+                aTry.catches.forEach { it.accept(this, null) }
+                aTry.finallyExpression?.let { fin ->
+                    insideFinallyDepth++
+                    try {
+                        fin.accept(this, null)
+                    } finally {
+                        insideFinallyDepth--
+                    }
+                }
             }
 
             override fun visitCall(expression: IrCall) {
                 val fq = expression.symbol.owner.fqNameWhenAvailable
                 val recv = (expression.dispatchReceiver as? IrGetValue)?.symbol
                 if (recv != null) {
-                    when (fq) {
-                        valueGateOpenFqName -> openedGates.add(recv)
-                        valueGateReleaseFqName -> releasedGates.add(recv)
+                    if (fq == valueGateOpenFqName) {
+                        openedGates.add(recv)
+                    } else if (fq == valueGateReleaseFqName && insideFinallyDepth > 0) {
+                        releasedInFinallyGates.add(recv)
                     }
                 }
                 super.visitCall(expression)

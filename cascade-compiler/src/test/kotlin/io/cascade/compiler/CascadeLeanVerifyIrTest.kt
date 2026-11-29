@@ -203,7 +203,7 @@ class CascadeLeanVerifyIrTest {
             afterProg = prog,
             latchGuards = emptyList(),
             gateObligations = listOf(
-                LeanGateProtocol(gateId = 0, openedOnBranch = true, releasedOnElseOrFinally = false)
+                LeanGateProtocol(gateId = 0, openedOnBranch = true, releasedInFinally = false)
             )
         )
 

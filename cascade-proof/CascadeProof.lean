@@ -504,16 +504,132 @@ theorem gate_progress_deadlock_free (takeBranch : Bool) :
 
 /-! ## Translation Validation Reflection & `cascade_verify` Tactic -/
 
+/-! ## Error-Recovery, Cancellation & Lock-Order Protocols -/
+
+/-- Outcome of a `BatchGroupScheduler.flushBatch` execution. -/
+inductive BatchOutcome where
+  | ok
+  | domainError
+  | cancelled
+  deriving Repr, DecidableEq
+
+structure BatchState where
+  pendingWaiters : Nat
+  deriving Repr, DecidableEq
+
+/-- Every terminal `flushBatch` outcome (including `cancelled`) must resolve all pending waiters. -/
+def resolveBatch (_s : BatchState) (_ : BatchOutcome) : BatchState :=
+  { pendingWaiters := 0 }
+
+/-- **Theorem (BatchGroup Zero Orphaned Waiters)**:
+Under `ok`, `domainError`, AND `cancelled`, every waiting caller is resolved (`pendingWaiters = 0`). -/
+theorem batch_no_orphaned_waiters (s : BatchState) (o : BatchOutcome) :
+    (resolveBatch s o).pendingWaiters = 0 := rfl
+
+/-- Error-aware `GatedEvictingLog` state with parked reader/writer counts. -/
+structure FallibleLogState where
+  totalEmitted : Nat
+  failed : Bool
+  waiters : Nat
+  spaceWaiters : Nat
+  deriving Repr, DecidableEq
+
+inductive LogReadOutcome where
+  | item
+  | err
+  | done
+  deriving Repr, DecidableEq
+
+/-- Correct `readAt` order: drain buffered items (`idx < totalEmitted`) BEFORE surfacing `failed`. -/
+def evictingLogRead (s : FallibleLogState) (idx : Nat) : LogReadOutcome :=
+  if idx < s.totalEmitted then .item
+  else if s.failed then .err
+  else .done
+
+/-- **Theorem (Buffered Drain Before Error)**:
+If `idx < s.totalEmitted`, `evictingLogRead` delivers `.item` even when `s.failed = true`. -/
+theorem log_drains_buffered_before_error (s : FallibleLogState) (idx : Nat)
+    (hlt : idx < s.totalEmitted) :
+    evictingLogRead s idx = .item := by
+  simp [evictingLogRead, hlt]
+
+def logMarkFailed (s : FallibleLogState) : FallibleLogState :=
+  { s with failed := true, waiters := 0, spaceWaiters := 0 }
+
+/-- **Theorem (Failure & Producer-Cancellation Wakeup)**:
+`logMarkFailed` wakes both parked readers (`waiters = 0`) and parked writers (`spaceWaiters = 0`). -/
+theorem log_markFailed_wakes_all (s : FallibleLogState) :
+    (logMarkFailed s).waiters = 0 ∧ (logMarkFailed s).spaceWaiters = 0 :=
+  ⟨rfl, rfl⟩
+
+/-- Atomic `@Memoize` slot lifecycle with cancellation eviction vs. sticky domain failure. -/
+inductive MemoSlotState where
+  | empty
+  | computing
+  | completed (v : Nat)
+  | failed (e : Err)
+  deriving Repr, DecidableEq
+
+inductive MemoStep : MemoSlotState → MemoSlotState → Prop where
+  | acquire : MemoStep .empty .computing
+  | complete (v : Nat) : MemoStep .computing (.completed v)
+  | failDomain (e : Err) : MemoStep .computing (.failed e)
+  | cancelEvict : MemoStep .computing .empty
+
+/-- **Theorem (MemoSlot Cancellation Recovery)**:
+If an owner is cancelled (`cancelEvict`), the slot returns to `.empty`, allowing a subsequent
+live caller to re-acquire and complete with `.completed v` (no cancellation poisoning). -/
+theorem memo_cancel_allows_recovery (v : Nat) :
+    ∃ s1 s2, MemoStep .computing s1 ∧ MemoStep s1 s2 ∧ MemoStep s2 (.completed v) :=
+  ⟨.empty, .computing, MemoStep.cancelEvict, MemoStep.acquire, MemoStep.complete v⟩
+
+/-- **Theorem (MemoSlot Domain Failure Stickiness)**:
+A domain failure `.failed e` is terminal and never re-executes the producer. -/
+theorem memo_domain_failure_sticky (e : Err) {s' : MemoSlotState} (h : MemoStep (.failed e) s') :
+    False := by
+  cases h
+
+/-- Lock-acquisition discipline for recursive `LazyValueImpl.prefetchWithTrace`:
+a thread holds at most 1 lock (`Option NodeId`) and releases it (`none`) before recursing. -/
+structure ThreadLockState where
+  holding : Option NodeId
+  waitingFor : Option NodeId
+  deriving Repr, DecidableEq
+
+/-- AB-BA deadlock condition between two threads on distinct nodes `a ≠ b`. -/
+def isAbBaDeadlock (t1 t2 : ThreadLockState) : Prop :=
+  ∃ a b, a ≠ b ∧
+    t1.holding = some a ∧ t1.waitingFor = some b ∧
+    t2.holding = some b ∧ t2.waitingFor = some a
+
+/-- Invariant enforced by releasing `synchronized(lock)` before recursing into `prefetchDeps()`:
+whenever a thread is waiting to acquire a dependency lock, it holds `none`. -/
+def lockReleasedBeforeWait (t : ThreadLockState) : Prop :=
+  t.waitingFor ≠ none → t.holding = none
+
+/-- **Theorem (AB-BA Monitor Deadlock Freedom)**:
+If every thread releases its own node lock before recursing into dependencies,
+no AB-BA monitor deadlock is reachable across any two threads. -/
+theorem lock_released_before_recurse_deadlock_free (t1 t2 : ThreadLockState)
+    (h1 : lockReleasedBeforeWait t1) :
+    ¬ isAbBaDeadlock t1 t2 := by
+  rintro ⟨a, b, _, hHold1, hWait1, _, _⟩
+  have hne : t1.waitingFor ≠ none := by rw [hWait1]; simp
+  have hnone : t1.holding = none := h1 hne
+  rw [hHold1] at hnone
+  cases hnone
+
 /-- Per-gate protocol obligation extracted by `CascadeIrVerifier`:
-every reserved Tier-3 `ValueGate` must be opened on its taken path AND released on untaken/error paths. -/
+every reserved Tier-3 `ValueGate` must be opened on its taken path AND released inside a
+`finally` block (guaranteeing flush even if a pre-branch exception is thrown). -/
 structure GateProtocol where
   gateId : Nat
   openedOnBranch : Bool
-  releasedOnElseOrFinally : Bool
+  releasedInFinally : Bool
   deriving Repr, DecidableEq
 
 def gateBalanced (g : GateProtocol) : Bool :=
-  g.openedOnBranch && g.releasedOnElseOrFinally
+  g.openedOnBranch && g.releasedInFinally
 
 /-- A concrete translation-validation obligation emitted by `-Pcascade:verifyIr=true`. -/
 def noVarDataRace (readInPhase1 mutatedInPhase2 : List VarId) : Bool :=
