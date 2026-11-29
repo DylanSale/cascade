@@ -35,6 +35,9 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val RECURSIVE_CASCADE_CALL by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT,
     )
+    val CASCADE_CALLABLE_REFERENCE_UNSUPPORTED by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
 
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
@@ -76,6 +79,10 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         map.put(
             CascadeDiagnostics.RECURSIVE_CASCADE_CALL,
             "Recursive or mutually recursive @Cascade calls are not allowed: Cascade requires a finite acyclic call graph.",
+        )
+        map.put(
+            CascadeDiagnostics.CASCADE_CALLABLE_REFERENCE_UNSUPPORTED,
+            "Callable references (::fn) to @Cascade functions are not supported; invoke the @Cascade function directly inside a Cascade context.",
         )
     }
 }

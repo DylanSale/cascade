@@ -8,6 +8,7 @@ import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirFileChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirNamedFunctionChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirBlockChecker
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirCallableReferenceAccessChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
 import org.jetbrains.kotlin.fir.declarations.FirFile
@@ -17,6 +18,7 @@ import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
 import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
 import org.jetbrains.kotlin.fir.expressions.FirBlock
+import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
 import org.jetbrains.kotlin.fir.expressions.FirDoWhileLoop
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
 import org.jetbrains.kotlin.fir.expressions.FirLoop
@@ -441,6 +443,20 @@ internal object FirCascadeSafetyChecker {
                 if ((color[fnSym] ?: 0) == 0) {
                     dfs(fnSym)
                 }
+            }
+        }
+    }
+
+    /**
+     * Bans `::fn` callable references to `@Cascade` functions, which would otherwise
+     * bypass call-graph coloring, acyclicity checks, and `$context`/`$key` lowering.
+     */
+    object CallableReferenceChecker : FirCallableReferenceAccessChecker(MppCheckerKind.Common) {
+        context(context: CheckerContext, reporter: DiagnosticReporter)
+        override fun check(expression: FirCallableReferenceAccess) {
+            val target = expression.calleeReference.toResolvedCallableSymbol() ?: return
+            if (target.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)) {
+                reporter.reportOn(expression.source, CascadeDiagnostics.CASCADE_CALLABLE_REFERENCE_UNSUPPORTED)
             }
         }
     }

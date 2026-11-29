@@ -6,6 +6,7 @@ import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirFileChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirNamedFunctionChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.ExpressionCheckers
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirBlockChecker
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirCallableReferenceAccessChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
 import org.jetbrains.kotlin.fir.analysis.extensions.FirAdditionalCheckersExtension
@@ -28,6 +29,9 @@ internal class CascadeFirCheckersExtension(session: FirSession) : FirAdditionalC
         )
         override val blockCheckers: Set<FirBlockChecker> = setOf(
             FirCascadeSafetyChecker.BlockChecker,
+        )
+        override val callableReferenceAccessCheckers: Set<FirCallableReferenceAccessChecker> = setOf(
+            FirCascadeSafetyChecker.CallableReferenceChecker,
         )
     }
 
