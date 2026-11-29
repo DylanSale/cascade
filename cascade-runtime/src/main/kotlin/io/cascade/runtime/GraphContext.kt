@@ -254,6 +254,7 @@ internal class DefaultGraphContext(
     }
 
     override fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot {
+        memoSlotCache[memoKey]?.let { return MemoSlot(isOwner = false, deferred = it) }
         val candidate = CompletableDeferred<Any?>()
         val existing = memoSlotCache.putIfAbsent(memoKey, candidate)
         return if (existing == null) {
