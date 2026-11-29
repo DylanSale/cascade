@@ -45,7 +45,10 @@ object CascadeCompilerTestHarness {
     fun compile(
         sourceCode: String,
         fileName: String = "TestSource.kt",
-        enablePlugin: Boolean = true
+        enablePlugin: Boolean = true,
+        verifyIr: Boolean = false,
+        leanBinary: String? = System.getProperty("cascade.lean.binary"),
+        leanProofDir: String? = System.getProperty("cascade.lean.proof.dir")
     ): CompilationResult {
         val tempDir = Files.createTempDirectory("cascade-compiler-test").toFile()
         val srcDir = File(tempDir, "src").apply { mkdirs() }
@@ -82,6 +85,16 @@ object CascadeCompilerTestHarness {
             jvmTarget = "21"
             if (enablePlugin) {
                 pluginClasspaths = arrayOf(pluginJar)
+                if (verifyIr) {
+                    val opts = mutableListOf("plugin:io.cascade.compiler:verifyIr=true")
+                    if (!leanBinary.isNullOrBlank()) {
+                        opts.add("plugin:io.cascade.compiler:leanBinary=$leanBinary")
+                    }
+                    if (!leanProofDir.isNullOrBlank()) {
+                        opts.add("plugin:io.cascade.compiler:leanProofDir=$leanProofDir")
+                    }
+                    pluginOptions = opts.toTypedArray()
+                }
             }
         }
 

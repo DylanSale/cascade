@@ -1,0 +1,399 @@
+package io.cascade.compiler.ir
+
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.expressions.IrBlock
+import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrConst
+import org.jetbrains.kotlin.ir.expressions.IrElseBranch
+import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrTry
+import org.jetbrains.kotlin.ir.expressions.IrWhen
+import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
+import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
+import org.jetbrains.kotlin.ir.util.hasAnnotation
+import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.name.FqName
+import java.io.File
+import java.nio.file.Files
+
+sealed class LeanBExpr {
+    data class Const(val value: Boolean) : LeanBExpr()
+    data class Var(val id: Int) : LeanBExpr()
+    data class Not(val inner: LeanBExpr) : LeanBExpr()
+    data class And(val left: LeanBExpr, val right: LeanBExpr) : LeanBExpr()
+    data class Or(val left: LeanBExpr, val right: LeanBExpr) : LeanBExpr()
+
+    fun toLean(): String = when (this) {
+        is Const -> "(BExpr.const $value)"
+        is Var -> "(BExpr.var $id)"
+        is Not -> "(BExpr.not ${inner.toLean()})"
+        is And -> "(BExpr.and ${left.toLean()} ${right.toLean()})"
+        is Or -> "(BExpr.or ${left.toLean()} ${right.toLean()})"
+    }
+}
+
+sealed class LeanProg {
+    data object Noop : LeanProg()
+    data class AwaitNode(val nodeId: Int) : LeanProg()
+    data class Seq(val p1: LeanProg, val p2: LeanProg) : LeanProg()
+    data class Ite(val cond: LeanBExpr, val t: LeanProg, val f: LeanProg) : LeanProg()
+
+    fun toLean(): String = when (this) {
+        Noop -> "Prog.noop"
+        is AwaitNode -> "(Prog.awaitNode $nodeId)"
+        is Seq -> "(Prog.seq ${p1.toLean()} ${p2.toLean()})"
+        is Ite -> "(Prog.ite ${cond.toLean()} ${t.toLean()} ${f.toLean()})"
+    }
+}
+
+sealed class LeanPrefetch {
+    data class Uncond(val nodeId: Int) : LeanPrefetch()
+    data class Guarded(val cond: LeanBExpr, val nodeId: Int) : LeanPrefetch()
+
+    fun toLean(): String = when (this) {
+        is Uncond -> "(PrefetchItem.uncond $nodeId)"
+        is Guarded -> "(PrefetchItem.guarded ${cond.toLean()} $nodeId)"
+    }
+}
+
+data class FunctionSnapshot(
+    val fnName: String,
+    val nodeIds: MutableMap<IrValueSymbol, Int>,
+    val varIds: MutableMap<String, Int>,
+    val beforeProg: LeanProg
+)
+
+/**
+ * Translation validator that snapshots each `@Cascade` function before and after
+ * [CascadeDemandHoister], emits a Lean 4 proof certificate using the `cascade_verify` tactic,
+ * and invokes Lean 4 to machine-check functional equivalence.
+ */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+class CascadeIrVerifier(
+    private val leanBinary: String?,
+    private val leanProofDir: String?
+) {
+    private val cascadeFqName = FqName("io.cascade.runtime.Cascade")
+    private val lazyValueAwaitFqName = FqName("io.cascade.runtime.LazyValue.await")
+    private val lazyValuePrefetchFqName = FqName("io.cascade.runtime.LazyValue.prefetch")
+    private val lazyValueReserveGateFqName = FqName("io.cascade.runtime.LazyValue.reserveGate")
+    private val valueGateOpenFqName = FqName("io.cascade.runtime.ValueGate.openAndAwait")
+    private val valueGateEarlyPrefetchFqName = FqName("io.cascade.runtime.ValueGate.triggerEarlyPrefetch")
+    private val sealBlueprintsFqName = FqName("io.cascade.runtime.GraphContext.sealBlueprints")
+
+    private val snapshots = mutableMapOf<IrFunction, FunctionSnapshot>()
+
+    fun snapshotBefore(fn: IrFunction) {
+        if (!fn.hasAnnotation(cascadeFqName)) return
+        val body = fn.body as? IrBlockBody ?: return
+        val nodeIds = mutableMapOf<IrValueSymbol, Int>()
+        val varIds = mutableMapOf<String, Int>()
+        val beforeProg = extractProg(body, nodeIds, varIds, emptyMap(), emptyMap())
+        if (beforeProg != LeanProg.Noop) {
+            snapshots[fn] = FunctionSnapshot(fn.name.asString(), nodeIds, varIds, beforeProg)
+        }
+    }
+
+    fun verifyAfter(fn: IrFunction) {
+        val snap = snapshots[fn] ?: return
+        val body = fn.body as? IrBlockBody ?: return
+
+        val condVarAliases = mutableMapOf<IrValueSymbol, LeanBExpr>()
+        val gateVarToNodeId = mutableMapOf<IrValueSymbol, Int>()
+        val phase1 = mutableListOf<LeanPrefetch>()
+        val latchGuards = mutableListOf<LeanBExpr>()
+
+        // Find sealBlueprints() boundary separating Phase 1 from Phase 2
+        val sealIndex = body.statements.indexOfFirst { stmt ->
+            stmt is IrCall && stmt.symbol.owner.fqNameWhenAvailable == sealBlueprintsFqName
+        }
+
+        if (sealIndex >= 0) {
+            for (i in 0 until sealIndex) {
+                val stmt = body.statements[i]
+                if (stmt is IrVariable && stmt.name.asString().startsWith("_cascadeCond_")) {
+                    stmt.initializer?.let { init ->
+                        condVarAliases[stmt.symbol] = extractBExpr(init, snap.varIds, condVarAliases)
+                    }
+                } else if (stmt is IrVariable && stmt.name.asString().startsWith("_cascadeGate_")) {
+                    val initCall = stmt.initializer as? IrCall
+                    if (initCall?.symbol?.owner?.fqNameWhenAvailable == lazyValueReserveGateFqName) {
+                        val recv = (initCall.dispatchReceiver as? IrGetValue)?.symbol
+                        if (recv != null) {
+                            gateVarToNodeId[stmt.symbol] = snap.nodeIds.getOrPut(recv) { snap.nodeIds.size }
+                        }
+                    }
+                } else {
+                    collectPhase1Prefetches(stmt, snap.nodeIds, snap.varIds, condVarAliases, phase1)
+                }
+            }
+        }
+
+        val phase2Stmts = if (sealIndex >= 0) {
+            body.statements.subList(sealIndex + 1, body.statements.size)
+        } else {
+            body.statements
+        }
+
+        // Collect any guarded latch expressions in Phase 2
+        for (stmt in phase2Stmts) {
+            collectLatchGuards(stmt, snap.varIds, condVarAliases, latchGuards)
+        }
+
+        val afterProg = extractStmtList(phase2Stmts, snap.nodeIds, snap.varIds, condVarAliases, gateVarToNodeId)
+        val leanSource = emitCertificate(
+            fnName = snap.fnName,
+            numVars = snap.varIds.size,
+            beforeProg = snap.beforeProg,
+            phase1 = phase1,
+            afterProg = afterProg,
+            latchGuards = latchGuards
+        )
+        runLeanCheck(snap.fnName, leanSource)
+    }
+
+    private fun collectPhase1Prefetches(
+        element: IrElement,
+        nodeIds: MutableMap<IrValueSymbol, Int>,
+        varIds: MutableMap<String, Int>,
+        condAliases: Map<IrValueSymbol, LeanBExpr>,
+        out: MutableList<LeanPrefetch>
+    ) {
+        when (element) {
+            is IrCall -> {
+                if (element.symbol.owner.fqNameWhenAvailable == lazyValuePrefetchFqName) {
+                    val recv = (element.dispatchReceiver as? IrGetValue)?.symbol ?: return
+                    val id = nodeIds.getOrPut(recv) { nodeIds.size }
+                    out.add(LeanPrefetch.Uncond(id))
+                }
+            }
+            is IrWhen -> {
+                for (branch in element.branches) {
+                    if (branch is IrElseBranch) continue
+                    val cond = extractBExpr(branch.condition, varIds, condAliases)
+                    val inner = mutableListOf<LeanPrefetch>()
+                    collectPhase1Prefetches(branch.result, nodeIds, varIds, condAliases, inner)
+                    for (p in inner) {
+                        when (p) {
+                            is LeanPrefetch.Uncond -> out.add(LeanPrefetch.Guarded(cond, p.nodeId))
+                            is LeanPrefetch.Guarded -> out.add(LeanPrefetch.Guarded(LeanBExpr.And(cond, p.cond), p.nodeId))
+                        }
+                    }
+                }
+            }
+            is IrBlock -> element.statements.forEach { collectPhase1Prefetches(it, nodeIds, varIds, condAliases, out) }
+            else -> Unit
+        }
+    }
+
+    private fun collectLatchGuards(
+        element: IrElement,
+        varIds: MutableMap<String, Int>,
+        condAliases: Map<IrValueSymbol, LeanBExpr>,
+        out: MutableList<LeanBExpr>
+    ) {
+        element.accept(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                element.acceptChildrenVoid(this)
+            }
+
+            override fun visitWhen(expression: IrWhen) {
+                for (branch in expression.branches) {
+                    if (branch is IrElseBranch) continue
+                    val resultCall = branch.result as? IrCall
+                    if (resultCall?.symbol?.owner?.fqNameWhenAvailable == valueGateEarlyPrefetchFqName) {
+                        out.add(extractBExpr(branch.condition, varIds, condAliases))
+                    } else {
+                        branch.result.accept(this, null)
+                    }
+                }
+            }
+        }, null)
+    }
+
+    private fun extractStmtList(
+        stmts: List<IrElement>,
+        nodeIds: MutableMap<IrValueSymbol, Int>,
+        varIds: MutableMap<String, Int>,
+        condAliases: Map<IrValueSymbol, LeanBExpr>,
+        gateMap: Map<IrValueSymbol, Int>
+    ): LeanProg {
+        var acc: LeanProg = LeanProg.Noop
+        for (s in stmts) {
+            val p = extractProg(s, nodeIds, varIds, condAliases, gateMap)
+            acc = combineSeq(acc, p)
+        }
+        return acc
+    }
+
+    private fun extractProg(
+        element: IrElement,
+        nodeIds: MutableMap<IrValueSymbol, Int>,
+        varIds: MutableMap<String, Int>,
+        condAliases: Map<IrValueSymbol, LeanBExpr>,
+        gateMap: Map<IrValueSymbol, Int>
+    ): LeanProg {
+        return when (element) {
+            is IrBlockBody -> extractStmtList(element.statements, nodeIds, varIds, condAliases, gateMap)
+            is IrTry -> extractProg(element.tryResult, nodeIds, varIds, condAliases, gateMap)
+            is IrWhen -> {
+                if (element.origin == IrStatementOrigin.ANDAND || element.origin == IrStatementOrigin.OROR) {
+                    return LeanProg.Noop
+                }
+                var acc: LeanProg = LeanProg.Noop
+                for (branch in element.branches.asReversed()) {
+                    if (branch is IrElseBranch) {
+                        acc = extractProg(branch.result, nodeIds, varIds, condAliases, gateMap)
+                    } else {
+                        val cond = extractBExpr(branch.condition, varIds, condAliases)
+                        val tProg = extractProg(branch.result, nodeIds, varIds, condAliases, gateMap)
+                        if (tProg != LeanProg.Noop || acc != LeanProg.Noop) {
+                            acc = LeanProg.Ite(cond, tProg, acc)
+                        }
+                    }
+                }
+                acc
+            }
+            is IrCall -> {
+                val fq = element.symbol.owner.fqNameWhenAvailable
+                when (fq) {
+                    lazyValueAwaitFqName -> {
+                        val recv = (element.dispatchReceiver as? IrGetValue)?.symbol
+                        if (recv != null) {
+                            LeanProg.AwaitNode(nodeIds.getOrPut(recv) { nodeIds.size })
+                        } else LeanProg.Noop
+                    }
+                    valueGateOpenFqName -> {
+                        val recv = (element.dispatchReceiver as? IrGetValue)?.symbol
+                        val mapped = recv?.let { gateMap[it] }
+                        if (mapped != null) LeanProg.AwaitNode(mapped) else LeanProg.Noop
+                    }
+                    else -> {
+                        var acc: LeanProg = LeanProg.Noop
+                        element.acceptChildrenVoid(object : IrVisitorVoid() {
+                            override fun visitElement(element: IrElement) {
+                                acc = combineSeq(acc, extractProg(element, nodeIds, varIds, condAliases, gateMap))
+                            }
+                        })
+                        acc
+                    }
+                }
+            }
+            else -> {
+                var acc: LeanProg = LeanProg.Noop
+                element.acceptChildrenVoid(object : IrVisitorVoid() {
+                    override fun visitElement(element: IrElement) {
+                        acc = combineSeq(acc, extractProg(element, nodeIds, varIds, condAliases, gateMap))
+                    }
+                })
+                acc
+            }
+        }
+    }
+
+    private fun combineSeq(a: LeanProg, b: LeanProg): LeanProg = when {
+        a == LeanProg.Noop -> b
+        b == LeanProg.Noop -> a
+        else -> LeanProg.Seq(a, b)
+    }
+
+    private fun extractBExpr(
+        expr: IrExpression,
+        varIds: MutableMap<String, Int>,
+        condAliases: Map<IrValueSymbol, LeanBExpr>
+    ): LeanBExpr {
+        return when (expr) {
+            is IrConst -> LeanBExpr.Const(expr.value == true)
+            is IrGetValue -> {
+                condAliases[expr.symbol]?.let { return it }
+                val key = "var:${expr.symbol.owner.name.asString()}"
+                LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
+            }
+            is IrCall -> {
+                if (expr.symbol.owner.name.asString() == "not" && expr.dispatchReceiver != null) {
+                    LeanBExpr.Not(extractBExpr(expr.dispatchReceiver!!, varIds, condAliases))
+                } else {
+                    val key = "call:${expr.symbol.owner.name.asString()}"
+                    LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
+                }
+            }
+            is IrWhen -> {
+                if (expr.origin == IrStatementOrigin.ANDAND && expr.branches.size == 2) {
+                    LeanBExpr.And(
+                        extractBExpr(expr.branches[0].condition, varIds, condAliases),
+                        extractBExpr(expr.branches[0].result, varIds, condAliases)
+                    )
+                } else if (expr.origin == IrStatementOrigin.OROR && expr.branches.size == 2) {
+                    LeanBExpr.Or(
+                        extractBExpr(expr.branches[0].condition, varIds, condAliases),
+                        extractBExpr(expr.branches[1].result, varIds, condAliases)
+                    )
+                } else {
+                    val key = "when:${expr.startOffset}"
+                    LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
+                }
+            }
+            else -> {
+                val key = "expr:${expr.startOffset}"
+                LeanBExpr.Var(varIds.getOrPut(key) { varIds.size })
+            }
+        }
+    }
+
+    internal fun emitCertificate(
+        fnName: String,
+        numVars: Int,
+        beforeProg: LeanProg,
+        phase1: List<LeanPrefetch>,
+        afterProg: LeanProg,
+        latchGuards: List<LeanBExpr>
+    ): String {
+        val safeName = fnName.replace(Regex("[^A-Za-z0-9_]"), "_")
+        val phase1List = phase1.joinToString(", ") { it.toLean() }
+        val latchList = latchGuards.joinToString(", ") { it.toLean() }
+        return """
+            import CascadeProof
+            open CascadeProof
+
+            def obl_$safeName : LoweringObligation := {
+              numVars := $numVars,
+              beforeProg := ${beforeProg.toLean()},
+              phase1 := [$phase1List],
+              afterProg := ${afterProg.toLean()},
+              latchGuards := [$latchList]
+            }
+
+            theorem verify_$safeName : SemanticallyEquivalent obl_$safeName := by
+              cascade_verify
+        """.trimIndent() + "\n"
+    }
+
+    internal fun runLeanCheck(fnName: String, leanSource: String) {
+        val leanExe = leanBinary ?: "lean"
+        val proofDir = leanProofDir ?: "."
+        val tempFile = Files.createTempFile("cascade_verify_${fnName}_", ".lean").toFile()
+        try {
+            tempFile.writeText(leanSource)
+            val pb = ProcessBuilder(leanExe, tempFile.absolutePath)
+            pb.environment()["LEAN_PATH"] = proofDir
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            val output = proc.inputStream.bufferedReader().readText()
+            val exitCode = proc.waitFor()
+            if (exitCode != 0) {
+                throw IllegalStateException(
+                    "Lean 4 verifyIr failed for @Cascade function '$fnName' (exit=$exitCode):\n$output\n--- Generated Certificate ---\n$leanSource"
+                )
+            }
+        } finally {
+            tempFile.delete()
+        }
+    }
+}

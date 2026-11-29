@@ -9,6 +9,8 @@ Standalone Kotlin K2 compiler plugin and coroutine runtime that transforms seque
 - **JVM Toolchain**: `25`
 - **Kotlinx Coroutines**: `1.11.0`
 - **JUnit Jupiter**: `6.1.3`
+- **Kotest Property**: `6.2.7`
+- **Lean**: `4.36.0` (formal verification & `verifyIr` translation validation)
 
 ## Modules
 
@@ -16,15 +18,30 @@ Standalone Kotlin K2 compiler plugin and coroutine runtime that transforms seque
 - **`:cascade-compiler`**: Kotlin K2 compiler plugin (`CascadePluginRegistrar`) featuring:
   - **FIR Checkers**: `FirCascadeCallChecker` (`@Cascade` call-graph coloring) and `FirCascadeSafetyChecker` (bans swallowing `CancellationException`, raw `withTimeout`, and `Flow.toList()`).
   - **FIR Descriptor Generator**: `FirCascadeDescriptorGenerator` (DI-agnostic extension hook for future `cascade-metro` / Dagger adapters).
-  - **IR Lowering**: `CascadeDemandHoister` (Tier-1 unconditional prefetch hoisting, Tier-2 loop-invariant conditional hoisting, Tier-3 `ValueGate` reservation + monotonic latch early-prefetch injection + `else`/`finally` buffer flush) and `CascadeMemoizeLowering` (per-request `@Memoize` slot caching).
-- **`:cascade-gradle-plugin`**: Gradle plugin (`id("io.cascade")`) implementing `KotlinCompilerPluginSupportPlugin` for drop-in project integration.
+  - **IR Lowering**: `CascadeSignatureLowering` (intrinsic `$context` & `$key` injection), `CascadeDemandHoister` (Tier-1 unconditional prefetch hoisting, Tier-2 loop-invariant conditional hoisting with single-evaluation condition caching, Tier-3 `ValueGate` reservation + monotonic latch early-prefetch injection + `else`/`finally` buffer flush), `CascadeMemoizeLowering` (per-request `@Memoize` slot caching), and `CascadeBatchGroupLowering` (automatic `@BatchGroup` coalescing).
+  - **Formal Translation Validation (`verifyIr`)**: `CascadeIrVerifier` snapshots each `@Cascade` function before and after IR lowering, emits a Lean 4 proof obligation, and invokes Lean 4 with the `cascade_verify` tactic to machine-check functional equivalence at compile time.
+- **`:cascade-gradle-plugin`**: Gradle plugin (`id("io.cascade")`) implementing `KotlinCompilerPluginSupportPlugin` for drop-in project integration, exposing `cascade { verifyIr.set(true) }`.
+- **`cascade-proof/`**: Standalone Lean 4 (`4.36.0`) formalization (`CascadeProof.lean`) proving soundness of Tier-1/2/3 demand hoisting, monotonic latches, `GatedEvictingLog` memory safety, and the `verifyLowering_sound` decision procedure (`cascade_verify` tactic) with zero `sorry`s.
 
 ## Verification
 
-All modules compile with `allWarningsAsErrors = true` and include unit, acceptance, and end-to-end in-process `K2JVMCompiler` integration tests:
+All modules compile with `allWarningsAsErrors = true` and include unit, acceptance, property-based (Kotest Property), nested integration, and Lean 4 `verifyIr` translation-validation tests:
 
 ```bash
+# Build the Lean 4 proof library (required once before running verifyIr=true)
+lean -o cascade-proof/CascadeProof.olean cascade-proof/CascadeProof.lean
+
+# Run the full Gradle verification suite
 ./gradlew clean check
+```
+
+To enable Lean 4 translation validation in a downstream Gradle project:
+
+```kotlin
+cascade {
+    verifyIr.set(true)
+    leanProofDir.set(file("cascade-proof").absolutePath)
+}
 ```
 
 To publish locally for downstream projects:

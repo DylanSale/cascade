@@ -9,6 +9,9 @@ import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 
 open class CascadeExtension {
     var enabled: Boolean = true
+    var verifyIr: Boolean = false
+    var leanBinary: String = "lean"
+    var leanProofDir: String = "cascade-proof"
 }
 
 class CascadeGradlePlugin : KotlinCompilerPluginSupportPlugin {
@@ -33,7 +36,11 @@ class CascadeGradlePlugin : KotlinCompilerPluginSupportPlugin {
         val project = kotlinCompilation.target.project
         val extension = project.extensions.findByType(CascadeExtension::class.java) ?: CascadeExtension()
         return project.provider {
-            listOf(SubpluginOption(key = "enabled", value = extension.enabled.toString()))
+            listOf(
+                SubpluginOption(key = "verifyIr", value = extension.verifyIr.toString()),
+                SubpluginOption(key = "leanBinary", value = extension.leanBinary),
+                SubpluginOption(key = "leanProofDir", value = extension.leanProofDir)
+            )
         }
     }
 }

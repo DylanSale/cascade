@@ -14,7 +14,17 @@ class CascadePluginRegistrar : CompilerPluginRegistrar() {
     override val supportsK2: Boolean = true
 
     override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+        val verifyIr = configuration.get(CascadeConfigurationKeys.VERIFY_IR, false)
+        val leanBinary = configuration.get(CascadeConfigurationKeys.LEAN_BINARY)
+        val leanProofDir = configuration.get(CascadeConfigurationKeys.LEAN_PROOF_DIR)
+
         FirExtensionRegistrarAdapter.registerExtension(CascadeFirExtensionRegistrar())
-        IrGenerationExtension.registerExtension(CascadeIrGenerationExtension())
+        IrGenerationExtension.registerExtension(
+            CascadeIrGenerationExtension(
+                verifyIr = verifyIr,
+                leanBinary = leanBinary,
+                leanProofDir = leanProofDir
+            )
+        )
     }
 }
