@@ -19,7 +19,7 @@ internal val CASCADE_ENTRY_FQ_NAME = FqName("io.cascade.runtime.cascade")
  * Enforces that @Cascade functions can only be invoked from other @Cascade functions
  * or inside a `cascade { ... }` root entry block.
  */
-object FirCascadeCallChecker : FirFunctionCallChecker(MppCheckerKind.Common) {
+internal object FirCascadeCallChecker : FirFunctionCallChecker(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)
     override fun check(expression: FirFunctionCall) {
         val calleeSymbol = expression.calleeReference.toResolvedCallableSymbol() ?: return

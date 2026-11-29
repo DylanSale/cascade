@@ -48,7 +48,8 @@ object CascadeCompilerTestHarness {
         enablePlugin: Boolean = true,
         verifyIr: Boolean = false,
         leanBinary: String? = System.getProperty("cascade.lean.binary"),
-        leanProofDir: String? = System.getProperty("cascade.lean.proof.dir")
+        leanProofDir: String? = System.getProperty("cascade.lean.proof.dir"),
+        optInInternalApi: Boolean = true
     ): CompilationResult {
         val tempDir = Files.createTempDirectory("cascade-compiler-test").toFile()
         val srcDir = File(tempDir, "src").apply { mkdirs() }
@@ -83,6 +84,9 @@ object CascadeCompilerTestHarness {
             noStdlib = true
             noReflect = true
             jvmTarget = "21"
+            if (optInInternalApi) {
+                optIn = arrayOf("io.cascade.runtime.InternalCascadeApi")
+            }
             if (enablePlugin) {
                 pluginClasspaths = arrayOf(pluginJar)
                 if (verifyIr) {

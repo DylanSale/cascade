@@ -14,17 +14,17 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Synthesized Cascade data-flow stack trace showing the chain of @Cascade dependencies.
  */
-data class CascadeStackTrace(val frames: List<String> = emptyList()) {
-    fun append(location: String): CascadeStackTrace = CascadeStackTrace(frames + location)
+public data class CascadeStackTrace(public val frames: List<String> = emptyList()) {
+    public fun append(location: String): CascadeStackTrace = CascadeStackTrace(frames + location)
 
-    fun format(): String = frames.joinToString(separator = "\n  at ")
+    public fun format(): String = frames.joinToString(separator = "\n  at ")
 }
 
 /**
  * Exception thrown when a Cascade DAG node fails, carrying the synthesized [CascadeStackTrace].
  */
-class CascadeExecutionException(
-    val cascadeTrace: CascadeStackTrace,
+public class CascadeExecutionException(
+    public val cascadeTrace: CascadeStackTrace,
     cause: Throwable
 ) : RuntimeException("Cascade node execution failed:\n  at ${cascadeTrace.format()}", cause)
 
@@ -36,12 +36,13 @@ class CascadeExecutionException(
  * Atomic per-request memoization slot preventing thundering-herd duplicate execution,
  * caching `null` return values, and propagating exceptions to concurrent waiters.
  */
-class MemoSlot(
-    val isOwner: Boolean,
+@InternalCascadeApi
+public class MemoSlot(
+    public val isOwner: Boolean,
     internal val key: MemoizeKey,
     internal val deferred: CompletableDeferred<Any?>
 ) {
-    suspend fun awaitValue(): Any? = deferred.await()
+    public suspend fun awaitValue(): Any? = deferred.await()
 
     internal fun complete(value: Any?) {
         deferred.complete(value)
@@ -56,15 +57,17 @@ class MemoSlot(
     }
 }
 
-data class MemoizeKey(
-    val functionId: String,
-    val args: List<Any?>
+@InternalCascadeApi
+public data class MemoizeKey(
+    public val functionId: String,
+    public val args: List<Any?>
 )
 
 /**
  * Coalesces concurrent calls within [windowMs] into a single batch execution.
  */
-class BatchGroupScheduler<K, V>(
+@InternalCascadeApi
+public class BatchGroupScheduler<K, V>(
     private val context: GraphContext,
     private val windowMs: Long,
     private val batchFn: suspend (List<K>) -> Map<K, V>
@@ -73,7 +76,7 @@ class BatchGroupScheduler<K, V>(
     private val pendingKeys = LinkedHashMap<K, CompletableDeferred<V>>()
     private var scheduledJob: Job? = null
 
-    suspend fun request(key: K): V {
+    public suspend fun request(key: K): V {
         val deferred: CompletableDeferred<V>
         mutex.withLock {
             deferred = pendingKeys.getOrPut(key) { CompletableDeferred() }
@@ -87,7 +90,7 @@ class BatchGroupScheduler<K, V>(
         return deferred.await()
     }
 
-    suspend fun requestAll(keys: List<K>): Map<K, V> {
+    public suspend fun requestAll(keys: List<K>): Map<K, V> {
         val deferreds = LinkedHashMap<K, CompletableDeferred<V>>(keys.size)
         mutex.withLock {
             for (key in keys) {
@@ -139,11 +142,12 @@ class BatchGroupScheduler<K, V>(
  * Hidden execution context injected by the compiler into every @Cascade function ($context: GraphContext)
  * to manage node memoization, stream blueprints, batching, stall detection, and traces.
  */
-interface GraphContext {
-    val coroutineScope: CoroutineScope
-    val callSiteTrace: CascadeStackTrace
+public interface GraphContext {
+    public val coroutineScope: CoroutineScope
+    public val callSiteTrace: CascadeStackTrace
 
-    fun <T> node(
+    @InternalCascadeApi
+    public fun <T> node(
         key: Int,
         location: String,
         onReserveTickets: () -> List<StreamTicket<*>> = ::emptyList,
@@ -151,43 +155,47 @@ interface GraphContext {
         compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T
     ): LazyValue<T>
 
-    fun <T> memoizeStream(
+    @InternalCascadeApi
+    public fun <T> memoizeStream(
         key: Int,
         location: String,
         factory: () -> WarmStream<T>
     ): WarmStreamBlueprint<T>
 
-    fun <T> memoize(
+    @InternalCascadeApi
+    public fun <T> memoize(
         memoKey: MemoizeKey,
         compute: suspend () -> T
     ): LazyValue<T>
 
-    /** Direct slot lookup used by IR-lowered `@Memoize` functions. */
-    fun lookupMemoized(memoKey: MemoizeKey): Any?
-
-    /** Direct slot store used by IR-lowered `@Memoize` functions. */
-    fun <T> storeMemoized(memoKey: MemoizeKey, value: T): T
 
     /** Atomically acquires a per-request memoization slot (owner computes, others await). */
-    fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot
+    @InternalCascadeApi
+    public fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot
 
     /** Completes an owned memoization slot with [value] (including `null`). */
-    fun <T> completeMemoSlot(slot: MemoSlot, value: T): T
+    @InternalCascadeApi
+    public fun <T> completeMemoSlot(slot: MemoSlot, value: T): T
 
     /** Completes an owned memoization slot exceptionally so concurrent waiters never hang. */
-    fun failMemoSlot(slot: MemoSlot, error: Throwable)
+    @InternalCascadeApi
+    public fun failMemoSlot(slot: MemoSlot, error: Throwable)
 
-    fun <K, V> batchQueue(
+    @InternalCascadeApi
+    public fun <K, V> batchQueue(
         groupName: String,
         windowMs: Long = 2L,
         batchFn: suspend (List<K>) -> Map<K, V>
     ): BatchGroupScheduler<K, V>
 
-    fun sealBlueprints()
+    @InternalCascadeApi
+    public fun sealBlueprints()
 
-    suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T
+    @InternalCascadeApi
+    public suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T
 }
 
+@OptIn(InternalCascadeApi::class)
 internal class DefaultGraphContext(
     override val coroutineScope: CoroutineScope,
     override val callSiteTrace: CascadeStackTrace = CascadeStackTrace(),
@@ -198,12 +206,10 @@ internal class DefaultGraphContext(
     private val nodes = ConcurrentHashMap<Int, LazyValue<*>>()
     private val streamBlueprints = ConcurrentHashMap<Int, WarmStreamBlueprint<*>>()
     private val memoizedSlots = ConcurrentHashMap<MemoizeKey, LazyValue<*>>()
-    private val directMemoCache = ConcurrentHashMap<MemoizeKey, Any>()
     private val memoSlotCache = ConcurrentHashMap<MemoizeKey, CompletableDeferred<Any?>>()
     private val batchSchedulers = ConcurrentHashMap<String, BatchGroupScheduler<*, *>>()
     private val activeTrace = ThreadLocal<CascadeStackTrace>()
 
-    private object NullSentinel
 
     @Suppress("UNCHECKED_CAST")
     override fun <T> node(
@@ -247,16 +253,6 @@ internal class DefaultGraphContext(
                 compute = { compute() }
             )
         } as LazyValue<T>
-    }
-
-    override fun lookupMemoized(memoKey: MemoizeKey): Any? {
-        val raw = directMemoCache[memoKey] ?: return null
-        return if (raw === NullSentinel) null else raw
-    }
-
-    override fun <T> storeMemoized(memoKey: MemoizeKey, value: T): T {
-        directMemoCache[memoKey] = value ?: NullSentinel
-        return value
     }
 
     override fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot {
@@ -336,7 +332,7 @@ internal class DefaultGraphContext(
 /**
  * Root entry point DSL for executing Cascade DAG pipelines.
  */
-suspend fun <T> cascade(
+public suspend fun <T> cascade(
     stallThresholdMs: Long? = null,
     onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
     block: suspend (GraphContext) -> T

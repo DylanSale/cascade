@@ -18,7 +18,7 @@ import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
  * 3. [CascadeMemoizeLowering]: lowers `@Memoize` functions to per-request `GraphContext` slot caches.
  * 4. [CascadeBatchGroupLowering]: lowers `@BatchGroup` functions to micro-windowed `BatchGroupScheduler` calls.
  */
-class CascadeIrGenerationExtension(
+internal class CascadeIrGenerationExtension(
     private val verifyIr: Boolean = false,
     private val leanBinary: String? = null,
     private val leanProofDir: String? = null

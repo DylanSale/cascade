@@ -68,7 +68,8 @@ class CascadeLeanVerifyIrTest {
         val result = CascadeCompilerTestHarness.compile(
             sourceCode = source,
             fileName = "Tier1Verified.kt",
-            verifyIr = true
+            verifyIr = true,
+            optInInternalApi = false
         )
         assertTrue(result.isSuccess, "Expected verifyIr=true to succeed, got errors: ${result.errors}")
     }
@@ -102,7 +103,8 @@ class CascadeLeanVerifyIrTest {
         val result = CascadeCompilerTestHarness.compile(
             sourceCode = source,
             fileName = "Tier2Verified.kt",
-            verifyIr = true
+            verifyIr = true,
+            optInInternalApi = false
         )
         assertTrue(result.isSuccess, "Expected verifyIr=true to succeed on Tier-2 nested if/else, got errors: ${result.errors}")
     }
@@ -135,7 +137,8 @@ class CascadeLeanVerifyIrTest {
         val result = CascadeCompilerTestHarness.compile(
             sourceCode = source,
             fileName = "Tier3Verified.kt",
-            verifyIr = true
+            verifyIr = true,
+            optInInternalApi = false
         )
         assertTrue(result.isSuccess, "Expected verifyIr=true to succeed on Tier-3 latch lowering, got errors: ${result.errors}")
     }

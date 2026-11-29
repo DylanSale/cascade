@@ -44,7 +44,7 @@ import org.jetbrains.kotlin.name.Name
  * - Propagates exceptions to concurrent waiters without deadlocking.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-class CascadeMemoizeLowering(
+internal class CascadeMemoizeLowering(
     private val pluginContext: IrPluginContext
 ) : IrElementTransformerVoid() {
 

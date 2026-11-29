@@ -9,11 +9,11 @@ import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrarAdapter
 
 @OptIn(ExperimentalCompilerApi::class)
-class CascadePluginRegistrar : CompilerPluginRegistrar() {
-    override val pluginId: String = "io.cascade.compiler"
-    override val supportsK2: Boolean = true
+public class CascadePluginRegistrar : CompilerPluginRegistrar() {
+    public override val pluginId: String = "io.cascade.compiler"
+    public override val supportsK2: Boolean = true
 
-    override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
+    public override fun ExtensionStorage.registerExtensions(configuration: CompilerConfiguration) {
         val verifyIr = configuration.get(CascadeConfigurationKeys.VERIFY_IR, false)
         val leanBinary = configuration.get(CascadeConfigurationKeys.LEAN_BINARY)
         val leanProofDir = configuration.get(CascadeConfigurationKeys.LEAN_PROOF_DIR)

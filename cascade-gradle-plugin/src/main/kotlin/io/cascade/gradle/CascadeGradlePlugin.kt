@@ -7,30 +7,30 @@ import org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin
 import org.jetbrains.kotlin.gradle.plugin.SubpluginArtifact
 import org.jetbrains.kotlin.gradle.plugin.SubpluginOption
 
-open class CascadeExtension {
-    var enabled: Boolean = true
-    var verifyIr: Boolean = false
-    var leanBinary: String = "lean"
-    var leanProofDir: String = "cascade-proof"
+public open class CascadeExtension {
+    public var enabled: Boolean = true
+    public var verifyIr: Boolean = false
+    public var leanBinary: String = "lean"
+    public var leanProofDir: String = "cascade-proof"
 }
 
-class CascadeGradlePlugin : KotlinCompilerPluginSupportPlugin {
+public class CascadeGradlePlugin : KotlinCompilerPluginSupportPlugin {
 
-    override fun apply(target: Project) {
+    public override fun apply(target: Project) {
         target.extensions.create("cascade", CascadeExtension::class.java)
     }
 
-    override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean = true
+    public override fun isApplicable(kotlinCompilation: KotlinCompilation<*>): Boolean = true
 
-    override fun getCompilerPluginId(): String = "io.cascade.compiler"
+    public override fun getCompilerPluginId(): String = "io.cascade.compiler"
 
-    override fun getPluginArtifact(): SubpluginArtifact = SubpluginArtifact(
+    public override fun getPluginArtifact(): SubpluginArtifact = SubpluginArtifact(
         groupId = "io.cascade",
         artifactId = "cascade-compiler",
         version = "0.1.0-SNAPSHOT"
     )
 
-    override fun applyToCompilation(
+    public override fun applyToCompilation(
         kotlinCompilation: KotlinCompilation<*>
     ): Provider<List<SubpluginOption>> {
         val project = kotlinCompilation.target.project

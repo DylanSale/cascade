@@ -42,7 +42,7 @@ import org.jetbrains.kotlin.name.SpecialNames
  * coalesce into a single batched invocation through `$context.batchQueue(groupName, windowMs, ...)`.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-class CascadeBatchGroupLowering(
+internal class CascadeBatchGroupLowering(
     private val pluginContext: IrPluginContext
 ) : IrElementTransformerVoid() {
 

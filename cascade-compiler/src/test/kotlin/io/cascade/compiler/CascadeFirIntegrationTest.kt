@@ -188,4 +188,28 @@ class CascadeFirIntegrationTest {
             "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}"
         )
     }
+
+    @Test
+    fun `calling @InternalCascadeApi plumbing from user code fails compilation without opt-in`() {
+        val source = """
+            package test.api
+
+            import io.cascade.runtime.GatedEvictingLog
+            import io.cascade.runtime.GraphContext
+            import io.cascade.runtime.LazyValue
+
+            fun leakInternal(ctx: GraphContext, node: LazyValue<Int>) {
+                node.prefetch(ctx)
+                val log = GatedEvictingLog<Int>()
+                println(log)
+            }
+        """.trimIndent()
+
+        val result = CascadeCompilerTestHarness.compile(source, "InternalApiLeak.kt", optInInternalApi = false)
+        assertFalse(result.isSuccess, "Expected compilation error when calling @InternalCascadeApi without opt-in")
+        assertTrue(
+            result.errors.any { it.message.contains("internal Cascade compiler/runtime API") },
+            "Expected InternalCascadeApi opt-in error, got: ${result.errors}"
+        )
+    }
 }

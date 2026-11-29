@@ -10,44 +10,48 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Lazy, memoized single-value node in the Cascade DAG.
  */
-interface LazyValue<out T> {
+public interface LazyValue<out T> {
     /**
      * Starts evaluation proactively in the background without suspending the caller.
      */
-    fun prefetch(context: GraphContext): Deferred<T>
+    @InternalCascadeApi
+    public fun prefetch(context: GraphContext): Deferred<T>
 
     /**
      * Reserves stream tickets without firing expensive RPC prefetches (for data-dependent gates).
      */
-    fun reserveGate(context: GraphContext): ValueGate<T>
+    @InternalCascadeApi
+    public fun reserveGate(context: GraphContext): ValueGate<T>
 
     /**
      * Awaits the memoized result.
      */
-    suspend fun await(): T
+    public suspend fun await(): T
 }
 
 /**
  * Pins upstream [WarmStream] tickets at index 0 while an async/stream condition is pending,
  * without firing upstream RPCs until opened or triggered early.
  */
-interface ValueGate<out T> {
+@InternalCascadeApi
+public interface ValueGate<out T> {
     /**
      * Starts prefetching RPCs early as soon as a monotonic boolean latch flips to true.
      */
-    fun triggerEarlyPrefetch()
+    public fun triggerEarlyPrefetch()
 
     /**
      * Opens the gate, runs the node with its reserved stream tickets, and awaits the result.
      */
-    suspend fun openAndAwait(): T
+    public suspend fun openAndAwait(): T
 
     /**
      * Releases all reserved stream tickets (setting offsets to Int.MAX_VALUE to flush buffers).
      */
-    suspend fun releaseUnused()
+    public suspend fun releaseUnused()
 }
 
+@OptIn(InternalCascadeApi::class)
 internal class LazyValueImpl<T>(
     private val context: GraphContext,
     private val location: String,
@@ -134,6 +138,7 @@ private enum class GateState {
     RELEASED
 }
 
+@OptIn(InternalCascadeApi::class)
 internal class ValueGateImpl<T>(
     private val node: LazyValueImpl<T>,
     private val context: GraphContext,
@@ -167,7 +172,8 @@ internal class ValueGateImpl<T>(
 /**
  * Creates a standalone [LazyValue] node inside a [GraphContext].
  */
-fun <T> GraphContext.lazyValue(
+@OptIn(InternalCascadeApi::class)
+public fun <T> GraphContext.lazyValue(
     key: Int = 0,
     location: String = "unknown",
     block: suspend () -> T

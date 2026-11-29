@@ -31,7 +31,7 @@ import org.jetbrains.kotlin.name.Name
  * `@Cascade` functions and from `cascade { ... }` root blocks).
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-class CascadeSignatureLowering(
+internal class CascadeSignatureLowering(
     private val pluginContext: IrPluginContext
 ) {
     private val cascadeFqName = FqName("io.cascade.runtime.Cascade")

@@ -7,7 +7,7 @@ import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.CompilerConfigurationKey
 
-object CascadeConfigurationKeys {
+internal object CascadeConfigurationKeys {
     val VERIFY_IR: CompilerConfigurationKey<Boolean> =
         CompilerConfigurationKey.create("io.cascade.compiler.verifyIr")
     val LEAN_BINARY: CompilerConfigurationKey<String> =
@@ -17,10 +17,10 @@ object CascadeConfigurationKeys {
 }
 
 @OptIn(ExperimentalCompilerApi::class)
-class CascadeCommandLineProcessor : CommandLineProcessor {
-    override val pluginId: String = "io.cascade.compiler"
+public class CascadeCommandLineProcessor : CommandLineProcessor {
+    public override val pluginId: String = "io.cascade.compiler"
 
-    override val pluginOptions: Collection<AbstractCliOption> = listOf(
+    public override val pluginOptions: Collection<AbstractCliOption> = listOf(
         CliOption(
             optionName = "verifyIr",
             valueDescription = "<true|false>",
@@ -41,7 +41,7 @@ class CascadeCommandLineProcessor : CommandLineProcessor {
         )
     )
 
-    override fun processOption(
+    public override fun processOption(
         option: AbstractCliOption,
         value: String,
         configuration: CompilerConfiguration

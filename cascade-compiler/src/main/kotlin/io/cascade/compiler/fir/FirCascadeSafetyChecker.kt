@@ -20,7 +20,7 @@ import org.jetbrains.kotlin.fir.types.coneType
  * - Bans raw withTimeout in favor of withTimeoutOrNull
  * - Bans Flow.toList() in favor of awaitCollectToList()
  */
-object FirCascadeSafetyChecker {
+internal object FirCascadeSafetyChecker {
     private val dangerousCatchTypes = setOf(
         "kotlin.Throwable",
         "kotlin.Exception",

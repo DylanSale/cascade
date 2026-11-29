@@ -57,7 +57,7 @@ import org.jetbrains.kotlin.name.Name
 /**
  * Classification of .await() / .collect() demand calls for 3-tier hoisting.
  */
-enum class DemandTier {
+internal enum class DemandTier {
     /** Top-level unconditional .await() or .collect() -> hoist to Phase 1 Demand Header. */
     TIER_1_UNCONDITIONAL,
 
@@ -116,7 +116,7 @@ private data class Tier3GateBinding(
  * - Automatic `$context.sealBlueprints()` barrier at the end of Phase 1.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-class CascadeDemandHoister(
+internal class CascadeDemandHoister(
     private val pluginContext: IrPluginContext
 ) : IrElementTransformerVoid() {
 

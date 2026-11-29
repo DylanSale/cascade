@@ -8,4 +8,4 @@ import org.jetbrains.kotlin.fir.extensions.FirDeclarationGenerationExtension
  * (such as Metro, Dagger, or Koin) can bind @Cascade nodes via a thin adapter without coupling
  * the core compiler plugin to any DI library.
  */
-class FirCascadeDescriptorGenerator(session: FirSession) : FirDeclarationGenerationExtension(session)
+internal class FirCascadeDescriptorGenerator(session: FirSession) : FirDeclarationGenerationExtension(session)

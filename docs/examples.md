@@ -112,7 +112,7 @@ object UserService {
     }
 
     @Cascade
-    @BatchGroup(name = "user-profiles", windowMs = 5L)
+    @BatchGroup(groupName = "user-profiles", windowMs = 5L)
     suspend fun loadUsers(ids: List<String>): Map<String, User> {
         return fetchUsersBatchRpc(ids)
     }

@@ -1,30 +1,49 @@
 package io.cascade.runtime
 
 /**
- * Marks a function for Cascade K2 FIR validation and IR DAG-node transformation.
+ * Marks Cascade compiler-intrinsic and low-level runtime APIs that must remain
+ * JVM-accessible for compiler-generated code but are not part of the stable
+ * user-facing API surface and may change without notice between releases.
  */
-@Target(
-    AnnotationTarget.FUNCTION,
-    AnnotationTarget.TYPE,
-    AnnotationTarget.TYPE_PARAMETER,
-    AnnotationTarget.PROPERTY_GETTER
+@RequiresOptIn(
+    level = RequiresOptIn.Level.ERROR,
+    message = "This is an internal Cascade compiler/runtime API and may change without notice."
 )
 @Retention(AnnotationRetention.BINARY)
-annotation class Cascade
+@Target(
+    AnnotationTarget.CLASS,
+    AnnotationTarget.FUNCTION,
+    AnnotationTarget.PROPERTY,
+    AnnotationTarget.TYPEALIAS
+)
+public annotation class InternalCascadeApi
 
 /**
- * Caches output per unique input argument permutation within a [GraphContext].
+ * Marks a suspend function as a Cascade DAG node.
+ * The Cascade K2 compiler plugin automatically transforms @Cascade functions to:
+ * - Inject a hidden `$context: GraphContext` and `$key: Int` parameter.
+ * - Hoist independent `.await()` / `.collect()` demands into a parallel Phase-1 Demand Header.
+ * - Enforce structured concurrency safety rules and call-graph coloring.
  */
 @Target(AnnotationTarget.FUNCTION)
 @Retention(AnnotationRetention.BINARY)
-annotation class Memoize
+public annotation class Cascade
 
 /**
- * Coalesces concurrent calls across parallel DAG branches into a single batch.
+ * Marks a @Cascade function to be memoized per unique input argument permutation
+ * within the current request-scoped [GraphContext].
  */
 @Target(AnnotationTarget.FUNCTION)
 @Retention(AnnotationRetention.BINARY)
-annotation class BatchGroup(
-    val groupName: String,
-    val windowMs: Long = 2L
+public annotation class Memoize
+
+/**
+ * Marks a @Cascade function whose calls should be coalesced into a single batched
+ * execution window across concurrent invocations within the active [GraphContext].
+ */
+@Target(AnnotationTarget.FUNCTION)
+@Retention(AnnotationRetention.BINARY)
+public annotation class BatchGroup(
+    public val groupName: String = "",
+    public val windowMs: Long = 2L
 )

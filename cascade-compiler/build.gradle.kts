@@ -4,6 +4,7 @@ plugins {
 }
 
 kotlin {
+    explicitApi()
     jvmToolchain(25)
     compilerOptions {
         allWarningsAsErrors.set(true)
@@ -36,5 +37,11 @@ publishing {
         create<MavenPublication>("maven") {
             from(components["java"])
         }
+    }
+}
+
+tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin") {
+    compilerOptions {
+        optIn.add("io.cascade.runtime.InternalCascadeApi")
     }
 }

@@ -8,14 +8,14 @@ import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChe
 import org.jetbrains.kotlin.fir.analysis.extensions.FirAdditionalCheckersExtension
 import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
 
-class CascadeFirExtensionRegistrar : FirExtensionRegistrar() {
+internal class CascadeFirExtensionRegistrar : FirExtensionRegistrar() {
     override fun ExtensionRegistrarContext.configurePlugin() {
         +::CascadeFirCheckersExtension
         +::FirCascadeDescriptorGenerator
     }
 }
 
-class CascadeFirCheckersExtension(session: FirSession) : FirAdditionalCheckersExtension(session) {
+internal class CascadeFirCheckersExtension(session: FirSession) : FirAdditionalCheckersExtension(session) {
     override val expressionCheckers: ExpressionCheckers = object : ExpressionCheckers() {
         override val functionCallCheckers: Set<FirFunctionCallChecker> = setOf(
             FirCascadeCallChecker,

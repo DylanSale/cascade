@@ -7,7 +7,7 @@ import org.jetbrains.kotlin.diagnostics.error0
 import org.jetbrains.kotlin.diagnostics.rendering.BaseDiagnosticRendererFactory
 import org.jetbrains.kotlin.psi.KtElement
 
-object CascadeDiagnostics : KtDiagnosticsContainer() {
+internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val CASCADE_CALL_OUTSIDE_CONTEXT by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT
     )
@@ -24,7 +24,7 @@ object CascadeDiagnostics : KtDiagnosticsContainer() {
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
 
-object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
+internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
     override val MAP: KtDiagnosticFactoryToRendererMap by KtDiagnosticFactoryToRendererMap("Cascade") { map ->
         map.put(
             CascadeDiagnostics.CASCADE_CALL_OUTSIDE_CONTEXT,

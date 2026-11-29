@@ -25,7 +25,7 @@ import org.jetbrains.kotlin.name.FqName
 import java.io.File
 import java.nio.file.Files
 
-sealed class LeanBExpr {
+internal sealed class LeanBExpr {
     data class Const(val value: Boolean) : LeanBExpr()
     data class Var(val id: Int) : LeanBExpr()
     data class Not(val inner: LeanBExpr) : LeanBExpr()
@@ -41,7 +41,7 @@ sealed class LeanBExpr {
     }
 }
 
-sealed class LeanProg {
+internal sealed class LeanProg {
     data object Noop : LeanProg()
     data object EarlyReturn : LeanProg()
     data class AwaitNode(val nodeId: Int) : LeanProg()
@@ -57,7 +57,7 @@ sealed class LeanProg {
     }
 }
 
-sealed class LeanPrefetch {
+internal sealed class LeanPrefetch {
     data class Uncond(val nodeId: Int) : LeanPrefetch()
     data class Guarded(val cond: LeanBExpr, val nodeId: Int) : LeanPrefetch()
 
@@ -68,7 +68,7 @@ sealed class LeanPrefetch {
 }
 
 
-data class LeanGateProtocol(
+internal data class LeanGateProtocol(
     val gateId: Int,
     val openedOnBranch: Boolean,
     val releasedInFinally: Boolean
@@ -77,7 +77,7 @@ data class LeanGateProtocol(
         "{ gateId := $gateId, openedOnBranch := $openedOnBranch, releasedInFinally := $releasedInFinally }"
 }
 
-data class FunctionSnapshot(
+internal data class FunctionSnapshot(
     val fnName: String,
     val nodeIds: MutableMap<IrValueSymbol, Int>,
     val varIds: MutableMap<String, Int>,
@@ -90,7 +90,7 @@ data class FunctionSnapshot(
  * and invokes Lean 4 to machine-check functional equivalence.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-class CascadeIrVerifier(
+internal class CascadeIrVerifier(
     private val leanBinary: String?,
     private val leanProofDir: String?
 ) {
