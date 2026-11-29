@@ -714,7 +714,7 @@ class CascadeDemandHoister(
         demands: MutableList<DiscoveredDemand>,
         streamCollects: MutableList<DiscoveredStreamCollect>
     ) {
-        element.acceptChildrenVoid(object : IrVisitorVoid() {
+        element.accept(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
                 element.acceptChildrenVoid(this)
             }
@@ -774,7 +774,7 @@ class CascadeDemandHoister(
                 }
                 super.visitCall(expression)
             }
-        })
+        }, null)
     }
 
     private fun isLoopInvariantCondition(

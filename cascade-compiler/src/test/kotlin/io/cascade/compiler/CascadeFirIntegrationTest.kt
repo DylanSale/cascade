@@ -140,4 +140,52 @@ class CascadeFirIntegrationTest {
             "Expected BLOCKING_TO_LIST_IN_CASCADE error, got: ${result.errors}"
         )
     }
+
+    @Test
+    fun `calling @Cascade function from regular suspend fun outside cascade fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.fir
+
+            import io.cascade.runtime.Cascade
+
+            @Cascade
+            suspend fun computeAsync(): Int = 42
+
+            suspend fun regularSuspendCaller(): Int {
+                return computeAsync()
+            }
+            """.trimIndent()
+        )
+
+        assertFalse(result.isSuccess, "Expected compilation failure when calling @Cascade from regular suspend fun")
+        assertTrue(
+            result.errors.any { it.message.contains("@Cascade functions can only be invoked") },
+            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}"
+        )
+    }
+
+    @Test
+    fun `calling @Cascade function inside regular lambda outside cascade fails compilation`() {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.fir
+
+            import io.cascade.runtime.Cascade
+
+            @Cascade
+            fun transform(x: Int): Int = x * 2
+
+            fun regularLambdaCaller(): List<Int> {
+                return listOf(1, 2, 3).map { transform(it) }
+            }
+            """.trimIndent()
+        )
+
+        assertFalse(result.isSuccess, "Expected compilation failure when calling @Cascade inside regular lambda")
+        assertTrue(
+            result.errors.any { it.message.contains("@Cascade functions can only be invoked") },
+            "Expected CASCADE_CALL_OUTSIDE_CONTEXT error, got: ${result.errors}"
+        )
+    }
 }
