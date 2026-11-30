@@ -579,4 +579,79 @@ class CascadePureDagReviewFixesTest {
         assertTrue(json.contains("\"name\": \"FilterService.mapAll\""), json)
         assertTrue(json.contains("\"name\": \"FilterService.leaf\""), json)
     }
+
+    @Test
+    fun `13 - multi-argument cascadeLeaf prefetches captured lazy arguments in parallel`() = runBlocking {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.review
+
+            import com.mindphunk.cascade.runtime.Cascade
+            import com.mindphunk.cascade.runtime.cascade
+            import com.mindphunk.cascade.runtime.cascadeLeaf
+            import kotlinx.coroutines.delay
+
+            class ParallelLeafArgsService {
+                private fun slowA(): Int = cascadeLeaf {
+                    delay(80)
+                    10
+                }
+
+                private fun slowB(): Int = cascadeLeaf {
+                    delay(80)
+                    32
+                }
+
+                private fun combineLeaf(a: Int, b: Int): Int = cascadeLeaf {
+                    a + b
+                }
+
+                @Cascade
+                fun total(): Int = combineLeaf(slowA(), slowB())
+
+                suspend fun run(): Int = cascade { total() }
+            }
+            """.trimIndent(),
+            fileName = "ParallelLeafArgsService.kt",
+        )
+        assertTrue(result.isSuccess, "Expected compilation to succeed, errors: ${result.errors}")
+        val cls = result.loadClass("test.review.ParallelLeafArgsService")
+        val instance = cls.getDeclaredConstructor().newInstance()
+        var value: Any? = null
+        val elapsedMs = measureTimeMillis {
+            value = invokeSuspendMethod(instance, "run")
+        }
+        assertEquals(42, value)
+        assertTrue(elapsedMs < 140, "Two 80ms args passed to cascadeLeaf must prefetch in parallel, took ${elapsedMs}ms")
+    }
+
+    @Test
+    fun `14 - IR detects cross-file mutual recursion between @Cascade functions`() {
+        val result = CascadeCompilerTestHarness.compile(
+            fileName = "FileA.kt",
+            sourceCode = """
+                package test.review.cross
+
+                import com.mindphunk.cascade.runtime.Cascade
+
+                @Cascade
+                fun ping(n: Int): Int = if (n <= 0) 0 else pong(n - 1)
+            """.trimIndent(),
+            extraSources = mapOf(
+                "FileB.kt" to """
+                    package test.review.cross
+
+                    import com.mindphunk.cascade.runtime.Cascade
+
+                    @Cascade
+                    fun pong(n: Int): Int = ping(n - 1)
+                """.trimIndent(),
+            ),
+        )
+        assertFalse(result.isSuccess, "Cross-file mutual recursion must be rejected by IR cycle checker")
+        assertTrue(
+            result.errors.any { it.message.contains("Recursive or mutually recursive @Cascade calls") },
+            "Expected IR cycle detection error, got: ${result.errors}",
+        )
+    }
 }

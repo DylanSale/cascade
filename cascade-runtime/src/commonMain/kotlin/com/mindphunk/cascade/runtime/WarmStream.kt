@@ -596,6 +596,15 @@ internal class TakeWarmStream<T>(
 ) : WarmStream<T> {
 
     public override fun openCursor(context: GraphContext): StreamCursor<T> {
+        if (limit <= 0) {
+            return object : StreamCursor<T> {
+                override suspend fun skip(count: Int) {}
+
+                override suspend fun next(): CursorResult<T> = CursorResult.Done
+
+                override fun close() {}
+            }
+        }
         val upCursor = upstream.openCursor(context)
         return object : StreamCursor<T> {
             private var taken = 0

@@ -235,4 +235,164 @@ class CascadeRuntimeReviewFixesTest {
         assertEquals(listOf(10, 20, 30, 40, 50), mapped)
         assertTrue(elapsedMs < 150, "5x 50ms cascadeMapInternal items should prefetch in parallel, took ${elapsedMs}ms")
     }
+
+    @Test
+    fun `LazyValue prefetchWithTrace propagates parent location into child failure trace`() = runBlocking(Dispatchers.Default) {
+        val caught = runCatching {
+            cascadeWithContext { ctx ->
+                val child = ctx.node<Int>(
+                    key = 101,
+                    location = "childLeaf",
+                    prefetch = { emptyList() },
+                    compute = { throw IllegalStateException("child-boom") },
+                )
+                val parent = ctx.node(
+                    key = 102,
+                    location = "parentNode",
+                    prefetch = { listOf(child) },
+                    compute = { child.await() + 1 },
+                )
+                parent.await()
+            }
+        }.exceptionOrNull()
+
+        assertTrue(caught is CascadeExecutionException, "Expected CascadeExecutionException, got: $caught")
+        val formatted = (caught as CascadeExecutionException).cascadeTrace.format()
+        assertTrue(
+            formatted.contains("parentNode -> childLeaf"),
+            "Expected parent -> child trace propagation, got: $formatted",
+        )
+    }
+
+    @Test
+    fun `tapWith resultStream skip advances reported metric index`() = runBlocking(Dispatchers.Default) {
+        val reportedIndices = mutableListOf<Int>()
+        val items = cascadeWithContext { ctx ->
+            val dep = ctx.lazyValue(key = 110, location = "dep") { "ok" }
+            val source = warmStream { emit ->
+                for (i in 0 until 6) emit("item-$i")
+            }
+            val (resultStream, tapStream) = source.tapWith(dep) { _, index, _, _ -> index }
+            coroutineScope {
+                val tapJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    tapStream.collect { reportedIndices.add(it) }
+                }
+                val collected = mutableListOf<String>()
+                resultStream.skip(3).collect { collected.add(it) }
+                tapJob.join()
+                collected
+            }
+        }
+        assertEquals(listOf("item-3", "item-4", "item-5"), items)
+        assertEquals(listOf(3, 4, 5), reportedIndices, "resultStream.skip(3) must advance tapWith metric index to 3, 4, 5")
+    }
+
+    @Test
+    fun `BatchGroupScheduler requestAll with empty keys returns emptyMap without invoking batchFn`() = runBlocking(Dispatchers.Default) {
+        val batchCalls = AtomicInteger(0)
+        val result = cascadeWithContext { ctx ->
+            val queue = ctx.batchQueue<Int, String>(
+                groupName = "empty-keys-batch",
+                windowMs = 500L,
+            ) { keys ->
+                batchCalls.incrementAndGet()
+                keys.associateWith { "v-$it" }
+            }
+            queue.requestAll(emptyList())
+        }
+        assertEquals(emptyMap<Int, String>(), result)
+        assertEquals(0, batchCalls.get(), "requestAll(emptyList()) must not invoke batchFn")
+    }
+
+    @Test
+    fun `cascadeGraphInternal seals memoized WarmStreamBlueprints so producer starts`() = runBlocking(Dispatchers.Default) {
+        val items = cascadeGraphInternal { ctx ->
+            val bp = ctx.memoizeStream(key = 120, location = "sealed-bp") {
+                warmStream { emit ->
+                    emit("a")
+                    emit("b")
+                }
+            }
+            val ticket = bp.registerConsumer()
+            ctx.node(
+                key = 121,
+                location = "drain-bp",
+                prefetch = { emptyList() },
+                compute = {
+                    val out = mutableListOf<String>()
+                    val cursor = ticket.openCursor(ctx)
+                    try {
+                        while (true) {
+                            val res = cursor.next()
+                            if (res.isDone) break
+                            out.add(res.value)
+                        }
+                    } finally {
+                        cursor.close()
+                    }
+                    out
+                },
+            )
+        }
+        assertEquals(listOf("a", "b"), items)
+    }
+
+    @Test
+    fun `WarmStream take(0) returns empty list without opening upstream blueprint`() = runBlocking(Dispatchers.Default) {
+        val factoryCalls = AtomicInteger(0)
+        val result = cascadeWithContext { ctx ->
+            val bp = ctx.memoizeStream(key = 130, location = "take-zero-bp") {
+                factoryCalls.incrementAndGet()
+                warmStream { emit -> emit(1) }
+            }
+            val out = bp.take(0).collectToList()
+            ctx.sealBlueprints()
+            out
+        }
+        assertEquals(emptyList<Int>(), result)
+        assertEquals(0, factoryCalls.get(), "take(0) must not open upstream blueprint or start producer")
+    }
+
+    @Test
+    fun `MemoSlot caches non-cancellation exception so second caller does not re-execute`() = runBlocking(Dispatchers.Default) {
+        val executions = AtomicInteger(0)
+        cascadeWithContext { ctx ->
+            val key = MemoizeKey("failFn", listOf(42))
+            val firstErr = runCatching {
+                val slot1 = ctx.acquireMemoSlot(key)
+                assertTrue(slot1.isOwner)
+                executions.incrementAndGet()
+                val ex = IllegalStateException("permanent-boom")
+                ctx.failMemoSlot(slot1, ex)
+                throw ex
+            }.exceptionOrNull()
+            assertTrue(firstErr is IllegalStateException)
+
+            val secondErr = runCatching {
+                val slot2 = ctx.acquireMemoSlot(key)
+                assertTrue(!slot2.isOwner, "Failed non-cancellation MemoSlot must stay cached")
+                slot2.awaitValue()
+            }.exceptionOrNull()
+            assertTrue(secondErr is IllegalStateException)
+        }
+        assertEquals(1, executions.get(), "Non-cancellation failure must be cached within the request")
+    }
+
+    @Test
+    fun `CascadeProfiler distinguishes totalMemoHits from totalMemoMisses`() = runBlocking(Dispatchers.Default) {
+        val profiled = cascadeProfiledWithContext { ctx ->
+            val key = MemoizeKey("fxRate", listOf("AUD"))
+            val s1 = ctx.acquireMemoSlot(key)
+            assertTrue(s1.isOwner)
+            ctx.completeMemoSlot(s1, 1.55)
+            // 2 cache hits after 1 miss
+            val s2 = ctx.acquireMemoSlot(key)
+            val s3 = ctx.acquireMemoSlot(key)
+            assertEquals(1.55, s2.awaitValue())
+            assertEquals(1.55, s3.awaitValue())
+            1.55
+        }
+        assertEquals(1, profiled.profile.totalMemoMisses, "Expected exactly 1 memo miss")
+        assertEquals(2, profiled.profile.totalMemoHits, "Expected exactly 2 memo hits")
+    }
 }
