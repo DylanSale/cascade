@@ -62,6 +62,25 @@ class CascadeMultiplatformTest {
     }
 
     @Test
+    fun randomAccessStreamWithTakeCoalescesBatchAcrossPlatforms() = runTest {
+        var batchCalls = 0
+        var lastBatchSize = 0
+        val loader = BatchLoader<Int, String>(groupName = "kmpCatalog", windowMs = 60_000L) { indices ->
+            batchCalls++
+            lastBatchSize = indices.size
+            indices.associateWith { "pet-$it" }
+        }
+        val page = cascadeWithContext {
+            randomAccessStream(size = 10_000) { idx ->
+                loader.load(idx)
+            }.skip(9_990).take(5).collectToList()
+        }
+        assertEquals(listOf("pet-9990", "pet-9991", "pet-9992", "pet-9993", "pet-9994"), page)
+        assertEquals(1, batchCalls, "randomAccessStream.skip().take() must coalesce all 5 fetches into 1 quiescent batch")
+        assertEquals(5, lastBatchSize)
+    }
+
+    @Test
     fun deterministicQuiescentBatchingAndSingleKeyBatchLoaderWorkAcrossPlatforms() = runTest {
         var batchCalls = 0
         var lastBatchSize = 0

@@ -30,6 +30,7 @@ class PetShopBackends(
     private val simulatedRpcDelayMs: Long = 10L,
 ) {
     val catalogFetchCount = AtomicInteger(0)
+    val catalogBatchRpcCount = AtomicInteger(0)
     val userPrefRpcCount = AtomicInteger(0)
     val exchangeRateRpcCount = AtomicInteger(0)
     val shelterBatchRpcCount = AtomicInteger(0)
@@ -94,21 +95,30 @@ class PetShopBackends(
         }
     }
 
-    suspend fun fetchCatalogEntry(index: Int): PetSummary {
-        catalogFetchCount.incrementAndGet()
-        val species = speciesList[index % speciesList.size]
-        val breeds = breedsBySpecies.getValue(species)
-        val breed = breeds[index % breeds.size]
-        return PetSummary(
-            petId = "pet-$index",
-            name = "${species.take(3)}-$index",
-            species = species,
-            breed = breed,
-            basePriceCents = 15_000L + (index % 5) * 5_000L,
-            shelterId = "shelter-${index % 4}",
-            vetRecordId = "vet-$index",
-        )
+    val catalogLoader: BatchLoader<Int, PetSummary> = BatchLoader(
+        groupName = "petshop.catalog",
+        windowMs = 60_000L,
+    ) { indices ->
+        catalogBatchRpcCount.incrementAndGet()
+        delay(simulatedRpcDelayMs)
+        indices.associateWith { index ->
+            catalogFetchCount.incrementAndGet()
+            val species = speciesList[index % speciesList.size]
+            val breeds = breedsBySpecies.getValue(species)
+            val breed = breeds[index % breeds.size]
+            PetSummary(
+                petId = "pet-$index",
+                name = "${species.take(3)}-$index",
+                species = species,
+                breed = breed,
+                basePriceCents = 15_000L + (index % 5) * 5_000L,
+                shelterId = "shelter-${index % 4}",
+                vetRecordId = "vet-$index",
+            )
+        }
     }
+
+    suspend fun fetchCatalogEntry(index: Int): PetSummary = catalogLoader.load(index)
 
     suspend fun fetchUserPreferences(userId: String): UserPreferences {
         userPrefRpcCount.incrementAndGet()

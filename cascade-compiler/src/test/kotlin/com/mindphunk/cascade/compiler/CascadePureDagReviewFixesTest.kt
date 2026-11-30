@@ -654,4 +654,54 @@ class CascadePureDagReviewFixesTest {
             "Expected IR cycle detection error, got: ${result.errors}",
         )
     }
+
+    @Test
+    fun `15 - pure @Cascade DAG with randomAccessStream skip-take coalesces catalog entries into 1 batch`() = runBlocking {
+        val result = CascadeCompilerTestHarness.compile(
+            fileName = "BatchedCatalogStreamService.kt",
+            sourceCode = """
+                package test.review
+
+                import com.mindphunk.cascade.runtime.BatchLoader
+                import com.mindphunk.cascade.runtime.Cascade
+                import com.mindphunk.cascade.runtime.WarmStream
+                import com.mindphunk.cascade.runtime.cascade
+                import com.mindphunk.cascade.runtime.cascadeLeaf
+                import com.mindphunk.cascade.runtime.collectToList
+                import com.mindphunk.cascade.runtime.randomAccessStream
+                import java.util.concurrent.atomic.AtomicInteger
+
+                class BatchedCatalogStreamService(
+                    val batchCalls: AtomicInteger = AtomicInteger(0),
+                ) {
+                    private val loader = BatchLoader<Int, String>(groupName = "compilerCatalog", windowMs = 60_000L) { ids ->
+                        batchCalls.incrementAndGet()
+                        ids.associateWith { "entry-${'$'}it" }
+                    }
+
+                    private fun openPage(offset: Int, limit: Int): WarmStream<String> = cascadeLeaf {
+                        randomAccessStream(size = 500) { idx ->
+                            loader.load(idx)
+                        }.skip(offset).take(limit)
+                    }
+
+                    private fun drain(s: WarmStream<String>): List<String> = cascadeLeaf {
+                        s.collectToList()
+                    }
+
+                    @Cascade
+                    fun fetchPage(offset: Int, limit: Int): List<String> = drain(openPage(offset, limit))
+
+                    suspend fun run(): List<String> = cascade { fetchPage(490, 4) }
+                }
+            """.trimIndent(),
+        )
+        assertTrue(result.isSuccess, "Expected compilation to succeed, errors: ${result.errors}")
+        val cls = result.loadClass("test.review.BatchedCatalogStreamService")
+        val instance = cls.getDeclaredConstructor().newInstance()
+        val page = invokeSuspendMethod(instance, "run")
+        val batches = (cls.getMethod("getBatchCalls").invoke(instance) as AtomicInteger).get()
+        assertEquals(listOf("entry-490", "entry-491", "entry-492", "entry-493"), page)
+        assertEquals(1, batches, "Pure @Cascade randomAccessStream.skip().take() must coalesce into 1 batch RPC")
+    }
 }

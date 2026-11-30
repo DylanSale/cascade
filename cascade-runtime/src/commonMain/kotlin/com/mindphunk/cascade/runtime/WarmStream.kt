@@ -283,7 +283,20 @@ public class GatedEvictingLog<T> {
                 waiter = CompletableDeferred()
                 waiters.add(waiter)
             }
-            waiter.await()
+            val ctx = kotlinx.coroutines.currentCoroutineContext()
+            val coordinator = (ctx[CascadeContextElement]?.graphContext as? DefaultGraphContext)?.roundCoordinator
+            if (coordinator != null && isCurrentCoroutineTracked(ctx)) {
+                val token = RoundWaitToken(coordinator, isTracked = true)
+                coordinator.decrementActiveOnly()
+                coordinator.checkQuiescence()
+                try {
+                    waiter.await()
+                } finally {
+                    token.ensureResumed()
+                }
+            } else {
+                waiter.await()
+            }
         }
     }
 
@@ -470,33 +483,114 @@ internal class ProducerWarmStream<T>(
 public fun <T> warmStream(producer: suspend (emit: suspend (T) -> Unit) -> Unit): WarmStream<T> = ProducerWarmStream(producer)
 
 /**
- * Random-access stream supporting true O(1) index skipping.
+ * Random-access stream supporting true O(1) index skipping and bounded lookahead prefetching
+ * when constrained by [take] (coalescing all fetched indices into a single quiescent batch round).
  */
 @InternalCascadeApi
-public class RandomAccessSource<T>(
+public class RandomAccessSource<T> internal constructor(
     private val size: Int,
+    private val startIndex: Int,
+    private val endIndex: Int,
+    private val prefetchBounded: Boolean,
     private val fetch: suspend (Int) -> T,
 ) : WarmStream<T> {
 
+    public constructor(
+        size: Int,
+        fetch: suspend (Int) -> T,
+    ) : this(
+        size = size,
+        startIndex = 0,
+        endIndex = size,
+        prefetchBounded = false,
+        fetch = fetch,
+    )
+
+    override fun skip(count: Int): WarmStream<T> {
+        if (count <= 0) return this
+        val clampedEnd = endIndex.coerceIn(0, size)
+        val newStart = (startIndex + count).coerceAtMost(clampedEnd)
+        return RandomAccessSource(
+            size = size,
+            fetch = fetch,
+            startIndex = newStart,
+            endIndex = clampedEnd,
+            prefetchBounded = prefetchBounded,
+        )
+    }
+
+    override fun take(count: Int): WarmStream<T> {
+        if (count <= 0) return TakeWarmStream(this, 0)
+        val clampedStart = startIndex.coerceIn(0, size)
+        val clampedEnd = endIndex.coerceIn(clampedStart, size)
+        val newEnd = (clampedStart + count).coerceAtMost(clampedEnd)
+        return RandomAccessSource(
+            size = size,
+            fetch = fetch,
+            startIndex = clampedStart,
+            endIndex = newEnd,
+            prefetchBounded = true,
+        )
+    }
+
     override fun openCursor(context: GraphContext): StreamCursor<T> = object : StreamCursor<T> {
-        private var index = 0
+        private val boundEnd = endIndex.coerceIn(0, size)
+        private var index = startIndex.coerceIn(0, boundEnd)
         private var closed = false
+        private var prefetchedNodes: List<LazyValue<T>>? = null
+        private var prefetchedDeferreds: List<kotlinx.coroutines.Deferred<T>>? = null
+        private var prefetchBaseIndex = index
 
         override suspend fun skip(count: Int) {
             if (count > 0 && !closed) {
-                index = (index + count).coerceAtMost(size)
+                index = (index + count).coerceAtMost(boundEnd)
             }
         }
 
         override suspend fun next(): CursorResult<T> {
-            if (closed || index >= size) return CursorResult.Done
+            if (closed || index >= boundEnd) return CursorResult.Done
+            if (prefetchBounded) {
+                var nodes = prefetchedNodes
+                if (nodes == null) {
+                    prefetchBaseIndex = index
+                    val count = boundEnd - index
+                    val created = ArrayList<LazyValue<T>>(count)
+                    val deferreds = ArrayList<kotlinx.coroutines.Deferred<T>>(count)
+                    for (idx in index until boundEnd) {
+                        val lv = LazyValueImpl(
+                            context = context,
+                            location = "randomAccess[$idx]",
+                            onReserveTickets = { emptyList() },
+                            prefetchDeps = { emptyList() },
+                            compute = { fetch(idx) },
+                        )
+                        created.add(lv)
+                        deferreds.add(lv.prefetch(context))
+                    }
+                    prefetchedNodes = created
+                    prefetchedDeferreds = deferreds
+                    nodes = created
+                }
+                val pos = index - prefetchBaseIndex
+                index++
+                return CursorResult.Item(nodes[pos].await())
+            }
             val item = fetch(index)
             index++
             return CursorResult.Item(item)
         }
 
         override fun close() {
-            closed = true
+            if (!closed) {
+                closed = true
+                val deferreds = prefetchedDeferreds
+                if (deferreds != null) {
+                    val startCancel = (index - prefetchBaseIndex).coerceIn(0, deferreds.size)
+                    for (i in startCancel until deferreds.size) {
+                        deferreds[i].cancel()
+                    }
+                }
+            }
         }
     }
 }

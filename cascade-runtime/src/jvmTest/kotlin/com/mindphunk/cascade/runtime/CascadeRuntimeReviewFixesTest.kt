@@ -395,4 +395,52 @@ class CascadeRuntimeReviewFixesTest {
         assertEquals(1, profiled.profile.totalMemoMisses, "Expected exactly 1 memo miss")
         assertEquals(2, profiled.profile.totalMemoHits, "Expected exactly 2 memo hits")
     }
+
+    @Test
+    fun `randomAccessStream skip and take prefetches bounded window in parallel and coalesces into 1 quiescent batch`() = runBlocking(Dispatchers.Default) {
+        val batchCalls = AtomicInteger(0)
+        val fetchedIndices = mutableListOf<Int>()
+        val loader = BatchLoader<Int, String>(groupName = "jvmCatalogBatch", windowMs = 60_000L) { indices ->
+            batchCalls.incrementAndGet()
+            synchronized(fetchedIndices) { fetchedIndices.addAll(indices) }
+            delay(50)
+            indices.associateWith { "item-$it" }
+        }
+
+        lateinit var page: List<String>
+        val elapsedMs = measureTimeMillis {
+            page = cascadeWithContext {
+                randomAccessStream(size = 1_000) { idx ->
+                    loader.load(idx)
+                }.skip(200).take(6).collectToList()
+            }
+        }
+        assertEquals((200 until 206).map { "item-$it" }, page)
+        assertEquals(1, batchCalls.get(), "All 6 entries in bounded take(6) window must coalesce into 1 quiescent batch")
+        assertEquals((200 until 206).toList(), fetchedIndices.sorted())
+        assertTrue(elapsedMs < 200, "Quiescent batch should flush in ~50ms rather than 6x50ms or 60s window, took ${elapsedMs}ms")
+    }
+
+    @Test
+    fun `randomAccessStream take beyond size and chained skip-take-skip handle boundaries cleanly`() = runBlocking(Dispatchers.Default) {
+        val fetched = AtomicInteger(0)
+        val page1 = cascadeWithContext {
+            randomAccessStream(size = 10) { idx ->
+                fetched.incrementAndGet()
+                idx * 10
+            }.skip(7).take(10).collectToList()
+        }
+        assertEquals(listOf(70, 80, 90), page1)
+        assertEquals(3, fetched.get(), "take(10) past size=10 must only fetch remaining 3 items")
+
+        fetched.set(0)
+        val page2 = cascadeWithContext {
+            randomAccessStream(size = 20) { idx ->
+                fetched.incrementAndGet()
+                idx
+            }.skip(5).take(6).skip(2).take(2).collectToList()
+        }
+        assertEquals(listOf(7, 8), page2)
+        assertEquals(2, fetched.get(), "Chained skip(5).take(6).skip(2).take(2) must fuse to exact range [7, 9)")
+    }
 }

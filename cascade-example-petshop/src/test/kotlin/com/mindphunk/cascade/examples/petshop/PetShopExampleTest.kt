@@ -61,6 +61,7 @@ class PetShopExampleTest {
 
         // Verify Cascade pure DAG optimizations directly via backend RPC counters
         assertEquals(5, backends.catalogFetchCount.get(), "O(1) skip(9990).take(5) must only fetch 5 catalog entries")
+        assertEquals(1, backends.catalogBatchRpcCount.get(), "Bounded take(5) on randomAccessStream must coalesce all 5 catalog entries into 1 quiescent batch")
         assertEquals(1, backends.userPrefRpcCount.get(), "User preferences fetched once")
         assertEquals(1, backends.exchangeRateRpcCount.get(), "@Memoize FX rate fetched once")
         assertEquals(1, backends.shelterBatchRpcCount.get(), "All shelter lookups must coalesce into 1 quiescent batch")
@@ -70,7 +71,7 @@ class PetShopExampleTest {
 
         // Verify CascadeProfiler captured auto-inferred locations, critical path, and valid Perfetto JSON
         assertTrue(report.criticalPathSpanIds.isNotEmpty())
-        assertEquals(2, report.totalBatchRounds, "Expected 2 quiescent batch rounds (shelters + inventory)")
+        assertEquals(3, report.totalBatchRounds, "Expected 3 quiescent batch rounds (catalog + shelters + inventory)")
         assertTrue(report.toPerfettoJson().contains("\"Cascade DAG Nodes\""))
     }
 
@@ -101,11 +102,12 @@ class PetShopExampleTest {
         assertTrue(telemetryEvents.all { it.data.contains("\"region\":\"ap-southeast-2\"") })
 
         assertEquals(4, backends.catalogFetchCount.get())
+        assertEquals(1, backends.catalogBatchRpcCount.get(), "All 4 catalog lookups must coalesce into 1 quiescent batch")
         assertEquals(1, backends.shelterBatchRpcCount.get())
         assertEquals(1, backends.inventoryBatchRpcCount.get())
         assertEquals(1, backends.vetBatchRpcCount.get(), "All 4 vet lookups must coalesce into 1 quiescent batch")
         assertEquals(1, backends.telemetryConfigRpcCount.get(), "tapWithLazy telemetryRegion runs once when tapped")
-        assertEquals(3, report.totalBatchRounds, "Expected 3 quiescent batch rounds (shelters + inventory + vet)")
+        assertEquals(4, report.totalBatchRounds, "Expected 4 quiescent batch rounds (catalog + shelters + inventory + vet)")
     }
 
     @Test
