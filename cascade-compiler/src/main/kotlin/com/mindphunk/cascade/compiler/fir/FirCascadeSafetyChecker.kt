@@ -16,6 +16,7 @@
 
 package com.mindphunk.cascade.compiler.fir
 
+import org.jetbrains.kotlin.descriptors.Visibilities
 import org.jetbrains.kotlin.diagnostics.DiagnosticReporter
 import org.jetbrains.kotlin.diagnostics.reportOn
 import org.jetbrains.kotlin.fir.FirElement
@@ -33,6 +34,7 @@ import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
 import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
+import org.jetbrains.kotlin.fir.declarations.utils.visibility
 import org.jetbrains.kotlin.fir.expressions.FirBlock
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
 import org.jetbrains.kotlin.fir.expressions.FirDoWhileLoop
@@ -134,13 +136,25 @@ internal object FirCascadeSafetyChecker {
         }
     }
 
+    @OptIn(org.jetbrains.kotlin.fir.symbols.SymbolInternals::class)
     object CallChecker : FirFunctionCallChecker(MppCheckerKind.Common) {
         context(context: CheckerContext, reporter: DiagnosticReporter)
         override fun check(expression: FirFunctionCall) {
-            if (!isInsideCascadeContext(context)) return
-
             val callableId = expression.calleeReference.toResolvedCallableSymbol()?.callableId ?: return
             val fqName = callableId.asSingleFqName().asString()
+
+            if (fqName == CASCADE_LEAF_FQ_NAME.asString()) {
+                val nearestFn = context.containingDeclarations.lastOrNull()
+                val enclosingNamed = (nearestFn as? org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol)?.fir
+                val isTopLevelExpressionBody = enclosingNamed != null && enclosingNamed.cascadeLeafBodyCall() === expression
+                if (!isTopLevelExpressionBody) {
+                    reporter.reportOn(expression.source, CascadeDiagnostics.CASCADE_LEAF_MUST_BE_EXPRESSION_BODY)
+                }
+                return
+            }
+
+            if (!isInsideCascadeContext(context)) return
+
             when (fqName) {
                 "kotlinx.coroutines.withTimeout" -> {
                     reporter.reportOn(expression.source, CascadeDiagnostics.RAW_WITH_TIMEOUT_IN_CASCADE)
@@ -158,6 +172,13 @@ internal object FirCascadeSafetyChecker {
         override fun check(declaration: FirNamedFunction) {
             val hasCascade = declaration.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)
             val hasBatchGroup = declaration.hasAnnotation(BATCH_GROUP_ANNOTATION_CLASS_ID, context.session)
+
+            if (declaration.isCascadeLeafFunction() && !hasCascade) {
+                val vis = declaration.visibility
+                if (vis == Visibilities.Public || vis == Visibilities.Protected) {
+                    reporter.reportOn(declaration.source, CascadeDiagnostics.PUBLIC_CASCADE_LEAF_REQUIRES_ANNOTATION)
+                }
+            }
 
             if (hasBatchGroup) {
                 val singleListParam = declaration.valueParameters.size == 1 &&

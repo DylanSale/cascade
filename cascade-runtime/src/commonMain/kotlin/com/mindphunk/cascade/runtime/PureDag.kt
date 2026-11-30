@@ -49,6 +49,95 @@ public class PureLazyValue<out T>(
 }
 
 /**
+ * Struct-of-lazies carrier implementing [LazyValue] for `Pair`, `Triple`, and `data class`
+ * values constructed inside pure non-suspending `@Cascade` functions.
+ *
+ * - Projecting an individual field via [field] (or [projectLazyField]) returns that field's
+ *   [LazyValue] directly without ever prefetching or evaluating sibling fields.
+ * - Materializing the whole struct via [await] or [prefetch] (e.g., when returning from
+ *   [cascadeGraph] or passing to a non-`@Cascade` function) prefetches all fields in parallel
+ *   and constructs the concrete Kotlin instance once.
+ */
+@InternalCascadeApi
+public class LazyProduct<out T>(
+    private val context: GraphContext,
+    private val key: Int,
+    private val location: String,
+    private val fields: Array<LazyValue<*>>,
+    private val materialize: suspend (Array<LazyValue<*>>) -> T,
+) : LazyValue<T> {
+    private val lock = CascadeLock()
+    private var materializedNode: LazyValue<T>? = null
+
+    private fun ensureMaterialized(): LazyValue<T> = withLock(lock) {
+        materializedNode ?: context.node(
+            key = key,
+            location = location,
+            prefetch = { fields.toList() },
+            compute = { materialize(fields) },
+        ).also { materializedNode = it }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    public fun <F> field(index: Int): LazyValue<F> = fields[index] as LazyValue<F>
+
+    @InternalCascadeApi
+    override fun prefetch(context: GraphContext): Deferred<T> = ensureMaterialized().prefetch(context)
+
+    @InternalCascadeApi
+    override fun reserveGate(context: GraphContext): ValueGate<T> = ensureMaterialized().reserveGate(context)
+
+    override suspend fun await(): T = ensureMaterialized().await()
+}
+
+/**
+ * Creates a [LazyProduct] carrier for `Pair`, `Triple`, or `data class` constructors lowered by
+ * the Cascade K2 compiler plugin.
+ */
+@InternalCascadeApi
+public fun <T> lazyProduct(
+    context: GraphContext,
+    key: Int,
+    location: String,
+    fields: Array<LazyValue<*>>,
+    materialize: suspend (Array<LazyValue<*>>) -> T,
+): LazyValue<T> = LazyProduct(
+    context = context,
+    key = key,
+    location = location,
+    fields = fields,
+    materialize = materialize,
+)
+
+/**
+ * Projects a single field at [fieldIndex] from a [LazyValue] representing a `Pair`, `Triple`,
+ * or `data class`:
+ * - If [source] is a [LazyProduct], returns the individual field's [LazyValue] directly so
+ *   sibling fields are never prefetched or evaluated.
+ * - Otherwise (e.g., an opaque [LazyValue] from `cascadeLeaf` or [PureLazyValue]), falls back
+ *   to extracting the field lazily via [fallbackExtract].
+ */
+@InternalCascadeApi
+public fun <S, F> projectLazyField(
+    source: LazyValue<S>,
+    fieldIndex: Int,
+    context: GraphContext,
+    key: Int,
+    location: String,
+    fallbackExtract: (S) -> F,
+): LazyValue<F> {
+    if (source is LazyProduct<*>) {
+        return source.field(fieldIndex)
+    }
+    return context.node(
+        key = key,
+        location = location,
+        prefetch = { listOf(source) },
+        compute = { fallbackExtract(source.await()) },
+    )
+}
+
+/**
  * Wraps an already-computed value in a zero-overhead [LazyValue].
  * Primarily emitted by the Cascade K2 compiler plugin for non-suspending `@Cascade` functions.
  */
@@ -56,18 +145,21 @@ public class PureLazyValue<out T>(
 public fun <T> pureLazyValue(value: T): LazyValue<T> = PureLazyValue(value)
 
 /**
- * Leaf I/O bridge inside a non-suspending `@Cascade` function.
+ * Leaf I/O bridge defining an async leaf function via expression-body syntax:
+ * `fun loadUser(id: String): User = cascadeLeaf { userApi.fetch(id) }`.
  *
- * The Cascade K2 compiler plugin lowers `cascadeLeaf(location) { suspendBody }` into a lazy
- * `GraphContext.node(...)` that only executes [block] when pulled from [cascadeGraph], while
- * automatically prefetching any upstream `@Cascade` values captured inside [block].
+ * - Must be used strictly as the top-level expression body of a non-suspending function.
+ * - When [location] is omitted, the Cascade K2 compiler plugin automatically populates it
+ *   with the enclosing function's name for stack traces and Perfetto profiling.
+ * - Public leaf functions must also be annotated with `@Cascade`; private/internal leaf
+ *   functions are implicitly treated as `@Cascade`.
  */
 @Cascade
 public fun <T> cascadeLeaf(
-    @Suppress("UNUSED_PARAMETER") location: String = "cascadeLeaf",
+    @Suppress("UNUSED_PARAMETER") location: String = "",
     @Suppress("UNUSED_PARAMETER") block: suspend () -> T,
 ): T = error(
-    "cascadeLeaf() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascadeGraph { ... } block.",
+    "cascadeLeaf() must be compiled with the Cascade K2 compiler plugin as a function expression body.",
 )
 
 /**

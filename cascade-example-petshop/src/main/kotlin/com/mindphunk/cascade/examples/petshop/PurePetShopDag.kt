@@ -22,44 +22,50 @@ import com.mindphunk.cascade.runtime.cascadeGraphProfiled
 import com.mindphunk.cascade.runtime.cascadeLeaf
 
 /**
- * Prototype non-suspending Pet Shop hydration DAG showcasing zero `suspend`, zero `cascadeValue`,
- * and zero `.await()` in graph wiring code.
+ * Multi-output result showing QFlow-style per-field dead-branch pruning:
+ * if a caller only reads [card], [vetAuditSummary] is never fetched or evaluated.
+ */
+data class PetHydrationOutputs(
+    val card: HydratedPetCard,
+    val vetAuditSummary: String,
+)
+
+/**
+ * Prototype non-suspending Pet Shop hydration DAG showcasing:
+ * - Zero `suspend`, zero `cascadeValue`, and zero `.await()` in graph wiring code.
+ * - Implicit `@Cascade` on `private fun ... = cascadeLeaf { ... }` with auto-inferred Perfetto locations.
+ * - Per-field lazy `data class` projection (`PetHydrationOutputs`).
  */
 class PurePetShopDag(
     private val backends: PetShopBackends,
 ) {
-    @Cascade
-    fun loadUserPrefs(userId: String): UserPreferences = cascadeLeaf("pure.userPrefs") {
+    private fun loadUserPrefs(userId: String): UserPreferences = cascadeLeaf {
         backends.fetchUserPreferences(userId)
     }
 
-    @Cascade
-    fun loadFxRate(currency: String): Double = cascadeLeaf("pure.fxRate") {
+    private fun loadFxRate(currency: String): Double = cascadeLeaf {
         backends.fetchExchangeRate(currency)
     }
 
-    @Cascade
-    fun loadShelter(shelterId: String): ShelterInfo = cascadeLeaf("pure.shelter") {
+    private fun loadShelter(shelterId: String): ShelterInfo = cascadeLeaf {
         backends.shelterLoader.load(shelterId)
     }
 
-    @Cascade
-    fun loadInventory(petId: String): InventoryStatus = cascadeLeaf("pure.inventory") {
+    private fun loadInventory(petId: String): InventoryStatus = cascadeLeaf {
         backends.inventoryLoader.load(petId)
     }
 
-    @Cascade
-    fun loadVetRecord(vetRecordId: String): VetRecord = cascadeLeaf("pure.vet") {
+    private fun loadVetRecord(vetRecordId: String): VetRecord = cascadeLeaf {
         backends.vetLoader.load(vetRecordId)
     }
 
     @Cascade
-    fun hydrateSinglePet(
+    fun hydrateWithOutputs(
         summary: PetSummary,
         userId: String,
         currency: String,
         includeVetHistory: Boolean,
-    ): HydratedPetCard {
+    ): PetHydrationOutputs {
         val prefs = loadUserPrefs(userId)
         val rate = loadFxRate(currency)
         val shelter = loadShelter(summary.shelterId)
@@ -72,7 +78,7 @@ class PurePetShopDag(
         }
         val discounted = summary.basePriceCents * (100 - prefs.loyaltyDiscountPct) / 100
         val price = "%.2f".format((discounted / 100.0) * rate)
-        return HydratedPetCard(
+        val card = HydratedPetCard(
             petId = summary.petId,
             name = summary.name,
             species = summary.species,
@@ -84,7 +90,17 @@ class PurePetShopDag(
             isFavoriteMatch = summary.species.equals(prefs.favoriteSpecies, ignoreCase = true),
             vetSummary = vetSummary,
         )
+        val audit = loadVetRecord(summary.vetRecordId).lastCheckupDate
+        return PetHydrationOutputs(card = card, vetAuditSummary = audit)
     }
+
+    @Cascade
+    fun hydrateSinglePet(
+        summary: PetSummary,
+        userId: String,
+        currency: String,
+        includeVetHistory: Boolean,
+    ): HydratedPetCard = hydrateWithOutputs(summary, userId, currency, includeVetHistory).card
 
     suspend fun runHydration(
         summary: PetSummary,

@@ -54,6 +54,12 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val CASCADE_CALLABLE_REFERENCE_UNSUPPORTED by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT,
     )
+    val CASCADE_LEAF_MUST_BE_EXPRESSION_BODY by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
+    val PUBLIC_CASCADE_LEAF_REQUIRES_ANNOTATION by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
 
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
@@ -99,6 +105,14 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         map.put(
             CascadeDiagnostics.CASCADE_CALLABLE_REFERENCE_UNSUPPORTED,
             "Callable references (::fn) to @Cascade functions are not supported; invoke the @Cascade function directly inside a Cascade context.",
+        )
+        map.put(
+            CascadeDiagnostics.CASCADE_LEAF_MUST_BE_EXPRESSION_BODY,
+            "cascadeLeaf { ... } can only be used as the single top-level expression body of a non-suspending function (e.g., 'fun load(): T = cascadeLeaf { ... }').",
+        )
+        map.put(
+            CascadeDiagnostics.PUBLIC_CASCADE_LEAF_REQUIRES_ANNOTATION,
+            "Public or protected functions defined with '= cascadeLeaf { ... }' must be explicitly annotated with @Cascade.",
         )
     }
 }
