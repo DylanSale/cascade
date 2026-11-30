@@ -386,6 +386,54 @@ class CascadePureDagReviewFixesTest {
     }
 
     @Test
+    fun `7d - multi-statement if branch projecting Pair field does not evaluate sibling`() = runBlocking {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+            package test.review
+
+            import com.mindphunk.cascade.runtime.Cascade
+            import com.mindphunk.cascade.runtime.cascade
+            import com.mindphunk.cascade.runtime.cascadeLeaf
+            import java.util.concurrent.atomic.AtomicInteger
+
+            class MultiStmtBranchProjectionService(
+                val firstCalls: AtomicInteger = AtomicInteger(0),
+            ) {
+                private fun loadFirst(): String = cascadeLeaf {
+                    firstCalls.incrementAndGet()
+                    "unused-first"
+                }
+
+                private fun loadSecond(): String = cascadeLeaf { "used-second" }
+
+                @Cascade
+                fun buildPair(): Pair<String, String> = loadFirst() to loadSecond()
+
+                @Cascade
+                fun pickInMultiStmtBranch(flag: Boolean): String {
+                    val p = buildPair()
+                    return if (flag) {
+                        val prefix = "multi:"
+                        "${'$'}prefix${'$'}{p.second}"
+                    } else {
+                        "none"
+                    }
+                }
+
+                suspend fun run(): String = cascade { pickInMultiStmtBranch(true) }
+            }
+            """.trimIndent(),
+            fileName = "MultiStmtBranchProjectionService.kt",
+        )
+        assertTrue(result.isSuccess, "Expected compilation to succeed, errors: ${result.errors}")
+        val cls = result.loadClass("test.review.MultiStmtBranchProjectionService")
+        val instance = cls.getDeclaredConstructor().newInstance()
+        assertEquals("multi:used-second", invokeSuspendMethod(instance, "run"))
+        val firstCalls = (cls.getMethod("getFirstCalls").invoke(instance) as AtomicInteger).get()
+        assertEquals(0, firstCalls, "Multi-statement branch projecting p.second must not evaluate sibling p.first")
+    }
+
+    @Test
     fun `7c - multi-statement if branch prefetches independent @Cascade calls in parallel`() = runBlocking {
         val result = CascadeCompilerTestHarness.compile(
             """
