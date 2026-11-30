@@ -18,6 +18,7 @@ package com.mindphunk.cascade.examples.petshop
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -35,16 +36,18 @@ class PetShopExampleTest {
         val service = PetShopDagService(backends)
         val events = mutableListOf<SseEvent>()
 
-        val report = service.streamCatalogSse(
-            request = PetCatalogRequest(
-                userId = "adopter-42",
-                currency = "AUD",
-                offset = 9_990,
-                limit = 5,
-                includeVetHistory = false,
-                includeTelemetry = false,
-            ),
-        ) { events.add(it) }
+        val report = withTimeout(5_000L) {
+            service.streamCatalogSse(
+                request = PetCatalogRequest(
+                    userId = "adopter-42",
+                    currency = "AUD",
+                    offset = 9_990,
+                    limit = 5,
+                    includeVetHistory = false,
+                    includeTelemetry = false,
+                ),
+            ) { events.add(it) }
+        }
 
         val petEvents = events.filter { it.event == "pet" }
         val telemetryEvents = events.filter { it.event == "telemetry" }
@@ -56,37 +59,39 @@ class PetShopExampleTest {
         assertEquals("profile", events[events.size - 2].event)
         assertEquals("done", events.last().event)
 
-        // Verify Cascade optimizations directly via backend RPC counters
+        // Verify Cascade pure DAG optimizations directly via backend RPC counters
         assertEquals(5, backends.catalogFetchCount.get(), "O(1) skip(9990).take(5) must only fetch 5 catalog entries")
         assertEquals(1, backends.userPrefRpcCount.get(), "User preferences fetched once")
         assertEquals(1, backends.exchangeRateRpcCount.get(), "@Memoize FX rate fetched once")
         assertEquals(1, backends.shelterBatchRpcCount.get(), "All shelter lookups must coalesce into 1 quiescent batch")
         assertEquals(1, backends.inventoryBatchRpcCount.get(), "All inventory lookups must coalesce into 1 quiescent batch")
-        assertEquals(0, backends.vetBatchRpcCount.get(), "Vet history must be lazily pruned when disabled")
-        assertEquals(0, backends.telemetryConfigRpcCount.get(), "tapWith telemetryConfig must be lazily pruned when disabled")
+        assertEquals(0, backends.vetBatchRpcCount.get(), "Vet history & PetHydrationOutputs.vetAuditSummary must be lazily pruned")
+        assertEquals(0, backends.telemetryConfigRpcCount.get(), "tapWithLazy telemetryRegion must be lazily pruned when disabled")
 
-        // Verify CascadeProfiler captured critical path and valid Perfetto JSON
+        // Verify CascadeProfiler captured auto-inferred locations, critical path, and valid Perfetto JSON
         assertTrue(report.criticalPathSpanIds.isNotEmpty())
         assertEquals(2, report.totalBatchRounds, "Expected 2 quiescent batch rounds (shelters + inventory)")
         assertTrue(report.toPerfettoJson().contains("\"Cascade DAG Nodes\""))
     }
 
     @Test
-    fun `enabling vet history and telemetry activates Tier-2 vet batch and tapWith side-channel`() = runBlocking(Dispatchers.Default) {
+    fun `enabling vet history and telemetry activates lazy vet batch and tapWithLazy side-channel`() = runBlocking(Dispatchers.Default) {
         val backends = PetShopBackends(catalogSize = 1_000, simulatedRpcDelayMs = 10L)
         val service = PetShopDagService(backends)
         val events = mutableListOf<SseEvent>()
 
-        val report = service.streamCatalogSse(
-            request = PetCatalogRequest(
-                userId = "adopter-99",
-                currency = "USD",
-                offset = 500,
-                limit = 4,
-                includeVetHistory = true,
-                includeTelemetry = true,
-            ),
-        ) { events.add(it) }
+        val report = withTimeout(5_000L) {
+            service.streamCatalogSse(
+                request = PetCatalogRequest(
+                    userId = "adopter-99",
+                    currency = "USD",
+                    offset = 500,
+                    limit = 4,
+                    includeVetHistory = true,
+                    includeTelemetry = true,
+                ),
+            ) { events.add(it) }
+        }
 
         val petEvents = events.filter { it.event == "pet" }
         val telemetryEvents = events.filter { it.event == "telemetry" }
@@ -99,7 +104,7 @@ class PetShopExampleTest {
         assertEquals(1, backends.shelterBatchRpcCount.get())
         assertEquals(1, backends.inventoryBatchRpcCount.get())
         assertEquals(1, backends.vetBatchRpcCount.get(), "All 4 vet lookups must coalesce into 1 quiescent batch")
-        assertEquals(1, backends.telemetryConfigRpcCount.get(), "tapWith telemetryConfig runs once when tapped")
+        assertEquals(1, backends.telemetryConfigRpcCount.get(), "tapWithLazy telemetryRegion runs once when tapped")
         assertEquals(3, report.totalBatchRounds, "Expected 3 quiescent batch rounds (shelters + inventory + vet)")
     }
 
@@ -147,28 +152,5 @@ class PetShopExampleTest {
             assertTrue(perfettoJson.contains("\"Critical Path\""))
             assertTrue(perfettoJson.contains("\"Batch Rounds\""))
         }
-    }
-
-    @Test
-    fun `pure non-suspending @Cascade PetShop DAG hydrates in parallel and lazily prunes vet history`() = runBlocking(Dispatchers.Default) {
-        val backends = PetShopBackends(catalogSize = 100, simulatedRpcDelayMs = 10L)
-        val summary = backends.fetchCatalogEntry(7)
-        val pureDag = PurePetShopDag(backends)
-
-        val res = pureDag.runHydration(
-            summary = summary,
-            userId = "dylan",
-            currency = "AUD",
-            includeVetHistory = false,
-        )
-
-        assertEquals("pet-7", res.value.petId)
-        assertEquals(null, res.value.vetSummary)
-        assertEquals(1, backends.userPrefRpcCount.get())
-        assertEquals(1, backends.exchangeRateRpcCount.get())
-        assertEquals(1, backends.shelterBatchRpcCount.get())
-        assertEquals(1, backends.inventoryBatchRpcCount.get())
-        assertEquals(0, backends.vetBatchRpcCount.get(), "Vet history must be lazily pruned")
-        assertTrue(res.profile.toPerfettoJson().contains("\"Critical Path\""))
     }
 }

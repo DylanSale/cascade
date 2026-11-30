@@ -18,172 +18,169 @@ package com.mindphunk.cascade.examples.petshop
 
 import com.mindphunk.cascade.runtime.Cascade
 import com.mindphunk.cascade.runtime.CascadeProfileReport
-import com.mindphunk.cascade.runtime.LazyValue
 import com.mindphunk.cascade.runtime.Memoize
 import com.mindphunk.cascade.runtime.WarmStream
-import com.mindphunk.cascade.runtime.awaitAll
-import com.mindphunk.cascade.runtime.cascadeProfiled
-import com.mindphunk.cascade.runtime.cascadeRandomAccessStream
-import com.mindphunk.cascade.runtime.cascadeValue
+import com.mindphunk.cascade.runtime.cascadeGraphProfiled
+import com.mindphunk.cascade.runtime.cascadeLeaf
+import com.mindphunk.cascade.runtime.cascadeMap
 import com.mindphunk.cascade.runtime.collectToList
+import com.mindphunk.cascade.runtime.randomAccessStream
+import com.mindphunk.cascade.runtime.tapWithLazy
 import java.util.Locale
 
 /**
- * Pet Shop Applicative DAG service compiled by the Cascade K2 compiler plugin.
+ * Multi-output result demonstrating QFlow-style per-field dead-branch pruning:
+ * if a caller only reads [card], [vetAuditSummary] is never prefetched or evaluated.
+ */
+data class PetHydrationOutputs(
+    val card: HydratedPetCard,
+    val vetAuditSummary: String,
+)
+
+/**
+ * Pure, non-suspending Pet Shop Applicative DAG service compiled by the Cascade K2 compiler plugin.
  *
- * Demonstrates:
- * 1. O(1) structural pagination over a 10,000-entry [com.mindphunk.cascade.runtime.WarmStream] via `skip(offset).take(limit)`.
- * 2. Lazy side-channel telemetry via `tapWith` (pruning `telemetryConfig` RPC when disabled).
+ * Zero `suspend` on `@Cascade` functions, zero `cascadeValue`, and zero `.await()`:
+ * 1. O(1) structural pagination over a 10,000-entry [WarmStream] via `skip(offset).take(limit)`.
+ * 2. Lazy side-channel telemetry via `tapWithLazy` (pruning `telemetryRegion` RPC when disabled).
  * 3. Per-request `@Memoize` FX rate deduplication across all hydrated pets.
- * 4. Tier-1 parallel demand hoisting + Tier-2 conditional vet-history hydration.
- * 5. Deterministic quiescent-round `BatchLoader` coalescing across shelters, inventory, and vet records.
- * 6. Built-in `cascadeProfiled` critical-path/slack/drag & Perfetto JSON profiling.
+ * 4. Parallel page fan-out via `cascadeMap` with deterministic quiescent-round `BatchLoader` coalescing.
+ * 5. Per-field lazy `data class` multi-output pruning (`PetHydrationOutputs`) and lazy `if` pruning.
+ * 6. Built-in `cascadeGraphProfiled` critical-path/slack/drag & Perfetto JSON profiling.
  */
 class PetShopDagService(
     private val backends: PetShopBackends,
 ) {
     @Cascade
     @Memoize
-    suspend fun loadExchangeRate(currency: String): Double = backends.fetchExchangeRate(currency)
+    fun loadExchangeRate(currency: String): Double = cascadeLeaf {
+        backends.fetchExchangeRate(currency)
+    }
+
+    private fun loadUserPreferences(userId: String): UserPreferences = cascadeLeaf {
+        backends.fetchUserPreferences(userId)
+    }
+
+    private fun loadTelemetryRegion(): String = cascadeLeaf {
+        backends.fetchTelemetryRegionTag()
+    }
+
+    private fun loadShelter(shelterId: String): ShelterInfo = cascadeLeaf {
+        backends.shelterLoader.load(shelterId)
+    }
+
+    private fun loadInventory(petId: String): InventoryStatus = cascadeLeaf {
+        backends.inventoryLoader.load(petId)
+    }
+
+    private fun loadVetRecord(vetRecordId: String): VetRecord = cascadeLeaf {
+        backends.vetLoader.load(vetRecordId)
+    }
+
+    private fun openPaginatedCatalogStream(offset: Int, limit: Int): WarmStream<PetSummary> = cascadeLeaf {
+        randomAccessStream(size = backends.catalogSize) { idx ->
+            backends.fetchCatalogEntry(idx)
+        }.skip(offset).take(limit)
+    }
+
+    private fun collectPets(stream: WarmStream<PetSummary>): List<PetSummary> = cascadeLeaf {
+        stream.collectToList()
+    }
+
+    private fun collectTelemetry(stream: WarmStream<StreamTelemetryEvent>): List<StreamTelemetryEvent> = cascadeLeaf {
+        stream.collectToList()
+    }
 
     @Cascade
-    suspend fun loadUserPreferences(userId: String): UserPreferences = backends.fetchUserPreferences(userId)
-
-    @Cascade
-    suspend fun loadShelter(shelterId: String): ShelterInfo = backends.shelterLoader.load(shelterId)
-
-    @Cascade
-    suspend fun loadInventory(petId: String): InventoryStatus = backends.inventoryLoader.load(petId)
-
-    @Cascade
-    suspend fun loadVetRecord(vetRecordId: String): VetRecord = backends.vetLoader.load(vetRecordId)
-
-    @Cascade
-    suspend fun hydratePet(
+    fun hydrateWithOutputs(
         summary: PetSummary,
-        prefs: LazyValue<UserPreferences>,
-        fxRate: LazyValue<Double>,
+        prefs: UserPreferences,
+        fxRate: Double,
         includeVetHistory: Boolean,
-    ): HydratedPetCard {
-        val shelter = cascadeValue(location = "shelter:${summary.shelterId}") {
-            loadShelter(summary.shelterId)
-        }
-        val inventory = cascadeValue(location = "inventory:${summary.petId}") {
-            loadInventory(summary.petId)
-        }
-        val vet = if (includeVetHistory) {
-            cascadeValue(location = "vet:${summary.vetRecordId}") {
-                loadVetRecord(summary.vetRecordId)
-            }
-        } else {
-            null
-        }
-
-        // K2 CascadeDemandHoister automatically prefetches all independent nodes in parallel!
-        val userPrefs = prefs.await()
-        val rate = fxRate.await()
-        val shelterInfo = shelter.await()
-        val inventoryInfo = inventory.await()
-        val vetSummary = if (vet != null) {
-            val record = vet.await()
+    ): PetHydrationOutputs {
+        val shelter = loadShelter(summary.shelterId)
+        val inventory = loadInventory(summary.petId)
+        val vetSummary = if (includeVetHistory) {
+            val record = loadVetRecord(summary.vetRecordId)
             val vax = if (record.vaccinated) "Vaccinated" else "Pending"
             "$vax (checkup ${record.lastCheckupDate})"
         } else {
             null
         }
 
-        val discountedCents = summary.basePriceCents * (100 - userPrefs.loyaltyDiscountPct) / 100
-        val convertedAmount = (discountedCents / 100.0) * rate
-        val displayPrice = String.format(Locale.US, "%.2f", convertedAmount)
+        val discountedCents = summary.basePriceCents * (100 - prefs.loyaltyDiscountPct) / 100
+        val displayPrice = String.format(Locale.US, "%.2f", (discountedCents / 100.0) * fxRate)
 
-        return HydratedPetCard(
+        val card = HydratedPetCard(
             petId = summary.petId,
             name = summary.name,
             species = summary.species,
             breed = summary.breed,
             displayPrice = displayPrice,
-            shelterName = shelterInfo.name,
-            shelterCity = shelterInfo.city,
-            available = inventoryInfo.available,
-            isFavoriteMatch = summary.species.equals(userPrefs.favoriteSpecies, ignoreCase = true),
+            shelterName = shelter.name,
+            shelterCity = shelter.city,
+            available = inventory.available,
+            isFavoriteMatch = summary.species.equals(prefs.favoriteSpecies, ignoreCase = true),
             vetSummary = vetSummary,
         )
+        // Always wired as a second output, but completely pruned whenever callers only read `.card`!
+        val audit = loadVetRecord(summary.vetRecordId).lastCheckupDate
+        return PetHydrationOutputs(card = card, vetAuditSummary = audit)
     }
 
     @Cascade
-    suspend fun hydratePage(
+    fun hydratePage(
         page: List<PetSummary>,
-        prefs: LazyValue<UserPreferences>,
-        fxRate: LazyValue<Double>,
+        prefs: UserPreferences,
+        fxRate: Double,
         includeVetHistory: Boolean,
-    ): List<HydratedPetCard> {
-        val hydratedNodes = page.map { summary ->
-            cascadeValue(location = "hydrate:${summary.petId}") {
-                hydratePet(summary, prefs, fxRate, includeVetHistory)
-            }
-        }
-        return hydratedNodes.awaitAll()
+    ): List<HydratedPetCard> = page.cascadeMap { summary ->
+        hydrateWithOutputs(summary, prefs, fxRate, includeVetHistory).card
     }
 
     @Cascade
-    suspend fun collectPageWithTelemetry(
+    fun collectPageAndTelemetry(
         resultsStream: WarmStream<PetSummary>,
         telemetryStream: WarmStream<StreamTelemetryEvent>,
-    ): Pair<List<PetSummary>, List<StreamTelemetryEvent>> {
-        val telemetryNode = cascadeValue(location = "streamTelemetry") {
-            telemetryStream.collectToList()
+    ): Pair<List<StreamTelemetryEvent>, List<PetSummary>> = // Telemetry cursor opens first so side-channel captures every item emitted by resultsStream
+        collectTelemetry(telemetryStream) to collectPets(resultsStream)
+
+    @Cascade
+    fun runCatalogDag(request: PetCatalogRequest): Pair<List<HydratedPetCard>, List<StreamTelemetryEvent>> {
+        val prefs = loadUserPreferences(request.userId)
+        val fxRate = loadExchangeRate(request.currency)
+        val telemetryRegion = loadTelemetryRegion()
+
+        val pageStream = openPaginatedCatalogStream(request.offset, request.limit)
+        val (resultsStream, telemetryStream) = pageStream.tapWithLazy(telemetryRegion) { pet, idx, elapsedNs, region ->
+            StreamTelemetryEvent(
+                petId = pet.petId,
+                index = idx,
+                elapsedNanos = elapsedNs,
+                regionTag = region,
+            )
         }
-        val pageNode = cascadeValue(location = "catalogPage") {
-            resultsStream.collectToList()
+
+        val (telemetryEvents, page) = if (request.includeTelemetry) {
+            collectPageAndTelemetry(resultsStream, telemetryStream)
+        } else {
+            emptyList<StreamTelemetryEvent>() to collectPets(resultsStream)
         }
-        // Both are Tier-1 unconditional: telemetryNode registers its tap ticket first,
-        // then pageNode streams items through resultsStream into the side-channel log.
-        val telemetry = telemetryNode.await()
-        val page = pageNode.await()
-        return page to telemetry
+
+        val cards = hydratePage(page, prefs, fxRate, request.includeVetHistory)
+        return cards to telemetryEvents
     }
 
     /**
-     * Executes the full Pet Shop catalog DAG and streams progressive [SseEvent] frames to [onEvent].
+     * Executes the pure Pet Shop catalog DAG inside [cascadeGraphProfiled] and streams
+     * progressive [SseEvent] frames to [onEvent].
      */
     suspend fun streamCatalogSse(
         request: PetCatalogRequest,
         onEvent: suspend (SseEvent) -> Unit,
     ): CascadeProfileReport {
-        val profiled = cascadeProfiled {
-            val prefs = cascadeValue(location = "userPrefs:${request.userId}") {
-                loadUserPreferences(request.userId)
-            }
-            val fxRate = cascadeValue(location = "fxRate:${request.currency}") {
-                loadExchangeRate(request.currency)
-            }
-            val telemetryRegion = cascadeValue(location = "telemetryRegion") {
-                backends.fetchTelemetryRegionTag()
-            }
-
-            // O(1) skippable WarmStream over the full 10,000-item catalog
-            val catalogStream = cascadeRandomAccessStream(size = backends.catalogSize) { idx ->
-                backends.fetchCatalogEntry(idx)
-            }
-            val pageStream = catalogStream.skip(request.offset).take(request.limit)
-
-            // Lazy side-channel telemetry tap: telemetryRegion is ONLY fetched if includeTelemetry == true
-            val (resultsStream, telemetryStream) = pageStream.tapWith(telemetryRegion) { pet, idx, elapsedNs, region ->
-                StreamTelemetryEvent(
-                    petId = pet.petId,
-                    index = idx,
-                    elapsedNanos = elapsedNs,
-                    regionTag = region,
-                )
-            }
-
-            val (page, telemetryEvents) = if (request.includeTelemetry) {
-                collectPageWithTelemetry(resultsStream, telemetryStream)
-            } else {
-                resultsStream.collectToList() to emptyList()
-            }
-            val cards = hydratePage(page, prefs, fxRate, request.includeVetHistory)
-            cards to telemetryEvents
+        val profiled = cascadeGraphProfiled {
+            runCatalogDag(request)
         }
 
         val (cards, telemetryEvents) = profiled.value

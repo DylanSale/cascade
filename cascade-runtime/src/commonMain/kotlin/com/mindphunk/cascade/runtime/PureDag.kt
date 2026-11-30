@@ -182,6 +182,109 @@ public fun <T> memoizeLazyValue(
 public fun <T> pureLazyValue(value: T): LazyValue<T> = PureLazyValue(value)
 
 /**
+ * Parallel fan-out combinator over a [List] inside a pure non-suspending `@Cascade` function.
+ *
+ * The Cascade K2 compiler plugin lowers `list.cascadeMap { item -> ... }` into
+ * [cascadeMapInternal], allocating a unique `$key` per element and prefetching all element
+ * subgraphs in parallel (enabling deterministic quiescent `BatchLoader` coalescing across the list).
+ */
+@Cascade
+public fun <T, R> List<T>.cascadeMap(
+    @Suppress("UNUSED_PARAMETER") transform: @Cascade (T) -> R,
+): List<R> = error(
+    "cascadeMap() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascadeGraph { ... } block.",
+)
+
+/**
+ * Compiler-lowered runtime implementation of [cascadeMap].
+ */
+@InternalCascadeApi
+public fun <T, R> cascadeMapInternal(
+    items: LazyValue<List<T>>,
+    context: GraphContext,
+    key: Int,
+    location: String,
+    transform: (LazyValue<T>, GraphContext, Int) -> LazyValue<R>,
+): LazyValue<List<R>> = context.node(
+    key = key,
+    location = location,
+    prefetch = { listOf(items) },
+    compute = {
+        val list = items.await()
+        if (list.isEmpty()) return@node emptyList()
+        val nodes = ArrayList<LazyValue<R>>(list.size)
+        for ((idx, elem) in list.withIndex()) {
+            val itemKey = key xor ((idx + 1) * 0x9E3779B9.toInt())
+            val node = transform(pureLazyValue(elem), context, itemKey)
+            node.prefetch(context)
+            nodes.add(node)
+        }
+        val out = ArrayList<R>(nodes.size)
+        for (node in nodes) {
+            out.add(node.await())
+        }
+        out
+    },
+)
+
+/**
+ * Pure-DAG side-channel tap on a [WarmStream]: [dependency] is passed as an ordinary `@Cascade`
+ * value and lowered to its underlying `LazyValue<D>` without evaluating it unless the returned
+ * telemetry stream (`second`) is actually collected.
+ */
+@Cascade
+public fun <T, M, D> WarmStream<T>.tapWithLazy(
+    @Suppress("UNUSED_PARAMETER") dependency: D,
+    @Suppress("UNUSED_PARAMETER") computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M,
+): Pair<WarmStream<T>, WarmStream<M>> = error(
+    "tapWithLazy() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascadeGraph { ... } block.",
+)
+
+/**
+ * Compiler-lowered runtime implementation of [tapWithLazy].
+ * Returns a [LazyProduct] over the `(resultsStream, telemetryStream)` pair so collecting only
+ * `first` never evaluates `dependency` or opens `second`.
+ */
+@InternalCascadeApi
+public fun <T, M, D> tapWithLazyInternal(
+    stream: LazyValue<WarmStream<T>>,
+    dependency: LazyValue<D>,
+    context: GraphContext,
+    key: Int,
+    location: String,
+    computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M,
+): LazyValue<Pair<WarmStream<T>, WarmStream<M>>> {
+    val pairNode: LazyValue<Pair<WarmStream<T>, WarmStream<M>>> = context.node(
+        key = key,
+        location = location,
+        prefetch = { listOf(stream) },
+        compute = {
+            val (results, metrics) = stream.await().tapWith(dependency, computeMetric)
+            results to metrics
+        },
+    )
+    val firstField = context.node(
+        key = key xor 0x1357_2468,
+        location = "$location.results",
+        prefetch = { listOf(pairNode) },
+        compute = { pairNode.await().first },
+    )
+    val secondField = context.node(
+        key = key xor 0x2468_1357,
+        location = "$location.telemetry",
+        prefetch = { listOf(pairNode) },
+        compute = { pairNode.await().second },
+    )
+    return lazyProduct(
+        context = context,
+        key = key xor 0x55AA_55AA,
+        location = "$location.pair",
+        fields = arrayOf(firstField, secondField),
+        materialize = { pairNode.await() },
+    )
+}
+
+/**
  * Leaf I/O bridge defining an async leaf function via expression-body syntax:
  * `fun loadUser(id: String): User = cascadeLeaf { userApi.fetch(id) }`.
  *

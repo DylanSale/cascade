@@ -113,3 +113,9 @@ Covered by `CascadePureDagIrTest` and `PetShopExampleTest`:
 - **Cross-module external stub patching**: `CascadePureDagLowering.resolveOrPatchPureFn` patches external non-suspending `@Cascade` stubs across Gradle modules (verified in `CascadePureDagIrTest`).
 - **Per-request `@Memoize` on pure `@Cascade` functions**: `memoizeLazyValue` resolves argument `LazyValue`s before acquiring `MemoSlot`, avoiding duplicate computation on cache hits (verified in `CascadePureDagIrTest`).
 - **Lean 4.36.0 machine-checked proofs (`cascade-proof/CascadeProof.lean`)**: Proves `lazy_product_projection_prunes_siblings`, `lazy_product_projection_evaluates_target`, and `pure_dag_memo_deduplicates` with zero `sorry`s.
+
+## 6. Pure Stream & Parallel Collection Combinators (`cascadeMap`, `tapWithLazy`)
+
+- **`List<T>.cascadeMap { item -> ... }`**: Lowers to `cascadeMapInternal` with a distinct per-element `$key` (`key xor ((idx + 1) * 0x9E3779B9)`) and parallel prefetch across all items, enabling quiescent `BatchLoader` coalescing over dynamic lists without `cascadeValue` or `.awaitAll()`.
+- **`WarmStream<T>.tapWithLazy(dependency) { ... }`**: Lowers to `tapWithLazyInternal` returning a `LazyProduct<Pair<WarmStream<T>, WarmStream<M>>>` so `dependency` is never evaluated unless the telemetry stream (`second`) is collected.
+- **Full Pet Shop Migration**: `:cascade-example-petshop` (`PetShopDagService`, `PetShopSseServer`, `PetShopExampleTest`) now runs 100% on the pure non-suspending `@Cascade` DAG with zero `suspend` on `@Cascade` functions, zero `cascadeValue`, and zero `.await()`.
