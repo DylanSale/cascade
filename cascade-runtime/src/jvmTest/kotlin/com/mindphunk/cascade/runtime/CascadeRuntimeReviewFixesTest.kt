@@ -65,8 +65,8 @@ class CascadeRuntimeReviewFixesTest {
         val pricingCalls = AtomicInteger(0)
         val metrics = mutableListOf<Double>()
 
-        val items = cascade {
-            val pricing = cascadeValue(key = "price") {
+        val items = cascadeWithContext { ctx ->
+            val pricing = ctx.lazyValue(key = 1, location = "price") {
                 pricingCalls.incrementAndGet()
                 2.5
             }
@@ -92,31 +92,28 @@ class CascadeRuntimeReviewFixesTest {
     }
 
     @Test
-    fun `A4 - unkeyed non-capturing cascadeValue lambdas do not collide`() = runBlocking {
+    fun `A4 - distinct lazyValue keys do not collide`() = runBlocking {
         val callCount = AtomicInteger(0)
-        val result = cascade {
-            // Non-capturing lambdas in Kotlin compile to singleton instances;
-            // omitting `key` must allocate distinct keys instead of colliding on identityHashCode.
-            val a = cascadeValue { 10 }
-            val b = cascadeValue { 20 }
+        val result = cascadeWithContext { ctx ->
+            val a = ctx.lazyValue(key = 1, location = "a") { 10 }
+            val b = ctx.lazyValue(key = 2, location = "b") { 20 }
 
-            // Helper invoked twice with the exact same non-capturing lambda
-            suspend fun makeCounter(): LazyValue<Int> = cascadeValue { callCount.incrementAndGet() }
-            val c1 = makeCounter()
-            val c2 = makeCounter()
+            fun makeCounter(id: Int): LazyValue<Int> = ctx.lazyValue(key = 10 + id, location = "counter-$id") { callCount.incrementAndGet() }
+            val c1 = makeCounter(1)
+            val c2 = makeCounter(2)
             a.await() + b.await() + c1.await() + c2.await()
         }
         assertEquals(33, result) // 10 + 20 + 1 + 2
-        assertEquals(2, callCount.get(), "Unkeyed cascadeValue calls must not silently collide")
+        assertEquals(2, callCount.get(), "Distinct lazyValue keys must not silently collide")
     }
 
     @Test
     fun `Dynamic fan-out Collection LazyValue awaitAll runs in parallel and preserves order`() = runBlocking(Dispatchers.Default) {
         lateinit var values: List<Int>
         val elapsedMs = measureTimeMillis {
-            values = cascade {
+            values = cascadeWithContext { ctx ->
                 val nodes = (1..6).map { i ->
-                    cascadeValue(key = "dyn-$i") {
+                    ctx.lazyValue(key = i, location = "dyn-$i") {
                         delay(40)
                         i * 10
                     }
@@ -130,12 +127,12 @@ class CascadeRuntimeReviewFixesTest {
 
     @Test
     fun `withTimeoutOrNull around slow LazyValue recovers cleanly without cancelling sibling`() = runBlocking(Dispatchers.Default) {
-        val result = cascade {
-            val slow = cascadeValue(key = "slow") {
+        val result = cascadeWithContext { ctx ->
+            val slow = ctx.lazyValue(key = 1, location = "slow") {
                 delay(500)
                 "too-slow"
             }
-            val fast = cascadeValue(key = "fast") {
+            val fast = ctx.lazyValue(key = 2, location = "fast") {
                 delay(10)
                 "fast-ok"
             }
@@ -149,8 +146,8 @@ class CascadeRuntimeReviewFixesTest {
     @Test
     fun `E5 - tapWith failure in tapStream does not crash primary resultStream`() = runBlocking(Dispatchers.Default) {
         var tapError: Throwable? = null
-        val primaryItems = cascade {
-            val failingDep = cascadeValue<Double>(key = "bad-dep") {
+        val primaryItems = cascadeWithContext { ctx ->
+            val failingDep = ctx.lazyValue<Double>(key = 1, location = "bad-dep") {
                 throw IllegalStateException("telemetry-down")
             }
             val source = warmStream { emit ->

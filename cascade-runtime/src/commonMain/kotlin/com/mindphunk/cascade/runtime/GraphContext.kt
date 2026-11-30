@@ -566,18 +566,15 @@ internal class DefaultGraphContext(
 }
 
 /**
- * Root entry point DSL for executing Cascade DAG pipelines with an implicit [GraphContext].
- * Construct nodes and streams inside [block] using built-in `@Cascade` functions such as
- * [cascadeValue] and [cascadeStream].
- *
- * When [onProfile] is supplied, per-node timings, batch rounds, memoization hits/misses,
- * and critical-path slack/drag metrics are collected and delivered upon completion.
+ * Low-level suspending entry point exposing the underlying [GraphContext] explicitly for internal
+ * runtime tests, benchmarks, and custom runtime integrations.
  */
-public suspend fun <T> cascade(
+@InternalCascadeApi
+public suspend fun <T> cascadeWithContext(
     stallThresholdMs: Long? = null,
     onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
     onProfile: ((CascadeProfileReport) -> Unit)? = null,
-    block: @Cascade suspend () -> T,
+    block: suspend (GraphContext) -> T,
 ): T = coroutineScope {
     val profiler = if (onProfile != null) CascadeProfileCollector() else null
     val context = DefaultGraphContext(
@@ -598,7 +595,7 @@ public suspend fun <T> cascade(
     try {
         withContext(CascadeContextElement(context) + taskElement + traceElement) {
             taskElement.trackedJob = coroutineContext[Job]
-            block()
+            block(context)
         }
     } catch (e: CancellationException) {
         status = ProfileSpanStatus.CANCELLED
@@ -616,16 +613,16 @@ public suspend fun <T> cascade(
 }
 
 /**
- * Executes a Cascade DAG pipeline with profiling enabled and returns both the computed result
- * and its [CascadeProfileReport] (with critical-path slack/drag and Perfetto JSON export).
+ * Low-level profiling entry point exposing [GraphContext] for runtime tests and integrations.
  */
-public suspend fun <T> cascadeProfiled(
+@InternalCascadeApi
+public suspend fun <T> cascadeProfiledWithContext(
     stallThresholdMs: Long? = null,
     onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
-    block: @Cascade suspend () -> T,
+    block: suspend (GraphContext) -> T,
 ): CascadeProfiledResult<T> {
     var captured: CascadeProfileReport? = null
-    val value = cascade(
+    val value = cascadeWithContext(
         stallThresholdMs = stallThresholdMs,
         onStall = onStall,
         onProfile = { captured = it },
@@ -635,31 +632,4 @@ public suspend fun <T> cascadeProfiled(
         value = value,
         profile = requireNotNull(captured) { "CascadeProfileReport was not captured" },
     )
-}
-
-/**
- * Low-level entry point exposing the underlying [GraphContext] explicitly for internal tests
- * and custom runtime integrations.
- */
-@InternalCascadeApi
-public suspend fun <T> cascadeWithContext(
-    stallThresholdMs: Long? = null,
-    onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
-    block: suspend (GraphContext) -> T,
-): T = coroutineScope {
-    val context = DefaultGraphContext(
-        coroutineScope = this,
-        stallThresholdMs = stallThresholdMs,
-        onStall = onStall,
-    )
-    val taskElement = CascadeTrackedTaskElement()
-    context.roundCoordinator.onTaskStarted()
-    try {
-        withContext(CascadeContextElement(context) + taskElement) {
-            taskElement.trackedJob = coroutineContext[Job]
-            block(context)
-        }
-    } finally {
-        context.roundCoordinator.onTaskFinished()
-    }
 }

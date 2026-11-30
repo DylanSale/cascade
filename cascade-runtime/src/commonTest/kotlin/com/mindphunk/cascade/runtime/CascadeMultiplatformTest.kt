@@ -24,7 +24,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 /**
- * Cross-platform test suite executing identically on JVM, JS (Node.js), and Kotlin/Native
+ * Cross-platform runtime test suite executing identically on JVM, JS (Node.js), and Kotlin/Native
  * (Linux x64 / iOS nativeMain).
  */
 class CascadeMultiplatformTest {
@@ -32,13 +32,13 @@ class CascadeMultiplatformTest {
     @Test
     fun lazyValueMemoizationAndAwaitAllWorkAcrossPlatforms() = runTest {
         var evaluations = 0
-        val results = cascade {
-            val shared = cascadeValue(key = "shared", location = "sharedNode") {
+        val results = cascadeWithContext { ctx ->
+            val shared = ctx.lazyValue(key = 1, location = "sharedNode") {
                 evaluations++
                 42
             }
-            val a = cascadeValue(location = "branchA") { shared.await() + 1 }
-            val b = cascadeValue(location = "branchB") { shared.await() + 2 }
+            val a = ctx.lazyValue(key = 2, location = "branchA") { shared.await() + 1 }
+            val b = ctx.lazyValue(key = 3, location = "branchB") { shared.await() + 2 }
             listOf(a, b).awaitAll()
         }
         assertEquals(listOf(43, 44), results)
@@ -48,8 +48,8 @@ class CascadeMultiplatformTest {
     @Test
     fun warmStreamConstantTimeSkipWorksAcrossPlatforms() = runTest {
         var fetches = 0
-        val page = cascade {
-            val stream = cascadeRandomAccessStream(size = 10_000) { idx ->
+        val page = cascadeWithContext {
+            val stream = randomAccessStream(size = 10_000) { idx ->
                 fetches++
                 "item-$idx"
             }
@@ -71,10 +71,10 @@ class CascadeMultiplatformTest {
             ids.associateWith { "User-$it" }
         }
 
-        val users = cascade {
-            val u1 = cascadeValue(location = "u1") { loader.load("alice") }
-            val u2 = cascadeValue(location = "u2") { loader.load("bob") }
-            val u3 = cascadeValue(location = "u3") { loader.load("carol") }
+        val users = cascadeWithContext { ctx ->
+            val u1 = ctx.lazyValue(key = 1, location = "u1") { loader.load("alice") }
+            val u2 = ctx.lazyValue(key = 2, location = "u2") { loader.load("bob") }
+            val u3 = ctx.lazyValue(key = 3, location = "u3") { loader.load("carol") }
             listOf(u1, u2, u3).awaitAll()
         }
 
@@ -85,12 +85,12 @@ class CascadeMultiplatformTest {
 
     @Test
     fun cascadeProfiledAndPerfettoJsonExportWorkAcrossPlatforms() = runTest {
-        val profiled = cascadeProfiled {
-            val a = cascadeValue(location = "nodeA") {
+        val profiled = cascadeProfiledWithContext { ctx ->
+            val a = ctx.lazyValue(key = 1, location = "nodeA") {
                 delay(10L)
                 "A"
             }
-            val b = cascadeValue(location = "nodeB") {
+            val b = ctx.lazyValue(key = 2, location = "nodeB") {
                 val av = a.await()
                 "$av-B"
             }
@@ -111,8 +111,8 @@ class CascadeMultiplatformTest {
     @Test
     fun cascadeExecutionExceptionPropagatesTraceAcrossPlatforms() = runTest {
         val ex = assertFailsWith<CascadeExecutionException> {
-            cascade {
-                val broken = cascadeValue(location = "brokenNode") {
+            cascadeWithContext { ctx ->
+                val broken = ctx.lazyValue(key = 1, location = "brokenNode") {
                     throw IllegalStateException("kmp-boom")
                 }
                 broken.await()

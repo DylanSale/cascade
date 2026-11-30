@@ -19,29 +19,27 @@ package com.mindphunk.cascade.compiler.ir
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.ir.IrElement
-import org.jetbrains.kotlin.ir.IrStatement
-import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
-import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.name.FqName
 
 /**
- * K2 IR lowering pipeline for `@Cascade` functions:
- * 1. [CascadeSignatureLowering]: injects intrinsic `$context: GraphContext` and `$key: Int`
- *    parameters and threads them at all call sites.
- * 2. [CascadeDemandHoister]: hoists `WarmStream.collect`, Tier-1/2/3 `LazyValue.await()` demands,
- *    monotonic latches, `else`/`finally` gate flushes, and the `$context.sealBlueprints()` barrier.
- *    When [verifyIr] is enabled, [CascadeIrVerifier] snapshots each function before and after
- *    hoisting and runs Lean 4's `cascade_verify` tactic to machine-check equivalence.
- * 3. [CascadeMemoizeLowering]: lowers `@Memoize` functions to per-request `GraphContext` slot caches.
- * 4. [CascadeBatchGroupLowering]: lowers `@BatchGroup` functions to micro-windowed `BatchGroupScheduler` calls.
+ * K2 IR lowering pipeline for pure non-suspending `@Cascade` DAGs:
+ * 1. Module-wide acyclic call-graph check across all `@Cascade` and implicit `= cascadeLeaf { ... }` functions.
+ * 2. [CascadePureDagLowering]: rewrites pure `@Cascade` functions to implicit `LazyValue<T>`
+ *    signatures with hidden `$context`/`$key`, lowers `cascadeLeaf`, `LazyProduct` (`Pair`/`Triple`/`data class`),
+ *    `cascadeMap`, `tapWithLazy`, `@Memoize`, lazy `if`/`when`, and `cascade { ... }` / `cascadeProfiled { ... }` roots.
+ * 3. Optional [CascadeIrVerifier]: when [verifyIr] is enabled, invokes Lean 4's `cascade_verify`
+ *    tactic to machine-check the pure DAG lowering invariants at compile time.
  */
 internal class CascadeIrGenerationExtension(
     private val verifyIr: Boolean = false,
@@ -51,43 +49,17 @@ internal class CascadeIrGenerationExtension(
 
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         checkAcyclicCascadeCallGraph(moduleFragment)
-        CascadeSignatureLowering(pluginContext).lower(moduleFragment)
         CascadePureDagLowering(pluginContext).lower(moduleFragment)
 
-        val verifier = if (verifyIr) CascadeIrVerifier(leanBinary, leanProofDir) else null
-        if (verifier != null) {
-            moduleFragment.transform(
-                object : IrElementTransformerVoid() {
-                    override fun visitFunction(declaration: IrFunction): IrStatement {
-                        verifier.snapshotBefore(declaration)
-                        return super.visitFunction(declaration)
-                    }
-                },
-                null,
-            )
+        if (verifyIr) {
+            CascadeIrVerifier(leanBinary, leanProofDir).verifyModule(moduleFragment)
         }
-
-        moduleFragment.transform(CascadeDemandHoister(pluginContext), null)
-
-        if (verifier != null) {
-            moduleFragment.transform(
-                object : IrElementTransformerVoid() {
-                    override fun visitFunction(declaration: IrFunction): IrStatement {
-                        verifier.verifyAfter(declaration)
-                        return super.visitFunction(declaration)
-                    }
-                },
-                null,
-            )
-        }
-
-        moduleFragment.transform(CascadeMemoizeLowering(pluginContext), null)
-        moduleFragment.transform(CascadeBatchGroupLowering(pluginContext), null)
     }
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
     private fun checkAcyclicCascadeCallGraph(moduleFragment: IrModuleFragment) {
         val cascadeFq = FqName("com.mindphunk.cascade.runtime.Cascade")
+        val cascadeLeafFq = FqName("com.mindphunk.cascade.runtime.cascadeLeaf")
         val cascadeFns = mutableMapOf<IrSimpleFunctionSymbol, IrSimpleFunction>()
 
         moduleFragment.acceptChildrenVoid(object : IrVisitorVoid() {
@@ -96,7 +68,10 @@ internal class CascadeIrGenerationExtension(
             }
 
             override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                if (declaration.hasAnnotation(cascadeFq)) {
+                val isLeaf = (declaration.body as? IrBlockBody)?.statements?.singleOrNull()
+                    ?.let { (it as? IrReturn)?.value as? IrCall }
+                    ?.symbol?.owner?.fqNameWhenAvailable == cascadeLeafFq
+                if (declaration.hasAnnotation(cascadeFq) || isLeaf) {
                     cascadeFns[declaration.symbol] = declaration
                 }
                 super.visitSimpleFunction(declaration)

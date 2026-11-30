@@ -27,6 +27,9 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val CASCADE_CALL_OUTSIDE_CONTEXT by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT,
     )
+    val CASCADE_CANNOT_BE_SUSPEND by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
     val CANCELLATION_SWALLOWED_IN_CASCADE by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT,
     )
@@ -34,15 +37,6 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
         SourceElementPositioningStrategies.DEFAULT,
     )
     val BLOCKING_TO_LIST_IN_CASCADE by error0<KtElement>(
-        SourceElementPositioningStrategies.DEFAULT,
-    )
-    val INVALID_BATCH_GROUP_SIGNATURE by error0<KtElement>(
-        SourceElementPositioningStrategies.DEFAULT,
-    )
-    val MONADIC_NODE_DECLARATION_IN_CASCADE by error0<KtElement>(
-        SourceElementPositioningStrategies.DEFAULT,
-    )
-    val DYNAMIC_CASCADE_CALL_IN_TIER3 by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT,
     )
     val RECURSIVE_CASCADE_CALL by error0<KtElement>(
@@ -68,6 +62,10 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
             "@Cascade functions can only be invoked from another @Cascade function or inside a cascade { ... } block.",
         )
         map.put(
+            CascadeDiagnostics.CASCADE_CANNOT_BE_SUSPEND,
+            "@Cascade functions cannot be 'suspend': @Cascade defines a pure non-suspending DAG; use '= cascadeLeaf { ... }' for async I/O leaves.",
+        )
+        map.put(
             CascadeDiagnostics.CANCELLATION_SWALLOWED_IN_CASCADE,
             "Catching Exception, Throwable, RuntimeException, or IllegalStateException inside @Cascade without rethrowing CancellationException can swallow coroutine cancellation.",
         )
@@ -78,18 +76,6 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         map.put(
             CascadeDiagnostics.BLOCKING_TO_LIST_IN_CASCADE,
             "Use collectToList() instead of Flow.toList() inside @Cascade.",
-        )
-        map.put(
-            CascadeDiagnostics.INVALID_BATCH_GROUP_SIGNATURE,
-            "@BatchGroup functions must be annotated with @Cascade and have shape 'suspend fun(List<K>): Map<K, V>'.",
-        )
-        map.put(
-            CascadeDiagnostics.MONADIC_NODE_DECLARATION_IN_CASCADE,
-            "cascadeValue/cascadeStream nodes must be defined at the top of the function or have no dependencies on dynamic values (such as mutable vars or results of .await()).",
-        )
-        map.put(
-            CascadeDiagnostics.DYNAMIC_CASCADE_CALL_IN_TIER3,
-            "@Cascade functions cannot be called inside data-dependent branches or loops: move the call to the top level or an input-only branch, or pre-declare a LazyValue with cascadeValue() and await it in the branch.",
         )
         map.put(
             CascadeDiagnostics.RECURSIVE_CASCADE_CALL,

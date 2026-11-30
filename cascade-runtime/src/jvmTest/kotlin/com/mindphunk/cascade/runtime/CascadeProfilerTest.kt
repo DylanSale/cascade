@@ -30,12 +30,12 @@ class CascadeProfilerTest {
 
     @Test
     fun `parallel branches identify critical path, positive drag on bottleneck, and positive slack on faster sibling`() = runBlocking(Dispatchers.Default) {
-        val result = cascadeProfiled {
-            val slow = cascadeValue(location = "slowRpc") {
+        val result = cascadeProfiledWithContext { ctx ->
+            val slow = ctx.lazyValue(key = 116, location = "slowRpc") {
                 delay(100L)
                 "slow"
             }
-            val fast = cascadeValue(location = "fastRpc") {
+            val fast = ctx.lazyValue(key = 117, location = "fastRpc") {
                 delay(15L)
                 "fast"
             }
@@ -66,22 +66,22 @@ class CascadeProfilerTest {
 
     @Test
     fun `diamond DAG records await dependencies and computes critical path across start, slow, and join`() = runBlocking(Dispatchers.Default) {
-        val result = cascadeProfiled {
-            val start = cascadeValue(location = "start") {
+        val result = cascadeProfiledWithContext { ctx ->
+            val start = ctx.lazyValue(key = 118, location = "start") {
                 delay(20L)
                 10
             }
-            val slow = cascadeValue(location = "slowBranch") {
+            val slow = ctx.lazyValue(key = 119, location = "slowBranch") {
                 val base = start.await()
                 delay(90L)
                 base + 1
             }
-            val fast = cascadeValue(location = "fastBranch") {
+            val fast = ctx.lazyValue(key = 120, location = "fastBranch") {
                 val base = start.await()
                 delay(15L)
                 base + 2
             }
-            val join = cascadeValue(location = "join") {
+            val join = ctx.lazyValue(key = 121, location = "join") {
                 val (s, f) = listOf(slow, fast).awaitAll()
                 delay(20L)
                 s + f
@@ -117,10 +117,10 @@ class CascadeProfilerTest {
             ids.associateWith { "U-$it" }
         }
 
-        val result = cascadeProfiled {
-            val u1 = cascadeValue(location = "load\"u1\"") { loader.load("u1") }
-            val u2 = cascadeValue(location = "load\\u2") { loader.load("u2") }
-            val u3 = cascadeValue(location = "load_u3") { loader.load("u3") }
+        val result = cascadeProfiledWithContext { ctx ->
+            val u1 = ctx.lazyValue(key = 122, location = "load\"u1\"") { loader.load("u1") }
+            val u2 = ctx.lazyValue(key = 123, location = "load\\u2") { loader.load("u2") }
+            val u3 = ctx.lazyValue(key = 124, location = "load_u3") { loader.load("u3") }
             listOf(u1, u2, u3).awaitAll()
         }
 
@@ -157,8 +157,8 @@ class CascadeProfilerTest {
     fun `onProfile callback still delivers report with FAILED status when a node throws`() = runBlocking(Dispatchers.Default) {
         var captured: CascadeProfileReport? = null
         assertFailsWith<CascadeExecutionException> {
-            cascade(onProfile = { captured = it }) {
-                val failing = cascadeValue(location = "boomNode") {
+            cascadeWithContext(onProfile = { captured = it }) { ctx ->
+                val failing = ctx.lazyValue(key = 125, location = "boomNode") {
                     error("simulated failure")
                 }
                 failing.await()

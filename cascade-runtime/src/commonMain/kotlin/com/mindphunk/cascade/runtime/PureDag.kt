@@ -308,25 +308,25 @@ public fun <T> cascadeLeaf(
  * The Cascade K2 compiler plugin lowers [block] into a synchronous `(GraphContext) -> LazyValue<T>`
  * graph builder (calling [cascadeGraphInternal]) and pulls the resulting root [LazyValue].
  */
-public suspend fun <T> cascadeGraph(
+public suspend fun <T> cascade(
     @Suppress("UNUSED_PARAMETER") stallThresholdMs: Long? = null,
     @Suppress("UNUSED_PARAMETER") onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
     @Suppress("UNUSED_PARAMETER") onProfile: ((CascadeProfileReport) -> Unit)? = null,
     @Suppress("UNUSED_PARAMETER") block: @Cascade () -> T,
 ): T = error(
-    "cascadeGraph() must be compiled with the Cascade K2 compiler plugin.",
+    "cascade() must be compiled with the Cascade K2 compiler plugin.",
 )
 
 /**
  * Profiling variant of [cascadeGraph] returning both the computed result and its
  * [CascadeProfileReport] (with critical-path slack/drag and Perfetto JSON export).
  */
-public suspend fun <T> cascadeGraphProfiled(
+public suspend fun <T> cascadeProfiled(
     @Suppress("UNUSED_PARAMETER") stallThresholdMs: Long? = null,
     @Suppress("UNUSED_PARAMETER") onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
     @Suppress("UNUSED_PARAMETER") block: @Cascade () -> T,
 ): CascadeProfiledResult<T> = error(
-    "cascadeGraphProfiled() must be compiled with the Cascade K2 compiler plugin.",
+    "cascadeProfiled() must be compiled with the Cascade K2 compiler plugin.",
 )
 
 /**

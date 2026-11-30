@@ -20,9 +20,9 @@ import com.mindphunk.cascade.runtime.Cascade
 import com.mindphunk.cascade.runtime.CascadeProfileReport
 import com.mindphunk.cascade.runtime.Memoize
 import com.mindphunk.cascade.runtime.WarmStream
-import com.mindphunk.cascade.runtime.cascadeGraphProfiled
 import com.mindphunk.cascade.runtime.cascadeLeaf
 import com.mindphunk.cascade.runtime.cascadeMap
+import com.mindphunk.cascade.runtime.cascadeProfiled
 import com.mindphunk.cascade.runtime.collectToList
 import com.mindphunk.cascade.runtime.randomAccessStream
 import com.mindphunk.cascade.runtime.tapWithLazy
@@ -46,7 +46,7 @@ data class PetHydrationOutputs(
  * 3. Per-request `@Memoize` FX rate deduplication across all hydrated pets.
  * 4. Parallel page fan-out via `cascadeMap` with deterministic quiescent-round `BatchLoader` coalescing.
  * 5. Per-field lazy `data class` multi-output pruning (`PetHydrationOutputs`) and lazy `if` pruning.
- * 6. Built-in `cascadeGraphProfiled` critical-path/slack/drag & Perfetto JSON profiling.
+ * 6. Built-in `cascadeProfiled` critical-path/slack/drag & Perfetto JSON profiling.
  */
 class PetShopDagService(
     private val backends: PetShopBackends,
@@ -172,14 +172,14 @@ class PetShopDagService(
     }
 
     /**
-     * Executes the pure Pet Shop catalog DAG inside [cascadeGraphProfiled] and streams
+     * Executes the pure Pet Shop catalog DAG inside [cascadeProfiled] and streams
      * progressive [SseEvent] frames to [onEvent].
      */
     suspend fun streamCatalogSse(
         request: PetCatalogRequest,
         onEvent: suspend (SseEvent) -> Unit,
     ): CascadeProfileReport {
-        val profiled = cascadeGraphProfiled {
+        val profiled = cascadeProfiled {
             runCatalogDag(request)
         }
 

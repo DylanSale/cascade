@@ -7,7 +7,7 @@ This document specifies the prototype **non-suspending, implicit-`LazyValue` `@C
 In the pure non-suspending model:
 
 1. **`@Cascade` functions are never `suspend`.** They are pure, synchronous graph constructors.
-2. **Pulling is `suspend`, wiring is not.** Execution happens exclusively at the root entry point (`cascadeGraph { ... }` / `cascadeGraphProfiled { ... }`) and inside expression-body leaf definitions (`fun loadX(...) = cascadeLeaf { ... }`).
+2. **Pulling is `suspend`, wiring is not.** Execution happens exclusively at the root entry point (`cascade { ... }` / `cascadeProfiled { ... }`) and inside expression-body leaf definitions (`fun loadX(...) = cascadeLeaf { ... }`).
 3. **Every parameter and return value is implicitly `LazyValue<T>`.** Developers write ordinary Kotlin without manual `cascadeValue { ... }` wrappers or `.await()` calls.
 4. **`Pair`, `Triple`, and `data class` values stay lazy per-field** via `LazyProduct<T>` and `projectLazyField(...)`, so reading one field never prefetches or evaluates unused sibling fields.
 5. **Graph context is a hidden IR parameter (`$context: GraphContext`, `$key: Int`)**, not a `CoroutineContext` lookup during graph construction.
@@ -52,7 +52,7 @@ fun hydrateCardOnly(summary: PetSummary): HydratedPetCard =
     hydrateWithOutputs(summary).card
 
 // 3. Root execution boundary — `suspend` only when pulling the result
-val card: HydratedPetCard = cascadeGraph {
+val card: HydratedPetCard = cascade {
     hydrateCardOnly(summary)
 }
 ```
@@ -62,8 +62,8 @@ val card: HydratedPetCard = cascadeGraph {
 | Primitive | Signature | Role |
 |---|---|---|
 | `cascadeLeaf` | `@Cascade fun <T> cascadeLeaf(location: String = "", block: suspend () -> T): T` | Top-level expression-body leaf I/O bridge (`= cascadeLeaf { ... }`); auto-fills `location` from enclosing `ClassName.funName`. |
-| `cascadeGraph` | `suspend fun <T> cascadeGraph(..., block: @Cascade () -> T): T` | Root suspending entry point; builds the DAG synchronously and pulls the root `LazyValue<T>`. |
-| `cascadeGraphProfiled` | `suspend fun <T> cascadeGraphProfiled(..., block: @Cascade () -> T): CascadeProfiledResult<T>` | Same as `cascadeGraph`, returning both the value and a `CascadeProfileReport` (with critical-path slack/drag and Perfetto JSON). |
+| `cascade` | `suspend fun <T> cascade(..., block: @Cascade () -> T): T` | Root suspending entry point; builds the DAG synchronously and pulls the root `LazyValue<T>`. |
+| `cascadeProfiled` | `suspend fun <T> cascadeProfiled(..., block: @Cascade () -> T): CascadeProfiledResult<T>` | Same as `cascade`, returning both the value and a `CascadeProfileReport` (with critical-path slack/drag and Perfetto JSON). |
 | `LazyProduct` / `lazyProduct` | `@InternalCascadeApi fun <T> lazyProduct(context, key, location, fields, materialize): LazyValue<T>` | Struct-of-lazies carrier for `Pair`, `Triple`, and `data class` values; implements `LazyValue<T>` with zero ABI change. |
 | `projectLazyField` | `@InternalCascadeApi fun <S, F> projectLazyField(source, fieldIndex, context, key, location, fallbackExtract): LazyValue<F>` | Projects `source.field(fieldIndex)` directly on `LazyProduct` without touching sibling fields, with fallback for opaque `LazyValue`s. |
 | `pureLazyValue` | `@InternalCascadeApi fun <T> pureLazyValue(value: T): LazyValue<T>` | Zero-coroutine-overhead constant `LazyValue<T>` (`PureLazyValue`) for literals and eager arguments. |
@@ -73,7 +73,7 @@ val card: HydratedPetCard = cascadeGraph {
 ### 3.1 FIR Rules
 - **Expression-body-only `cascadeLeaf`**: `FirCascadeSafetyChecker.CallChecker` enforces `CASCADE_LEAF_MUST_BE_EXPRESSION_BODY` — `cascadeLeaf { ... }` may only appear as the single top-level return expression of a non-suspending function (`fun f(...) = cascadeLeaf { ... }`).
 - **Explicit `@Cascade` on public leaf APIs**: `FirCascadeSafetyChecker.FunctionChecker` enforces `PUBLIC_CASCADE_LEAF_REQUIRES_ANNOTATION` for `public` / `protected` functions defined with `= cascadeLeaf { ... }`. `private` and `internal` leaf functions are implicitly treated as `@Cascade` by both `FirCascadeCallChecker` and `CascadePureDagLowering`.
-- **Entry points**: `FirCascadeCallChecker` recognizes `cascadeGraph` and `cascadeGraphProfiled` alongside `cascade` and `cascadeWithContext`.
+- **Entry points**: `FirCascadeCallChecker` recognizes `cascade` and `cascadeProfiled` alongside `cascade` and `cascadeWithContext`.
 
 ### 3.2 IR Pass 1 — Implicit `LazyValue<T>` Signature Rewriting (`CascadePureDagLowering`)
 For every non-suspending `@Cascade` function and implicit non-public `= cascadeLeaf { ... }` function:
@@ -93,7 +93,7 @@ fun f(a: LazyValue<A>, b: LazyValue<B>, $context: GraphContext, $key: Int): Lazy
    - `Pair(a, b)`, `a to b`, `Triple(a, b, c)`, and primary constructors of any `data class` lower to `lazyProduct(...)` holding each field as an independent `LazyValue<F_i>`.
    - Property getters (`p.second`, `out.response`) and destructuring (`val (_, _, third) = makeTriple()`, i.e. `componentN()`) lower to `projectLazyField(...)`.
    - Inline field projections inside larger expressions (such as `"got:${p.second}"`) are hoisted into temporary projected `LazyValue` variables *before* the enclosing combinator node so sibling fields are never added to `prefetch`.
-   - When a `LazyProduct` escapes to `cascadeGraph { ... }` or non-`@Cascade` code, `LazyProduct.await()` prefetches all fields in parallel and materializes the concrete Kotlin object.
+   - When a `LazyProduct` escapes to `cascade { ... }` or non-`@Cascade` code, `LazyProduct.await()` prefetches all fields in parallel and materializes the concrete Kotlin object.
 3. **Lazy `if` / `when` selectors**:
    - Only condition `lazyVars` are prefetched; untaken branches are never prefetched or executed.
 4. **General expressions**:

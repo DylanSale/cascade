@@ -37,13 +37,11 @@ import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 
 internal val CASCADE_ANNOTATION_CLASS_ID = ClassId.topLevel(FqName("com.mindphunk.cascade.runtime.Cascade"))
-internal val BATCH_GROUP_ANNOTATION_CLASS_ID = ClassId.topLevel(FqName("com.mindphunk.cascade.runtime.BatchGroup"))
 internal val CASCADE_LEAF_FQ_NAME = FqName("com.mindphunk.cascade.runtime.cascadeLeaf")
 internal val CASCADE_ENTRY_FQ_NAMES = setOf(
     FqName("com.mindphunk.cascade.runtime.cascade"),
+    FqName("com.mindphunk.cascade.runtime.cascadeProfiled"),
     FqName("com.mindphunk.cascade.runtime.cascadeWithContext"),
-    FqName("com.mindphunk.cascade.runtime.cascadeGraph"),
-    FqName("com.mindphunk.cascade.runtime.cascadeGraphProfiled"),
 )
 
 /**

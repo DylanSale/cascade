@@ -35,7 +35,7 @@ class CascadePureDagIrTest {
                 package test.puredag
 
                 import com.mindphunk.cascade.runtime.Cascade
-                import com.mindphunk.cascade.runtime.cascadeGraph
+                import com.mindphunk.cascade.runtime.cascade
                 import com.mindphunk.cascade.runtime.cascadeLeaf
                 import kotlinx.coroutines.delay
                 import java.util.concurrent.atomic.AtomicInteger
@@ -71,7 +71,7 @@ class CascadePureDagIrTest {
                         return "${'$'}user + ${'$'}feed"
                     }
 
-                    suspend fun execute(userId: String): String = cascadeGraph {
+                    suspend fun execute(userId: String): String = cascade {
                         buildDashboard(userId)
                     }
                 }
@@ -112,7 +112,7 @@ class CascadePureDagIrTest {
                 import com.mindphunk.cascade.runtime.BatchLoader
                 import com.mindphunk.cascade.runtime.Cascade
                 import com.mindphunk.cascade.runtime.CascadeProfiledResult
-                import com.mindphunk.cascade.runtime.cascadeGraphProfiled
+                import com.mindphunk.cascade.runtime.cascadeProfiled
                 import com.mindphunk.cascade.runtime.cascadeLeaf
                 import java.util.concurrent.atomic.AtomicInteger
 
@@ -146,7 +146,7 @@ class CascadePureDagIrTest {
                         return "${'$'}p1|${'$'}p2|${'$'}audit"
                     }
 
-                    suspend fun execute(includeAudit: Boolean): CascadeProfiledResult<String> = cascadeGraphProfiled {
+                    suspend fun execute(includeAudit: Boolean): CascadeProfiledResult<String> = cascadeProfiled {
                         summarize("a", "b", includeAudit)
                     }
                 }
@@ -194,7 +194,7 @@ class CascadePureDagIrTest {
                 package test.puredag
 
                 import com.mindphunk.cascade.runtime.Cascade
-                import com.mindphunk.cascade.runtime.cascadeGraph
+                import com.mindphunk.cascade.runtime.cascade
                 import com.mindphunk.cascade.runtime.cascadeLeaf
                 import java.util.concurrent.atomic.AtomicInteger
 
@@ -259,9 +259,9 @@ class CascadePureDagIrTest {
                         return out.response
                     }
 
-                    suspend fun execPairSecond(): String = cascadeGraph { readOnlyPairSecond() }
-                    suspend fun execTripleThird(): String = cascadeGraph { readOnlyTripleThirdViaDestructuring() }
-                    suspend fun execDataClassField(): String = cascadeGraph { readOnlySearchResponse() }
+                    suspend fun execPairSecond(): String = cascade { readOnlyPairSecond() }
+                    suspend fun execTripleThird(): String = cascade { readOnlyTripleThirdViaDestructuring() }
+                    suspend fun execDataClassField(): String = cascade { readOnlySearchResponse() }
                 }
             """.trimIndent(),
             fileName = "LazyStructSample.kt",
@@ -364,7 +364,7 @@ class CascadePureDagIrTest {
                 import com.mindphunk.cascade.runtime.Cascade
                 import com.mindphunk.cascade.runtime.CascadeProfiledResult
                 import com.mindphunk.cascade.runtime.Memoize
-                import com.mindphunk.cascade.runtime.cascadeGraphProfiled
+                import com.mindphunk.cascade.runtime.cascadeProfiled
                 import com.mindphunk.cascade.runtime.cascadeLeaf
                 import kotlinx.coroutines.delay
                 import java.util.concurrent.atomic.AtomicInteger
@@ -388,7 +388,7 @@ class CascadePureDagIrTest {
                         return "${'$'}r1|${'$'}r2|${'$'}r3"
                     }
 
-                    suspend fun execute(): CascadeProfiledResult<String> = cascadeGraphProfiled {
+                    suspend fun execute(): CascadeProfiledResult<String> = cascadeProfiled {
                         computePrices()
                     }
                 }
@@ -439,7 +439,7 @@ class CascadePureDagIrTest {
                 package test.puredag.modb
 
                 import com.mindphunk.cascade.runtime.Cascade
-                import com.mindphunk.cascade.runtime.cascadeGraph
+                import com.mindphunk.cascade.runtime.cascade
                 import test.puredag.moda.ExternalLeafLib
 
                 class ExternalLeafCaller(private val lib: ExternalLeafLib) {
@@ -450,7 +450,7 @@ class CascadePureDagIrTest {
                         return "${'$'}a / ${'$'}b"
                     }
 
-                    suspend fun execute(): String = cascadeGraph { greetBoth() }
+                    suspend fun execute(): String = cascade { greetBoth() }
                 }
             """.trimIndent(),
             fileName = "ExternalLeafCaller.kt",

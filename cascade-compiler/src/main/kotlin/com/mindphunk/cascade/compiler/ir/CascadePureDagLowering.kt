@@ -113,8 +113,8 @@ internal class CascadePureDagLowering(
     private val cascadeLeafFqName = FqName("com.mindphunk.cascade.runtime.cascadeLeaf")
     private val cascadeMapFqName = FqName("com.mindphunk.cascade.runtime.cascadeMap")
     private val tapWithLazyFqName = FqName("com.mindphunk.cascade.runtime.tapWithLazy")
-    private val cascadeGraphFqName = FqName("com.mindphunk.cascade.runtime.cascadeGraph")
-    private val cascadeGraphProfiledFqName = FqName("com.mindphunk.cascade.runtime.cascadeGraphProfiled")
+    private val cascadeGraphFqName = FqName("com.mindphunk.cascade.runtime.cascade")
+    private val cascadeGraphProfiledFqName = FqName("com.mindphunk.cascade.runtime.cascadeProfiled")
 
     private val builtinsFinder by lazy { pluginContext.finderForBuiltins() }
 
@@ -199,8 +199,8 @@ internal class CascadePureDagLowering(
                         val origParamTypes = mutableMapOf<Int, IrType>()
                         for ((idx, param) in declaration.parameters.withIndex()) {
                             if (param.kind == IrParameterKind.Regular &&
-                                param.name.asString() != CascadeSignatureLowering.CONTEXT_PARAM_NAME &&
-                                param.name.asString() != CascadeSignatureLowering.KEY_PARAM_NAME
+                                param.name.asString() != CONTEXT_PARAM_NAME &&
+                                param.name.asString() != KEY_PARAM_NAME
                             ) {
                                 origParamTypes[idx] = param.type
                                 if (!isLazyValueType(param.type)) {
@@ -211,15 +211,15 @@ internal class CascadePureDagLowering(
                         if (!isLazyValueType(origReturn)) {
                             declaration.returnType = lazyCls.typeWith(origReturn)
                         }
-                        if (declaration.parameters.none { it.name.asString() == CascadeSignatureLowering.CONTEXT_PARAM_NAME }) {
+                        if (declaration.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }) {
                             declaration.addValueParameter {
-                                name = Name.identifier(CascadeSignatureLowering.CONTEXT_PARAM_NAME)
+                                name = Name.identifier(CONTEXT_PARAM_NAME)
                                 type = ctxCls.typeWith()
                                 origin = IrDeclarationOrigin.DEFINED
                                 kind = IrParameterKind.Regular
                             }
                             declaration.addValueParameter {
-                                name = Name.identifier(CascadeSignatureLowering.KEY_PARAM_NAME)
+                                name = Name.identifier(KEY_PARAM_NAME)
                                 type = pluginContext.irBuiltIns.intType
                                 origin = IrDeclarationOrigin.DEFINED
                                 kind = IrParameterKind.Regular
@@ -294,8 +294,8 @@ internal class CascadePureDagLowering(
         val origParamTypes = mutableMapOf<Int, IrType>()
         for ((idx, param) in owner.parameters.withIndex()) {
             if (param.kind == IrParameterKind.Regular &&
-                param.name.asString() != CascadeSignatureLowering.CONTEXT_PARAM_NAME &&
-                param.name.asString() != CascadeSignatureLowering.KEY_PARAM_NAME
+                param.name.asString() != CONTEXT_PARAM_NAME &&
+                param.name.asString() != KEY_PARAM_NAME
             ) {
                 origParamTypes[idx] = param.type
                 if (!isLazyValueType(param.type)) {
@@ -306,15 +306,15 @@ internal class CascadePureDagLowering(
         if (!isLazyValueType(origReturn)) {
             owner.returnType = lazyCls.typeWith(origReturn)
         }
-        if (owner.parameters.none { it.name.asString() == CascadeSignatureLowering.CONTEXT_PARAM_NAME }) {
+        if (owner.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }) {
             owner.addValueParameter {
-                name = Name.identifier(CascadeSignatureLowering.CONTEXT_PARAM_NAME)
+                name = Name.identifier(CONTEXT_PARAM_NAME)
                 type = ctxCls.typeWith()
                 origin = IrDeclarationOrigin.DEFINED
                 kind = IrParameterKind.Regular
             }
             owner.addValueParameter {
-                name = Name.identifier(CascadeSignatureLowering.KEY_PARAM_NAME)
+                name = Name.identifier(KEY_PARAM_NAME)
                 type = pluginContext.irBuiltIns.intType
                 origin = IrDeclarationOrigin.DEFINED
                 kind = IrParameterKind.Regular
@@ -1059,13 +1059,13 @@ internal class CascadePureDagLowering(
             kind = IrParameterKind.Regular
         }
         val innerCtxParam = mapFn.addValueParameter {
-            name = Name.identifier(CascadeSignatureLowering.CONTEXT_PARAM_NAME)
+            name = Name.identifier(CONTEXT_PARAM_NAME)
             type = ctxCls.typeWith()
             origin = IrDeclarationOrigin.DEFINED
             kind = IrParameterKind.Regular
         }
         mapFn.addValueParameter {
-            name = Name.identifier(CascadeSignatureLowering.KEY_PARAM_NAME)
+            name = Name.identifier(KEY_PARAM_NAME)
             type = pluginContext.irBuiltIns.intType
             origin = IrDeclarationOrigin.DEFINED
             kind = IrParameterKind.Regular
@@ -1316,14 +1316,14 @@ internal class CascadePureDagLowering(
 
         // Thread hidden `$context` and `$key` on the rebuilt call
         for ((idx, param) in targetFn.parameters.withIndex()) {
-            if (param.name.asString() == CascadeSignatureLowering.CONTEXT_PARAM_NAME) {
+            if (param.name.asString() == CONTEXT_PARAM_NAME) {
                 rebuilt.arguments[idx] = IrGetValueImpl(
                     UNDEFINED_OFFSET,
                     UNDEFINED_OFFSET,
                     contextParam.type,
                     contextParam.symbol,
                 )
-            } else if (param.name.asString() == CascadeSignatureLowering.KEY_PARAM_NAME) {
+            } else if (param.name.asString() == KEY_PARAM_NAME) {
                 rebuilt.arguments[idx] = buildNodeKeyExpr(enclosingFunction)
             }
         }
@@ -1689,7 +1689,7 @@ internal class CascadePureDagLowering(
         }
 
         val ctxParam = builderFn.addValueParameter {
-            name = Name.identifier(CascadeSignatureLowering.CONTEXT_PARAM_NAME)
+            name = Name.identifier(CONTEXT_PARAM_NAME)
             type = graphContextType
             origin = IrDeclarationOrigin.DEFINED
             kind = IrParameterKind.Regular
@@ -1942,7 +1942,7 @@ internal class CascadePureDagLowering(
         while (current != null) {
             if (current is IrFunction) {
                 val found = current.parameters.firstOrNull {
-                    it.name.asString() == CascadeSignatureLowering.KEY_PARAM_NAME
+                    it.name.asString() == KEY_PARAM_NAME
                 }
                 if (found != null) return found
             }
@@ -1952,4 +1952,9 @@ internal class CascadePureDagLowering(
     }
 
     private fun nextNodeKey(): Int = (++nodeKeySeq) * 0x9E3779B9.toInt()
+
+    companion object {
+        const val CONTEXT_PARAM_NAME = "\$context"
+        const val KEY_PARAM_NAME = "\$key"
+    }
 }
