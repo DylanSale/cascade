@@ -16,7 +16,6 @@
 
 package io.cascade.runtime
 
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
@@ -31,8 +30,8 @@ internal class CascadeContextElement(
     companion object Key : CoroutineContext.Key<CascadeContextElement>
 }
 
-private val unkeyedNodeSeq = AtomicInteger(0)
-private val unkeyedBatchSeq = AtomicInteger(0)
+private val unkeyedNodeSeq = CascadeAtomicInt(0)
+private val unkeyedBatchSeq = CascadeAtomicInt(0)
 
 /**
  * Retrieves the implicit [GraphContext] for the current `cascade { ... }` coroutine scope.

@@ -16,9 +16,7 @@
 
 package io.cascade.runtime
 
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.Volatile
 
 /**
  * Outcome status for a profiled Cascade node or batch round.
@@ -243,7 +241,7 @@ private fun escapeJson(value: String): String {
             '\t' -> sb.append("\\t")
 
             else -> if (ch.code < 0x20) {
-                sb.append("\\u%04x".format(ch.code))
+                sb.append("\\u").append(ch.code.toString(16).padStart(4, '0'))
             } else {
                 sb.append(ch)
             }
@@ -256,9 +254,9 @@ private fun escapeJson(value: String): String {
  * Thread-safe per-request collector attached to [DefaultGraphContext] only when profiling is enabled.
  */
 internal class CascadeProfileCollector {
-    private val originNanos: Long = System.nanoTime()
-    private val spanSeq = AtomicInteger(0)
-    private val batchSeq = AtomicInteger(0)
+    private val originNanos: Long = monotonicTimeNanos()
+    private val spanSeq = CascadeAtomicInt(0)
+    private val batchSeq = CascadeAtomicInt(0)
 
     private class MutableNodeRecord(
         val spanId: Int,
@@ -272,15 +270,15 @@ internal class CascadeProfileCollector {
         @Volatile
         var status: ProfileSpanStatus = ProfileSpanStatus.OK
 
-        val dependencies: MutableSet<Int> = ConcurrentHashMap.newKeySet()
-        val batchRounds = AtomicInteger(0)
+        val dependencies = CascadeConcurrentSet<Int>()
+        val batchRounds = CascadeAtomicInt(0)
     }
 
-    private val nodeRecords = ConcurrentHashMap<Int, MutableNodeRecord>()
-    private val batchRecords = CopyOnWriteArrayList<ProfileBatchRound>()
-    private val memoRecords = CopyOnWriteArrayList<ProfileMemoEvent>()
+    private val nodeRecords = CascadeConcurrentMap<Int, MutableNodeRecord>()
+    private val batchRecords = CascadeCopyOnWriteList<ProfileBatchRound>()
+    private val memoRecords = CascadeCopyOnWriteList<ProfileMemoEvent>()
 
-    private fun relativeNanos(): Long = maxOf(0L, System.nanoTime() - originNanos)
+    private fun relativeNanos(): Long = maxOf(0L, monotonicTimeNanos() - originNanos)
 
     fun startNodeSpan(location: String, parentSpanId: Int?): Int {
         val id = spanSeq.getAndIncrement()
@@ -350,7 +348,7 @@ internal class CascadeProfileCollector {
      */
     fun buildReport(): CascadeProfileReport {
         val totalDuration = relativeNanos()
-        val records = nodeRecords.values.sortedBy { it.spanId }
+        val records = nodeRecords.valuesSnapshot().sortedBy { it.spanId }
 
         // Build adjacency lists for work nodes (excluding root span 0 from CPM makespan so parallel
         // children compete directly against each other rather than being masked by root's container duration).
@@ -362,9 +360,9 @@ internal class CascadeProfileCollector {
 
         for (rec in workNodes) {
             durationById[rec.spanId] = maxOf(0L, rec.endNanos - rec.startNanos)
-            val validDeps = rec.dependencies.filter { it in workIds }.sorted()
+            val validDeps = rec.dependencies.snapshot().filter { it in workIds }.sorted()
             depsById[rec.spanId] = validDeps
-            dependentsById.putIfAbsent(rec.spanId, mutableListOf())
+            dependentsById.getOrPut(rec.spanId) { mutableListOf() }
         }
         for ((consumerId, deps) in depsById) {
             for (depId in deps) {
@@ -440,7 +438,7 @@ internal class CascadeProfileCollector {
                 endNanos = rec.endNanos,
                 durationNanos = dur,
                 status = rec.status,
-                dependencySpanIds = rec.dependencies.sorted(),
+                dependencySpanIds = rec.dependencies.snapshot().sorted(),
                 criticalPath = isCritical,
                 slackNanos = slack,
                 dragNanos = drag,

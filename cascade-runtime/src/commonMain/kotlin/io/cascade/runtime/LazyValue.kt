@@ -22,8 +22,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -79,7 +78,7 @@ internal class LazyValueImpl<T>(
     private val compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T,
 ) : LazyValue<T> {
 
-    private val lock = Any()
+    private val lock = CascadeLock()
     private var deferred: Deferred<T>? = null
     private var reservedTickets: List<StreamTicket<*>>? = null
     private var completed: Boolean = false
@@ -89,7 +88,7 @@ internal class LazyValueImpl<T>(
     private var profileSpanId: Int? = null
 
     fun reserveTicketsOnce(): List<StreamTicket<*>> {
-        synchronized(lock) {
+        withLock(lock) {
             return reservedTickets ?: onReserveTickets().also { reservedTickets = it }
         }
     }
@@ -97,7 +96,7 @@ internal class LazyValueImpl<T>(
     @Volatile
     private var parentTracePrefix: List<String> = emptyList()
 
-    private fun drainWaitersOnCompletion(): List<RoundWaitToken> = synchronized(lock) {
+    private fun drainWaitersOnCompletion(): List<RoundWaitToken> = withLock(lock) {
         completed = true
         val drained = waiters.toList()
         waiters.clear()
@@ -113,7 +112,7 @@ internal class LazyValueImpl<T>(
         val defaultCtx = context as? DefaultGraphContext
         val profiler = defaultCtx?.profiler
         val spanId: Int?
-        synchronized(lock) {
+        withLock(lock) {
             if (deferred == null && callerTrace.isNotEmpty()) {
                 parentTracePrefix = callerTrace
             }
@@ -127,7 +126,7 @@ internal class LazyValueImpl<T>(
             spanId = profiler?.startNodeSpan(location = location, parentSpanId = null)
             profileSpanId = spanId
         }
-        // Recurse into dependencies OUTSIDE synchronized(lock) to prevent AB-BA monitor deadlocks
+        // Recurse into dependencies OUTSIDE withLock(lock) to prevent AB-BA monitor deadlocks
         for (dep in depsToPrefetch) {
             if (dep is LazyValueImpl<*>) {
                 dep.prefetchWithTrace(context, childTrace)
@@ -137,7 +136,7 @@ internal class LazyValueImpl<T>(
         }
         val coordinator = defaultCtx?.roundCoordinator
         val taskElement = CascadeTrackedTaskElement()
-        val taskFinished = AtomicBoolean(false)
+        val taskFinished = CascadeAtomicBoolean(false)
         coordinator?.onTaskStarted()
         val job = context.coroutineScope.launch(
             CascadeContextElement(context) + taskElement,
@@ -224,7 +223,7 @@ internal class LazyValueImpl<T>(
             return def.await()
         }
         val token = RoundWaitToken(coordinator, isTracked = true)
-        val registered = synchronized(lock) {
+        val registered = withLock(lock) {
             if (completed) {
                 false
             } else {
@@ -261,7 +260,7 @@ internal class ValueGateImpl<T>(
     private val tickets: List<StreamTicket<*>>,
 ) : ValueGate<T> {
 
-    private val state = AtomicReference(GateState.RESERVED)
+    private val state = CascadeAtomicRef(GateState.RESERVED)
 
     override fun triggerEarlyPrefetch() {
         if (state.compareAndSet(GateState.RESERVED, GateState.OPENED) || state.get() == GateState.OPENED) {

@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.Volatile
 
 /**
  * Result of pulling the next element from a [StreamCursor].
@@ -164,14 +164,14 @@ public suspend fun <T> WarmStream<T>.awaitCollectToList(context: GraphContext): 
  */
 @InternalCascadeApi
 public class GatedEvictingLog<T> {
-    private val lock = Any()
+    private val lock = CascadeLock()
     private val buffer = ArrayDeque<T>()
     private var baseOffset: Int = 0
     private var totalEmitted: Int = 0
     private var completed: Boolean = false
     private var failure: Throwable? = null
     private val consumerOffsets = mutableMapOf<Int, Int>()
-    private val nextTicketId = AtomicInteger(0)
+    private val nextTicketId = CascadeAtomicInt(0)
     private val waiters = mutableListOf<CompletableDeferred<Unit>>()
     private val spaceWaiters = mutableListOf<CompletableDeferred<Unit>>()
 
@@ -180,16 +180,16 @@ public class GatedEvictingLog<T> {
         private set
 
     public val currentWindowSize: Int
-        get() = synchronized(lock) { buffer.size }
+        get() = withLock(lock) { buffer.size }
 
-    public fun registerTicket(initialOffset: Int = 0): Int = synchronized(lock) {
+    public fun registerTicket(initialOffset: Int = 0): Int = withLock(lock) {
         val id = nextTicketId.incrementAndGet()
         consumerOffsets[id] = initialOffset
         id
     }
 
     public fun advanceTicket(ticketId: Int, newOffset: Int) {
-        synchronized(lock) {
+        withLock(lock) {
             if (consumerOffsets.containsKey(ticketId)) {
                 consumerOffsets[ticketId] = newOffset
                 evictLocked()
@@ -198,7 +198,7 @@ public class GatedEvictingLog<T> {
     }
 
     public fun releaseTicket(ticketId: Int) {
-        synchronized(lock) {
+        withLock(lock) {
             consumerOffsets.remove(ticketId)
             evictLocked()
         }
@@ -208,7 +208,7 @@ public class GatedEvictingLog<T> {
         while (true) {
             val spaceWaiter: CompletableDeferred<Unit>?
             val toNotify: List<CompletableDeferred<Unit>>?
-            synchronized(lock) {
+            withLock(lock) {
                 val minOffset = consumerOffsets.values.minOrNull() ?: totalEmitted
                 if (consumerOffsets.isNotEmpty() && totalEmitted < minOffset) {
                     totalEmitted++
@@ -242,7 +242,7 @@ public class GatedEvictingLog<T> {
 
     public fun markCompleted() {
         val toNotify: List<CompletableDeferred<Unit>>
-        synchronized(lock) {
+        withLock(lock) {
             completed = true
             toNotify = waiters.toList()
             waiters.clear()
@@ -253,7 +253,7 @@ public class GatedEvictingLog<T> {
     public fun markFailed(t: Throwable) {
         val toNotify: List<CompletableDeferred<Unit>>
         val spaceToNotify: List<CompletableDeferred<Unit>>
-        synchronized(lock) {
+        withLock(lock) {
             failure = t
             completed = true
             toNotify = waiters.toList()
@@ -268,7 +268,7 @@ public class GatedEvictingLog<T> {
     public suspend fun readAt(ticketId: Int, index: Int): CursorResult<T> {
         while (true) {
             val waiter: CompletableDeferred<Unit>
-            synchronized(lock) {
+            withLock(lock) {
                 if (index < totalEmitted) {
                     val bufIdx = index - baseOffset
                     val item = buffer[bufIdx]
@@ -317,7 +317,7 @@ public class WarmStreamBlueprint<T>(
 ) : WarmStream<T> {
 
     private val log = GatedEvictingLog<T>()
-    private val lock = Any()
+    private val lock = CascadeLock()
     private var hasConsumers = false
     private var sealed = false
     private var producerJob: Job? = null
@@ -327,7 +327,7 @@ public class WarmStreamBlueprint<T>(
 
     public fun registerConsumer(): StreamTicket<T> {
         val ticketId = log.registerTicket(0)
-        synchronized(lock) {
+        withLock(lock) {
             hasConsumers = true
         }
         return object : StreamTicket<T> {
@@ -344,7 +344,7 @@ public class WarmStreamBlueprint<T>(
 
     public override fun openCursor(context: GraphContext): StreamCursor<T> {
         val ticketId = log.registerTicket(0)
-        synchronized(lock) {
+        withLock(lock) {
             hasConsumers = true
         }
         ensureProducerStartedIfSealed()
@@ -352,7 +352,7 @@ public class WarmStreamBlueprint<T>(
     }
 
     public fun seal() {
-        synchronized(lock) {
+        withLock(lock) {
             sealed = true
             if (hasConsumers) {
                 startProducerLocked()
@@ -361,7 +361,7 @@ public class WarmStreamBlueprint<T>(
     }
 
     private fun ensureProducerStartedIfSealed() {
-        synchronized(lock) {
+        withLock(lock) {
             if (sealed && producerJob == null) {
                 startProducerLocked()
             }
@@ -623,12 +623,12 @@ internal class InstrumentedStreamPairImpl<T, M, D>(
     private val computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M,
 ) {
     private val metricLog = GatedEvictingLog<Triple<T, Int, Long>>()
-    private val tapOpened = AtomicInteger(0)
+    private val tapOpened = CascadeAtomicInt(0)
 
     private inner class ResultStream : WarmStream<T> {
         public override fun openCursor(context: GraphContext): StreamCursor<T> {
             val upCursor = upstream.openCursor(context)
-            val startNs = System.nanoTime()
+            val startNs = monotonicTimeNanos()
             var index = 0
             return object : StreamCursor<T> {
                 override suspend fun skip(count: Int) {
@@ -645,7 +645,7 @@ internal class InstrumentedStreamPairImpl<T, M, D>(
                         return CursorResult.Done
                     }
                     if (tapOpened.get() > 0) {
-                        metricLog.append(Triple(res.value, index, System.nanoTime() - startNs))
+                        metricLog.append(Triple(res.value, index, monotonicTimeNanos() - startNs))
                     }
                     index++
                     return res

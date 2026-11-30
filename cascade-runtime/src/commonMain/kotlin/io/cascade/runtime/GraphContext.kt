@@ -26,10 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.Collections
-import java.util.IdentityHashMap
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
@@ -70,7 +67,7 @@ internal class RoundWaitToken(
     private val coordinator: RoundCoordinator,
     private val isTracked: Boolean,
 ) {
-    private val resumed = AtomicBoolean(false)
+    private val resumed = CascadeAtomicBoolean(false)
 
     fun transferToActive() {
         if (isTracked && resumed.compareAndSet(false, true)) {
@@ -95,25 +92,24 @@ internal class RoundWaitToken(
  */
 @OptIn(InternalCascadeApi::class)
 internal class RoundCoordinator {
-    private val lock = Any()
+    private val lock = CascadeLock()
     private var activeTasks: Int = 0
-    private val pendingSchedulers: MutableSet<BatchGroupScheduler<*, *>> =
-        Collections.newSetFromMap(IdentityHashMap())
+    private val pendingSchedulers = CascadeIdentitySet<BatchGroupScheduler<*, *>>()
 
     fun onTaskStarted() {
-        synchronized(lock) {
+        withLock(lock) {
             activeTasks++
         }
     }
 
     fun onTaskResumed() {
-        synchronized(lock) {
+        withLock(lock) {
             activeTasks++
         }
     }
 
     fun onTaskFinished() {
-        val toFlush = synchronized(lock) {
+        val toFlush = withLock(lock) {
             if (activeTasks > 0) {
                 activeTasks--
             }
@@ -123,7 +119,7 @@ internal class RoundCoordinator {
     }
 
     fun decrementActiveOnly() {
-        synchronized(lock) {
+        withLock(lock) {
             if (activeTasks > 0) {
                 activeTasks--
             }
@@ -131,7 +127,7 @@ internal class RoundCoordinator {
     }
 
     fun decrementActiveAndRegisterBatch(scheduler: BatchGroupScheduler<*, *>) {
-        synchronized(lock) {
+        withLock(lock) {
             if (activeTasks > 0) {
                 activeTasks--
             }
@@ -140,13 +136,13 @@ internal class RoundCoordinator {
     }
 
     fun registerPendingBatch(scheduler: BatchGroupScheduler<*, *>) {
-        synchronized(lock) {
+        withLock(lock) {
             pendingSchedulers.add(scheduler)
         }
     }
 
     fun checkQuiescence() {
-        val toFlush = synchronized(lock) {
+        val toFlush = withLock(lock) {
             drainIfQuiescentLocked()
         }
         flushAll(toFlush)
@@ -156,9 +152,7 @@ internal class RoundCoordinator {
         if (activeTasks != 0 || pendingSchedulers.isEmpty()) {
             return emptyList()
         }
-        val drained = pendingSchedulers.toList()
-        pendingSchedulers.clear()
-        return drained
+        return pendingSchedulers.drainAll()
     }
 
     private fun flushAll(schedulers: List<BatchGroupScheduler<*, *>>) {
@@ -446,10 +440,10 @@ internal class DefaultGraphContext(
 
     internal val roundCoordinator = RoundCoordinator()
 
-    private val nodes = ConcurrentHashMap<Int, LazyValue<*>>()
-    private val streamBlueprints = ConcurrentHashMap<Int, WarmStreamBlueprint<*>>()
-    private val memoSlotCache = ConcurrentHashMap<MemoizeKey, CompletableDeferred<Any?>>()
-    private val batchSchedulers = ConcurrentHashMap<String, BatchGroupScheduler<*, *>>()
+    private val nodes = CascadeConcurrentMap<Int, LazyValue<*>>()
+    private val streamBlueprints = CascadeConcurrentMap<Int, WarmStreamBlueprint<*>>()
+    private val memoSlotCache = CascadeConcurrentMap<MemoizeKey, CompletableDeferred<Any?>>()
+    private val batchSchedulers = CascadeConcurrentMap<String, BatchGroupScheduler<*, *>>()
 
     @Suppress("UNCHECKED_CAST")
     override fun <T> node(
@@ -517,7 +511,7 @@ internal class DefaultGraphContext(
     } as BatchGroupScheduler<K, V>
 
     override fun sealBlueprints() {
-        for (blueprint in streamBlueprints.values) {
+        for (blueprint in streamBlueprints.valuesSnapshot()) {
             blueprint.seal()
         }
     }

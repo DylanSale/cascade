@@ -15,50 +15,68 @@
  */
 
 plugins {
-    alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.kotlin.multiplatform)
     `maven-publish`
-}
-
-java {
-    sourceCompatibility = JavaVersion.VERSION_21
-    targetCompatibility = JavaVersion.VERSION_21
 }
 
 kotlin {
     explicitApi()
     jvmToolchain(25)
+    applyDefaultHierarchyTemplate()
+
     compilerOptions {
         allWarningsAsErrors.set(true)
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+        freeCompilerArgs.add("-Xexpect-actual-classes")
     }
-}
 
-dependencies {
-    implementation(libs.kotlin.stdlib)
-    api(libs.kotlinx.coroutines.core)
-
-    testImplementation(libs.kotlin.test.junit5)
-    testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(libs.junit.jupiter)
-    testImplementation(libs.kotest.property)
-    testImplementation(libs.lincheck)
-    testRuntimeOnly(libs.junit.platform.launcher)
-}
-
-tasks.test {
-    useJUnitPlatform()
-}
-
-publishing {
-    publications {
-        create<MavenPublication>("maven") {
-            from(components["java"])
+    jvm {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+        }
+        testRuns.named("test") {
+            executionTask.configure {
+                useJUnitPlatform()
+            }
         }
     }
-}
 
-tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin") {
-    compilerOptions {
-        optIn.add("io.cascade.runtime.InternalCascadeApi")
+    js {
+        nodejs()
+    }
+
+    iosArm64()
+    iosSimulatorArm64()
+    iosX64()
+    linuxX64()
+
+    targets.configureEach {
+        compilations.configureEach {
+            if (name.contains("test", ignoreCase = true)) {
+                compileTaskProvider.configure {
+                    compilerOptions {
+                        optIn.add("io.cascade.runtime.InternalCascadeApi")
+                    }
+                }
+            }
+        }
+    }
+
+    sourceSets {
+        commonMain.dependencies {
+            api(libs.kotlinx.coroutines.core)
+        }
+
+        commonTest.dependencies {
+            implementation(libs.kotlin.test)
+            implementation(libs.kotlinx.coroutines.test)
+        }
+
+        jvmTest.dependencies {
+            implementation(libs.kotlin.test.junit5)
+            implementation(libs.junit.jupiter)
+            implementation(libs.kotest.property)
+            implementation(libs.lincheck)
+            runtimeOnly(libs.junit.platform.launcher)
+        }
     }
 }

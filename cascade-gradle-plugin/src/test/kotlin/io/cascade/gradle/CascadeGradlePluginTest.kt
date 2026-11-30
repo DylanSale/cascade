@@ -16,8 +16,10 @@
 
 package io.cascade.gradle
 
+import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class CascadeGradlePluginTest {
 
@@ -29,5 +31,13 @@ class CascadeGradlePluginTest {
         assertEquals("io.cascade", artifact.groupId)
         assertEquals("cascade-compiler", artifact.artifactId)
         assertEquals("0.1.0-SNAPSHOT", artifact.version)
+    }
+
+    @Test
+    fun `plugin supports JVM, JS, Native (iOS), and Common Kotlin Multiplatform targets`() {
+        assertTrue(KotlinPlatformType.common in CascadeGradlePlugin.SUPPORTED_PLATFORMS)
+        assertTrue(KotlinPlatformType.jvm in CascadeGradlePlugin.SUPPORTED_PLATFORMS)
+        assertTrue(KotlinPlatformType.js in CascadeGradlePlugin.SUPPORTED_PLATFORMS)
+        assertTrue(KotlinPlatformType.native in CascadeGradlePlugin.SUPPORTED_PLATFORMS)
     }
 }
