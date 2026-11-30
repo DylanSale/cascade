@@ -33,7 +33,7 @@ kotlin {
 }
 
 application {
-    mainClass.set("io.cascade.examples.petshop.PetShopSseServerKt")
+    mainClass.set("com.mindphunk.cascade.examples.petshop.PetShopSseServerKt")
 }
 
 dependencies {

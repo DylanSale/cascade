@@ -1,6 +1,6 @@
 # Cascade Architecture
 
-Cascade (`io.cascade`) is a standalone Kotlin K2 compiler plugin, coroutine runtime, Gradle plugin, and Lean 4 formal verification library. It lets developers write sequential, idiomatic Kotlin `suspend` functions while automatically lowering them into a pull-based, lazily evaluated, proactively parallel Applicative Directed Acyclic Graph (DAG).
+Cascade (`com.mindphunk.cascade`) is a standalone Kotlin K2 compiler plugin, coroutine runtime, Gradle plugin, and Lean 4 formal verification library. It lets developers write sequential, idiomatic Kotlin `suspend` functions while automatically lowering them into a pull-based, lazily evaluated, proactively parallel Applicative Directed Acyclic Graph (DAG).
 
 ## Module Layout
 
@@ -8,7 +8,7 @@ Cascade (`io.cascade`) is a standalone Kotlin K2 compiler plugin, coroutine runt
 | :--- | :--- |
 | **`:cascade-runtime`** | Coroutine primitives (`LazyValue`, `ValueGate`, `GraphContext`, `MemoSlot`, `WarmStream`, `GatedEvictingLog`, `RandomAccessSource`, `SideTap`, `BatchGroupScheduler`), annotations (`@Cascade`, `@Memoize`, `@BatchGroup`), synthesized `CascadeStackTrace` / `CascadeExecutionException`, and stall watchdog. |
 | **`:cascade-compiler`** | Kotlin K2 compiler plugin (`CascadePluginRegistrar`) implementing FIR static checkers, DI-agnostic FIR descriptor hooks, multi-pass IR lowerings, and the optional Lean 4 `verifyIr` translation validator (`CascadeIrVerifier`). |
-| **`:cascade-gradle-plugin`** | Gradle `KotlinCompilerPluginSupportPlugin` (`id("io.cascade")`) exposing `cascade { verifyIr.set(...) }` configuration. |
+| **`:cascade-gradle-plugin`** | Gradle `KotlinCompilerPluginSupportPlugin` (`id("com.mindphunk.cascade")`) exposing `cascade { verifyIr.set(...) }` configuration. |
 | **`cascade-proof/`** | Standalone Lean 4 (`4.36.0`) formalization (`CascadeProof.lean`) proving functional, concurrency, error-recovery, and deadlock-freedom invariants with zero `sorry`s. |
 
 ## K2 Compiler Pipeline
@@ -34,7 +34,7 @@ Passes run in deterministic order inside `CascadeIrGenerationExtension`:
    - **Control-Flow Safety Guards**: `collectDemands` never hoists demands past an early `return`/`throw`, across short-circuit `&&`/`||`/Elvis `?:` right-hand sides, out of `for`/`while` loops or nested lambdas, or out of `catch`/`finally` blocks.
 3. **`CascadeMemoizeLowering`**: Lowers `@Cascade @Memoize` functions to an atomic `MemoSlot` (`acquireMemoSlot` / `completeMemoSlot` / `failMemoSlot`) keyed by `(functionFqName, regularArgs)` within the active `GraphContext`.
 4. **`CascadeBatchGroupLowering`**: Lowers `@Cascade @BatchGroup` functions to route requests through `GraphContext.batchQueue(...)` (`BatchGroupScheduler`).
-5. **`CascadeIrVerifier` (optional `-P plugin:io.cascade.compiler:verifyIr=true`)**: Snapshots each `@Cascade` function's IR before and after `CascadeDemandHoister`, emits a `.lean` obligation certificate, and invokes Lean 4 with the `cascade_verify` tactic to machine-check equivalence, latch monotonicity, `finally`-scoped gate cleanup, and Phase-1/Phase-2 variable data-race freedom.
+5. **`CascadeIrVerifier` (optional `-P plugin:com.mindphunk.cascade.compiler:verifyIr=true`)**: Snapshots each `@Cascade` function's IR before and after `CascadeDemandHoister`, emits a `.lean` obligation certificate, and invokes Lean 4 with the `cascade_verify` tactic to machine-check equivalence, latch monotonicity, `finally`-scoped gate cleanup, and Phase-1/Phase-2 variable data-race freedom.
 
 ## Runtime Concurrency & Memory Architecture
 

@@ -1,6 +1,6 @@
 # AGENTS.md — Cascade Engineering Guide
 
-This repository implements **Cascade** (`io.cascade`), a Kotlin K2 compiler plugin, coroutine runtime, Gradle plugin, and Lean 4 formal verification suite.
+This repository implements **Cascade** (`com.mindphunk.cascade`), a Kotlin K2 compiler plugin, coroutine runtime, Gradle plugin, and Lean 4 formal verification suite.
 
 ## Documentation Index
 

@@ -54,7 +54,7 @@ kotlin {
             if (name.contains("test", ignoreCase = true)) {
                 compileTaskProvider.configure {
                     compilerOptions {
-                        optIn.add("io.cascade.runtime.InternalCascadeApi")
+                        optIn.add("com.mindphunk.cascade.runtime.InternalCascadeApi")
                     }
                 }
             }

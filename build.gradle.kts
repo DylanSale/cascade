@@ -21,7 +21,7 @@ plugins {
 }
 
 allprojects {
-    group = "io.cascade"
+    group = "com.mindphunk.cascade"
     version = "0.1.0-SNAPSHOT"
 
     repositories {
@@ -62,7 +62,7 @@ spotless {
         suppressLintsFor {
             step = "ktlint"
             shortCode = "standard:property-naming"
-            path = "cascade-compiler/src/main/kotlin/io/cascade/compiler/fir/CascadeDiagnostics.kt"
+            path = "cascade-compiler/src/main/kotlin/com/mindphunk/cascade/compiler/fir/CascadeDiagnostics.kt"
         }
         licenseHeader(apacheLicenseHeader)
         trimTrailingWhitespace()

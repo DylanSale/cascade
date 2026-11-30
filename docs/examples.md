@@ -138,7 +138,7 @@ suspend fun loadWithFallback(
 
 ```kotlin
 plugins {
-    id("io.cascade")
+    id("com.mindphunk.cascade")
 }
 
 cascade {

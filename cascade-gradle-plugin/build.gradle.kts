@@ -37,8 +37,8 @@ kotlin {
 gradlePlugin {
     plugins {
         create("cascade") {
-            id = "io.cascade"
-            implementationClass = "io.cascade.gradle.CascadeGradlePlugin"
+            id = "com.mindphunk.cascade"
+            implementationClass = "com.mindphunk.cascade.gradle.CascadeGradlePlugin"
             displayName = "Cascade Kotlin Compiler Plugin"
             description = "Transforms @Cascade Kotlin functions into a lazy, proactively parallel Applicative DAG."
         }

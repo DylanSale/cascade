@@ -1,0 +1,219 @@
+/*
+ * Copyright 2026 Dylan Sale
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.mindphunk.cascade.runtime
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class DeterministicBatchingTest {
+
+    @Test
+    fun `single-wave BatchLoader flushes immediately on quiescence without waiting for windowMs`() = runBlocking(Dispatchers.Default) {
+        val batchCalls = AtomicInteger(0)
+        val batchSizes = CopyOnWriteArrayList<Int>()
+        // Huge 60-second fallback window proves quiescence triggers the flush, not the timer
+        val userLoader = BatchLoader<String, String>(groupName = "users-q1", windowMs = 60_000L) { ids ->
+            batchCalls.incrementAndGet()
+            batchSizes.add(ids.size)
+            ids.associateWith { "User-$it" }
+        }
+
+        val result = withTimeout(2_000L) {
+            cascade {
+                val u1 = cascadeValue { userLoader.load("u1") }
+                val u2 = cascadeValue { userLoader.load("u2") }
+                val u3 = cascadeValue { userLoader.load("u3") }
+                listOf(u1, u2, u3).awaitAll()
+            }
+        }
+
+        assertEquals(listOf("User-u1", "User-u2", "User-u3"), result)
+        assertEquals(1, batchCalls.get(), "All 3 concurrent keys must coalesce into a single quiescent batch")
+        assertEquals(listOf(3), batchSizes.toList())
+    }
+
+    @Test
+    fun `multi-wave deterministic batching coalesces wave 1 and wave 2 into one batch each with 60s windowMs`() = runBlocking(Dispatchers.Default) {
+        val userBatchCalls = AtomicInteger(0)
+        val userBatchSizes = CopyOnWriteArrayList<Int>()
+        val orgBatchCalls = AtomicInteger(0)
+        val orgBatchSizes = CopyOnWriteArrayList<Int>()
+
+        val userLoader = BatchLoader<String, String>(groupName = "users-w1", windowMs = 60_000L) { ids ->
+            userBatchCalls.incrementAndGet()
+            userBatchSizes.add(ids.size)
+            ids.associateWith { "org-for-$it" }
+        }
+        val orgLoader = BatchLoader<String, String>(groupName = "orgs-w2", windowMs = 60_000L) { orgIds ->
+            orgBatchCalls.incrementAndGet()
+            orgBatchSizes.add(orgIds.size)
+            orgIds.associateWith { "OrgName($it)" }
+        }
+
+        val result = withTimeout(2_000L) {
+            cascade {
+                val r1 = cascadeValue {
+                    val orgId = userLoader.load("u1")
+                    orgLoader.load(orgId)
+                }
+                val r2 = cascadeValue {
+                    val orgId = userLoader.load("u2")
+                    orgLoader.load(orgId)
+                }
+                val r3 = cascadeValue {
+                    val orgId = userLoader.load("u3")
+                    orgLoader.load(orgId)
+                }
+                listOf(r1, r2, r3).awaitAll()
+            }
+        }
+
+        assertEquals(
+            listOf("OrgName(org-for-u1)", "OrgName(org-for-u2)", "OrgName(org-for-u3)"),
+            result,
+        )
+        assertEquals(1, userBatchCalls.get(), "Wave 1 must execute in a single batch")
+        assertEquals(listOf(3), userBatchSizes.toList())
+        assertEquals(1, orgBatchCalls.get(), "Wave 2 must execute in a single batch via atomic waiter handoff")
+        assertEquals(listOf(3), orgBatchSizes.toList())
+    }
+
+    @Test
+    fun `single-key cascadeBatch call with no siblings flushes immediately with zero timer wait`() = runBlocking(Dispatchers.Default) {
+        val calls = AtomicInteger(0)
+        val result = withTimeout(1_000L) {
+            cascade {
+                cascadeBatch("solo-key", "k42", windowMs = 60_000L) { keys ->
+                    calls.incrementAndGet()
+                    keys.associateWith { "val-$it" }
+                }
+            }
+        }
+
+        assertEquals("val-k42", result)
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun `windowMs fallback flushes batch promptly even while sibling node is blocked on unrelated slow IO`() = runBlocking(Dispatchers.Default) {
+        val slowFinished = AtomicBoolean(false)
+        val batchFlushedBeforeSlowFinished = AtomicBoolean(false)
+
+        val result = withTimeout(2_000L) {
+            cascade {
+                val slow = cascadeValue {
+                    delay(150L)
+                    slowFinished.set(true)
+                    "slow-done"
+                }
+                val fast = cascadeValue {
+                    cascadeBatch("fast-fallback", "k1", windowMs = 15L) { keys ->
+                        batchFlushedBeforeSlowFinished.set(!slowFinished.get())
+                        keys.associateWith { "fast-$it" }
+                    }
+                }
+                listOf(slow, fast).awaitAll()
+            }
+        }
+
+        assertEquals(listOf("slow-done", "fast-k1"), result)
+        assertTrue(
+            batchFlushedBeforeSlowFinished.get(),
+            "Fallback windowMs timer must flush batch without waiting for unrelated slow I/O",
+        )
+    }
+
+    @Test
+    fun `shared BatchLoader isolates batch queues across concurrent cascade requests`() = runBlocking(Dispatchers.Default) {
+        val seenBatches = CopyOnWriteArrayList<List<String>>()
+        val sharedLoader = BatchLoader<String, String>(windowMs = 60_000L) { ids ->
+            seenBatches.add(ids.sorted())
+            ids.associateWith { "V-$it" }
+        }
+
+        val (reqA, reqB) = withTimeout(2_000L) {
+            val a = async {
+                cascade {
+                    val n1 = cascadeValue { sharedLoader.load("a1") }
+                    val n2 = cascadeValue { sharedLoader.load("a2") }
+                    listOf(n1, n2).awaitAll()
+                }
+            }
+            val b = async {
+                cascade {
+                    val n1 = cascadeValue { sharedLoader.load("b1") }
+                    val n2 = cascadeValue { sharedLoader.load("b2") }
+                    listOf(n1, n2).awaitAll()
+                }
+            }
+            a.await() to b.await()
+        }
+
+        assertEquals(listOf("V-a1", "V-a2"), reqA)
+        assertEquals(listOf("V-b1", "V-b2"), reqB)
+        assertEquals(2, seenBatches.size, "Each request must flush its own isolated batch")
+        assertTrue(seenBatches.contains(listOf("a1", "a2")))
+        assertTrue(seenBatches.contains(listOf("b1", "b2")))
+    }
+
+    @Test
+    fun `batch failure propagates cleanly without leaving RoundCoordinator stuck`() = runBlocking(Dispatchers.Default) {
+        val failLoader = BatchLoader<String, String>(groupName = "fail-group", windowMs = 60_000L) {
+            throw IllegalStateException("backend down")
+        }
+        val okLoader = BatchLoader<String, String>(groupName = "ok-group", windowMs = 60_000L) { ids ->
+            ids.associateWith { "ok-$it" }
+        }
+
+        val recovered = withTimeout(2_000L) {
+            cascade {
+                val bad = cascadeValue { failLoader.load("bad") }
+                assertFailsWith<CascadeExecutionException> { bad.await() }
+                // Subsequent wave in the same graph must still reach quiescence immediately
+                val g1 = cascadeValue { okLoader.load("g1") }
+                val g2 = cascadeValue { okLoader.load("g2") }
+                listOf(g1, g2).awaitAll()
+            }
+        }
+
+        assertEquals(listOf("ok-g1", "ok-g2"), recovered)
+    }
+
+    @Test
+    fun `cascadeBatchAll handles empty keys without invoking batchFn`() = runBlocking(Dispatchers.Default) {
+        val invoked = AtomicBoolean(false)
+        val result = cascade {
+            cascadeBatchAll<String, String>("empty-group", emptyList(), windowMs = 60_000L) { keys ->
+                invoked.set(true)
+                keys.associateWith { it }
+            }
+        }
+        assertEquals(emptyMap(), result)
+        assertFalse(invoked.get())
+    }
+}

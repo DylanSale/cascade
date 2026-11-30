@@ -71,6 +71,6 @@ publishing {
 
 tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin") {
     compilerOptions {
-        optIn.add("io.cascade.runtime.InternalCascadeApi")
+        optIn.add("com.mindphunk.cascade.runtime.InternalCascadeApi")
     }
 }
