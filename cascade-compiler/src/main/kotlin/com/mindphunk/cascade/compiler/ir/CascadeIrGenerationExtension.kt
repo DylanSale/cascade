@@ -52,6 +52,7 @@ internal class CascadeIrGenerationExtension(
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         checkAcyclicCascadeCallGraph(moduleFragment)
         CascadeSignatureLowering(pluginContext).lower(moduleFragment)
+        CascadePureDagLowering(pluginContext).lower(moduleFragment)
 
         val verifier = if (verifyIr) CascadeIrVerifier(leanBinary, leanProofDir) else null
         if (verifier != null) {

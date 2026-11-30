@@ -79,6 +79,7 @@ internal class CascadeSignatureLowering(
                     val isCascadeFn = declaration.hasAnnotation(cascadeFqName) ||
                         declaration.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
                     if (isCascadeFn &&
+                        declaration.isSuspend &&
                         declaration.parameters.none { it.name.asString() == CONTEXT_PARAM_NAME }
                     ) {
                         val originalParamCount = declaration.parameters.size
@@ -132,7 +133,7 @@ internal class CascadeSignatureLowering(
                         // Mirror Compose's external-symbol transformer: patch the external stub once so call sites match
                         // the compiled JVM bytecode signature of Module A (excluding built-in com.mindphunk.cascade.runtime DSL fns).
                         val isRuntimeBuiltin = owner.fqNameWhenAvailable?.asString()?.startsWith("com.mindphunk.cascade.runtime.") == true
-                        val isExternalCascade = !isRuntimeBuiltin && (
+                        val isExternalCascade = !isRuntimeBuiltin && owner.isSuspend && (
                             owner.hasAnnotation(cascadeFqName) ||
                                 owner.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
                             )

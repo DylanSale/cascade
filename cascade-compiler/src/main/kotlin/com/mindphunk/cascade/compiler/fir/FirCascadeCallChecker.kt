@@ -38,6 +38,8 @@ internal val BATCH_GROUP_ANNOTATION_CLASS_ID = ClassId.topLevel(FqName("com.mind
 internal val CASCADE_ENTRY_FQ_NAMES = setOf(
     FqName("com.mindphunk.cascade.runtime.cascade"),
     FqName("com.mindphunk.cascade.runtime.cascadeWithContext"),
+    FqName("com.mindphunk.cascade.runtime.cascadeGraph"),
+    FqName("com.mindphunk.cascade.runtime.cascadeGraphProfiled"),
 )
 
 /**

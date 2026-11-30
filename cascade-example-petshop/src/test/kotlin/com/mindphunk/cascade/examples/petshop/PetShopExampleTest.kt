@@ -148,4 +148,27 @@ class PetShopExampleTest {
             assertTrue(perfettoJson.contains("\"Batch Rounds\""))
         }
     }
+
+    @Test
+    fun `pure non-suspending @Cascade PetShop DAG hydrates in parallel and lazily prunes vet history`() = runBlocking(Dispatchers.Default) {
+        val backends = PetShopBackends(catalogSize = 100, simulatedRpcDelayMs = 10L)
+        val summary = backends.fetchCatalogEntry(7)
+        val pureDag = PurePetShopDag(backends)
+
+        val res = pureDag.runHydration(
+            summary = summary,
+            userId = "dylan",
+            currency = "AUD",
+            includeVetHistory = false,
+        )
+
+        assertEquals("pet-7", res.value.petId)
+        assertEquals(null, res.value.vetSummary)
+        assertEquals(1, backends.userPrefRpcCount.get())
+        assertEquals(1, backends.exchangeRateRpcCount.get())
+        assertEquals(1, backends.shelterBatchRpcCount.get())
+        assertEquals(1, backends.inventoryBatchRpcCount.get())
+        assertEquals(0, backends.vetBatchRpcCount.get(), "Vet history must be lazily pruned")
+        assertTrue(res.profile.toPerfettoJson().contains("\"Critical Path\""))
+    }
 }

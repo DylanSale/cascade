@@ -228,8 +228,7 @@ class CascadeCompilerReviewFixesTest {
             fileName = "NonSuspendCascade.kt",
             optInInternalApi = false,
         )
-        assertFalse(nonSuspend.isSuccess, "Non-suspend @Cascade must be rejected by FIR")
-        assertTrue(nonSuspend.errors.any { it.message.contains("suspend") })
+        assertTrue(nonSuspend.isSuccess, "Non-suspend pure @Cascade DAG functions are now supported: ${nonSuspend.errors}")
 
         val badBatch = CascadeCompilerTestHarness.compile(
             sourceCode = """

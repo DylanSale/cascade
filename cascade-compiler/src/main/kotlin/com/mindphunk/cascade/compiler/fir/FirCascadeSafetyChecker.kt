@@ -159,15 +159,11 @@ internal object FirCascadeSafetyChecker {
             val hasCascade = declaration.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)
             val hasBatchGroup = declaration.hasAnnotation(BATCH_GROUP_ANNOTATION_CLASS_ID, context.session)
 
-            if (hasCascade && !declaration.isSuspend) {
-                reporter.reportOn(declaration.source, CascadeDiagnostics.CASCADE_MUST_BE_SUSPEND)
-            }
-
             if (hasBatchGroup) {
                 val singleListParam = declaration.valueParameters.size == 1 &&
                     declaration.valueParameters[0].returnTypeRef.coneType.classId == StandardClassIds.List
                 val returnsMap = declaration.returnTypeRef.coneType.classId == StandardClassIds.Map
-                if (!hasCascade || !singleListParam || !returnsMap) {
+                if (!hasCascade || !declaration.isSuspend || !singleListParam || !returnsMap) {
                     reporter.reportOn(declaration.source, CascadeDiagnostics.INVALID_BATCH_GROUP_SIGNATURE)
                 }
             }
