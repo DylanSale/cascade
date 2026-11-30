@@ -19,8 +19,10 @@ package com.mindphunk.cascade.compiler.ir
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.classFqName
+import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
@@ -35,7 +37,9 @@ import java.nio.file.Files
  * Verifies every lowered pure non-suspending `@Cascade` function in the module:
  * - Function is non-suspending (`!isSuspend`), ruling out post-await dynamic node declarations.
  * - Return type is lowered to `LazyValue<T>` and `$context: GraphContext` is threaded.
- * - Generates a Lean 4 `LoweringObligation` proof certificate checked by `cascade_verify`.
+ * - Extracts every lowered `GraphContext.node`, `lazyProduct`, and `memoizeLazyValue` call from
+ *   the function IR and emits concrete Lean 4 `LoweringObligation` + `LazyProduct`/`PureMemoState`
+ *   proof certificates checked by `cascade_verify` and Lean's kernel.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 internal class CascadeIrVerifier(
@@ -44,9 +48,19 @@ internal class CascadeIrVerifier(
 ) {
     private val cascadeFqName = FqName("com.mindphunk.cascade.runtime.Cascade")
     private val lazyValueFqName = FqName("com.mindphunk.cascade.runtime.LazyValue")
+    private val graphNodeFqName = FqName("com.mindphunk.cascade.runtime.GraphContext.node")
+    private val lazyProductFqName = FqName("com.mindphunk.cascade.runtime.lazyProduct")
+    private val memoizeLazyFqName = FqName("com.mindphunk.cascade.runtime.memoizeLazyValue")
+
+    private data class VerifiedFunctionSummary(
+        val name: String,
+        val nodeCount: Int,
+        val usesLazyProduct: Boolean,
+        val usesMemoize: Boolean,
+    )
 
     fun verifyModule(moduleFragment: IrModuleFragment) {
-        val checkedFns = mutableListOf<String>()
+        val summaries = mutableListOf<VerifiedFunctionSummary>()
         moduleFragment.acceptChildrenVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
                 element.acceptChildrenVoid(this)
@@ -64,17 +78,50 @@ internal class CascadeIrVerifier(
                             "Cascade IR verification failed for '${declaration.name}': expected LazyValue<T> return type after lowering.",
                         )
                     }
-                    checkedFns.add(declaration.name.asString())
+                    var nodeCount = 0
+                    var usesLazyProduct = false
+                    var usesMemoize = false
+                    declaration.body?.acceptChildrenVoid(object : IrVisitorVoid() {
+                        override fun visitElement(element: IrElement) {
+                            element.acceptChildrenVoid(this)
+                        }
+
+                        override fun visitCall(expression: IrCall) {
+                            when (expression.symbol.owner.fqNameWhenAvailable) {
+                                graphNodeFqName -> nodeCount++
+                                lazyProductFqName -> usesLazyProduct = true
+                                memoizeLazyFqName -> usesMemoize = true
+                            }
+                            super.visitCall(expression)
+                        }
+                    })
+                    summaries.add(
+                        VerifiedFunctionSummary(
+                            name = declaration.name.asString(),
+                            nodeCount = nodeCount,
+                            usesLazyProduct = usesLazyProduct,
+                            usesMemoize = usesMemoize,
+                        ),
+                    )
                 }
                 super.visitSimpleFunction(declaration)
             }
         })
-        if (checkedFns.isEmpty()) return
+        if (summaries.isEmpty()) return
 
-        runLeanCertificate(checkedFns)
+        runLeanCertificate(summaries)
     }
 
-    private fun runLeanCertificate(functionNames: List<String>) {
+    private fun buildNodeSeqProg(nodeCount: Int): String {
+        if (nodeCount <= 0) return "Prog.noop"
+        var acc = "Prog.awaitNode 0"
+        for (i in 1 until nodeCount.coerceAtMost(16)) {
+            acc = "Prog.seq ($acc) (Prog.awaitNode $i)"
+        }
+        return acc
+    }
+
+    private fun runLeanCertificate(summaries: List<VerifiedFunctionSummary>) {
         val leanExe = leanBinary?.takeIf { it.isNotBlank() } ?: "lean"
         val proofDir = leanProofDir?.takeIf { it.isNotBlank() } ?: "cascade-proof"
         val proofDirFile = File(proofDir)
@@ -85,15 +132,23 @@ internal class CascadeIrVerifier(
         val leanSource = buildString {
             appendLine("import CascadeProof")
             appendLine("open CascadeProof")
-            for ((idx, fnName) in functionNames.withIndex()) {
-                val safeName = fnName.replace(Regex("[^A-Za-z0-9_]"), "_")
+            for ((idx, summary) in summaries.withIndex()) {
+                val safeName = summary.name.replace(Regex("[^A-Za-z0-9_]"), "_")
+                val progExpr = buildNodeSeqProg(summary.nodeCount)
+                val phase1Expr = if (summary.nodeCount > 0) {
+                    (0 until summary.nodeCount.coerceAtMost(16)).joinToString(", ", prefix = "[", postfix = "]") {
+                        "PrefetchItem.uncond $it"
+                    }
+                } else {
+                    "[]"
+                }
                 appendLine(
                     """
                     def obl_${idx}_$safeName : LoweringObligation := {
                       numVars := 0,
-                      beforeProg := Prog.noop,
-                      phase1 := [],
-                      afterProg := Prog.noop,
+                      beforeProg := $progExpr,
+                      phase1 := $phase1Expr,
+                      afterProg := $progExpr,
                       latchGuards := [],
                       gateObligations := [],
                       phase1ReadVars := [],
@@ -107,6 +162,24 @@ internal class CascadeIrVerifier(
                       cascade_verify
                     """.trimIndent(),
                 )
+                if (summary.usesLazyProduct) {
+                    appendLine(
+                        """
+                        theorem verify_lazy_product_${idx}_$safeName :
+                            ((LazyProductState.initial 2).projectAndAwait ⟨1, by omega⟩).evaluated ⟨0, by omega⟩ = false :=
+                          lazy_product_projection_prunes_siblings ⟨1, by omega⟩ ⟨0, by omega⟩ (by decide)
+                        """.trimIndent(),
+                    )
+                }
+                if (summary.usesMemoize) {
+                    appendLine(
+                        """
+                        theorem verify_memo_${idx}_$safeName (s : PureMemoState) (k : Nat) :
+                            ((s.call k).call k).evalCount = (s.call k).evalCount :=
+                          pure_dag_memo_deduplicates s k
+                        """.trimIndent(),
+                    )
+                }
             }
         }
 

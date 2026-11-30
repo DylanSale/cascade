@@ -51,6 +51,12 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val PUBLIC_CASCADE_LEAF_REQUIRES_ANNOTATION by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT,
     )
+    val CASCADE_MUTABLE_VAR_UNSUPPORTED by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
+    val CASCADE_LAMBDA_LITERAL_REQUIRED by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
 
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
@@ -91,7 +97,15 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         )
         map.put(
             CascadeDiagnostics.PUBLIC_CASCADE_LEAF_REQUIRES_ANNOTATION,
-            "Public or protected functions defined with '= cascadeLeaf { ... }' must be explicitly annotated with @Cascade.",
+            "Public, protected, or internal functions defined with '= cascadeLeaf { ... }' must be explicitly annotated with @Cascade.",
+        )
+        map.put(
+            CascadeDiagnostics.CASCADE_MUTABLE_VAR_UNSUPPORTED,
+            "Mutable 'var' reassignment is not supported inside pure @Cascade DAG functions; use immutable 'val' bindings or move imperative logic into a cascadeLeaf { ... }.",
+        )
+        map.put(
+            CascadeDiagnostics.CASCADE_LAMBDA_LITERAL_REQUIRED,
+            "cascade { ... }, cascadeProfiled { ... }, and cascadeMap { ... } require a direct lambda literal argument so the Cascade compiler plugin can lower the DAG.",
         )
     }
 }

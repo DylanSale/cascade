@@ -38,19 +38,11 @@ import org.jetbrains.kotlin.name.FqName
 
 internal val CASCADE_ANNOTATION_CLASS_ID = ClassId.topLevel(FqName("com.mindphunk.cascade.runtime.Cascade"))
 internal val CASCADE_LEAF_FQ_NAME = FqName("com.mindphunk.cascade.runtime.cascadeLeaf")
+internal val CASCADE_MAP_FQ_NAME = FqName("com.mindphunk.cascade.runtime.cascadeMap")
 internal val CASCADE_ENTRY_FQ_NAMES = setOf(
     FqName("com.mindphunk.cascade.runtime.cascade"),
     FqName("com.mindphunk.cascade.runtime.cascadeProfiled"),
-    FqName("com.mindphunk.cascade.runtime.cascadeWithContext"),
 )
-
-/**
- * Returns true if the current FIR checker position is inside:
- * - a `@Cascade` function,
- * - an anonymous lambda whose parameter/function type is annotated with `@Cascade`
- *   (including `cascade { ... }` and any custom user `@Cascade` higher-order helper), or
- * - a `cascade { ... }` / `cascadeWithContext { ... }` call.
- */
 
 internal fun FirNamedFunction.cascadeLeafBodyCall(): FirFunctionCall? {
     if (isSuspend) return null
@@ -70,6 +62,13 @@ internal fun FirFunctionSymbol<*>.isImplicitCascadeLeaf(): Boolean {
     return fn.isCascadeLeafFunction()
 }
 
+/**
+ * Returns true if the current FIR checker position is inside:
+ * - a `@Cascade` function,
+ * - an anonymous lambda whose parameter/function type is annotated with `@Cascade`
+ *   (including `cascade { ... }`, `cascadeProfiled { ... }`, and `cascadeMap { ... }`), or
+ * - a `cascade { ... }` / `cascadeProfiled { ... }` call.
+ */
 @OptIn(SymbolInternals::class)
 internal fun isInsideCascadeContext(context: CheckerContext, currentCall: FirFunctionCall? = null): Boolean {
     val inAnnotatedDecl = context.containingDeclarations.any { decl ->
@@ -93,7 +92,6 @@ internal fun isInsideCascadeContext(context: CheckerContext, currentCall: FirFun
         if (fnCall === currentCall) return@any false
         val callee = fnCall.calleeReference.toResolvedCallableSymbol() ?: return@any false
         if (callee.callableId?.asSingleFqName() in CASCADE_ENTRY_FQ_NAMES) return@any true
-        // Support custom user higher-order helpers taking a `@Cascade` lambda parameter!
         (callee as? FirFunctionSymbol<*>)?.valueParameterSymbols?.any { param ->
             param.resolvedReturnTypeRef.coneType.customAnnotations.any {
                 it.annotationTypeRef.coneType.classId == CASCADE_ANNOTATION_CLASS_ID
@@ -104,7 +102,8 @@ internal fun isInsideCascadeContext(context: CheckerContext, currentCall: FirFun
 
 /**
  * Enforces that @Cascade functions can only be invoked from other @Cascade functions,
- * inside a `cascade { ... }` root entry block, or inside a custom `@Cascade` lambda helper.
+ * inside a `cascade { ... }` / `cascadeProfiled { ... }` root entry block, or inside a
+ * custom `@Cascade` lambda helper.
  */
 internal object FirCascadeCallChecker : FirFunctionCallChecker(MppCheckerKind.Common) {
     context(context: CheckerContext, reporter: DiagnosticReporter)

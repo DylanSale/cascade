@@ -34,9 +34,11 @@ import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.declarations.impl.IrVariableImpl
+import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrBranch
 import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrComposite
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrConstructorCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
@@ -46,6 +48,7 @@ import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrWhen
+import org.jetbrains.kotlin.ir.expressions.impl.IrBlockImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrBranchImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrCallImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
@@ -57,6 +60,7 @@ import org.jetbrains.kotlin.ir.expressions.impl.IrReturnImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrTypeOperatorCallImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrVarargImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrWhenImpl
+import org.jetbrains.kotlin.ir.symbols.IrFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -67,6 +71,7 @@ import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.typeOrNull
 import org.jetbrains.kotlin.ir.types.typeWith
+import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.parentAsClass
@@ -93,7 +98,7 @@ import org.jetbrains.kotlin.name.SpecialNames
  *    one field never prefetches or evaluates unused sibling fields.
  * 4. Mechanically lifts ordinary expressions and `if`/`when` branches referencing `LazyValue`s
  *    into `$context.node(prefetch = { listOf(...) }) { ... }` combinator or lazy selector nodes.
- * 5. Lowers `cascadeGraph { ... }` and `cascadeGraphProfiled { ... }` entry points into
+ * 5. Lowers `cascade { ... }` and `cascadeProfiled { ... }` entry points into
  *    `cascadeGraphInternal` / `cascadeGraphProfiledInternal`.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
@@ -202,9 +207,14 @@ internal class CascadePureDagLowering(
                                 param.name.asString() != CONTEXT_PARAM_NAME &&
                                 param.name.asString() != KEY_PARAM_NAME
                             ) {
-                                origParamTypes[idx] = param.type
-                                if (!isLazyValueType(param.type)) {
-                                    param.type = lazyCls.typeWith(param.type)
+                                val origType = param.type
+                                origParamTypes[idx] = origType
+                                if (!isLazyValueType(origType)) {
+                                    param.type = lazyCls.typeWith(origType)
+                                    val defBody = param.defaultValue
+                                    if (defBody != null) {
+                                        defBody.expression = buildPureLazyValueCall(defBody.expression, origType)
+                                    }
                                 }
                             }
                         }
@@ -251,7 +261,7 @@ internal class CascadePureDagLowering(
             null,
         )
 
-        // Pass 3: Lower `cascadeGraph { ... }` and `cascadeGraphProfiled { ... }` entry points
+        // Pass 3: Lower `cascade { ... }` and `cascadeProfiled { ... }` entry points
         moduleFragment.transform(
             object : IrElementTransformerVoid() {
                 override fun visitCall(expression: IrCall): IrExpression {
@@ -395,7 +405,15 @@ internal class CascadePureDagLowering(
         val argsArrayType = pluginContext.irBuiltIns.arrayClass.typeWith(lazyAnyType)
         val fnId = declaration.fqNameWhenAvailable?.asString() ?: declaration.name.asString()
 
-        val paramExprs = info.originalParamTypes.keys.sorted().map { idx ->
+        val receiverExprs = declaration.parameters
+            .filter { it.kind == IrParameterKind.DispatchReceiver || it.kind == IrParameterKind.ExtensionReceiver }
+            .map { recv ->
+                buildPureLazyValueCall(
+                    IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, recv.type, recv.symbol),
+                    recv.type,
+                )
+            }
+        val paramExprs = receiverExprs + info.originalParamTypes.keys.sorted().map { idx ->
             val p = declaration.parameters[idx]
             IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, lazyAnyType, p.symbol)
         }
@@ -456,7 +474,10 @@ internal class CascadePureDagLowering(
         expectedReturnInnerType: IrType,
     ) {
         val newStatements = ArrayList<IrStatement>(statements.size)
-        for (stmt in statements) {
+        var stmtIdx = 0
+        while (stmtIdx < statements.size) {
+            val stmt = statements[stmtIdx]
+            stmtIdx++
             when (stmt) {
                 is IrVariable -> {
                     val init = stmt.initializer
@@ -505,11 +526,145 @@ internal class CascadePureDagLowering(
                     }
                 }
 
+                is IrComposite -> {
+                    val innerStmts = stmt.statements.toMutableList()
+                    lowerBlockStatements(
+                        statements = innerStmts,
+                        enclosingFunction = enclosingFunction,
+                        contextParam = contextParam,
+                        lazyVars = lazyVars,
+                        expectedReturnInnerType = expectedReturnInnerType,
+                    )
+                    newStatements.addAll(innerStmts)
+                }
+
+                is IrWhen -> {
+                    if (containsReturnFor(stmt, enclosingFunction.symbol)) {
+                        val restStmts = statements.subList(stmtIdx, statements.size).toList()
+                        val convertedWhen = convertEarlyReturnWhenToExpression(
+                            whenStmt = stmt,
+                            restStmts = restStmts,
+                            enclosingFunction = enclosingFunction,
+                            expectedReturnInnerType = expectedReturnInnerType,
+                        )
+                        val lifted = liftExpressionToLazy(
+                            expr = convertedWhen,
+                            expectedInnerType = expectedReturnInnerType,
+                            enclosingFunction = enclosingFunction,
+                            contextParam = contextParam,
+                            lazyVars = lazyVars,
+                            preStatements = newStatements,
+                            locationHint = "${enclosingFunction.name.asString()}#earlyReturn",
+                        )
+                        newStatements.add(
+                            IrReturnImpl(
+                                startOffset = stmt.startOffset,
+                                endOffset = stmt.endOffset,
+                                type = pluginContext.irBuiltIns.nothingType,
+                                returnTargetSymbol = enclosingFunction.symbol,
+                                value = lifted,
+                            ),
+                        )
+                        break
+                    } else {
+                        newStatements.add(stmt)
+                    }
+                }
+
                 else -> newStatements.add(stmt)
             }
         }
         statements.clear()
         statements.addAll(newStatements)
+    }
+
+    private fun containsReturnFor(element: IrElement, target: IrFunctionSymbol): Boolean {
+        var found = false
+        element.acceptChildrenVoid(object : IrVisitorVoid() {
+            override fun visitElement(element: IrElement) {
+                if (!found) element.acceptChildrenVoid(this)
+            }
+
+            override fun visitReturn(expression: IrReturn) {
+                if (expression.returnTargetSymbol == target) {
+                    found = true
+                    return
+                }
+                super.visitReturn(expression)
+            }
+        })
+        return found
+    }
+
+    private fun unwrapReturnBranchResult(
+        result: IrExpression,
+        target: IrFunctionSymbol,
+        expectedType: IrType,
+    ): IrExpression {
+        if (result is IrReturn && result.returnTargetSymbol == target) {
+            return result.value
+        }
+        if (result is IrBlock && result.statements.isNotEmpty()) {
+            val last = result.statements.last()
+            if (last is IrReturn && last.returnTargetSymbol == target) {
+                if (result.statements.size == 1) return last.value
+                val newStmts = result.statements.dropLast(1) + last.value
+                return IrBlockImpl(result.startOffset, result.endOffset, expectedType, result.origin, newStmts)
+            }
+        }
+        return result
+    }
+
+    private fun convertEarlyReturnWhenToExpression(
+        whenStmt: IrWhen,
+        restStmts: List<IrStatement>,
+        enclosingFunction: IrFunction,
+        expectedReturnInnerType: IrType,
+    ): IrWhen {
+        val targetSym = enclosingFunction.symbol
+        val branches = mutableListOf<IrBranch>()
+        var hasElse = false
+        for (b in whenStmt.branches) {
+            val isElse = b.condition is IrConst && (b.condition as IrConst).value == true
+            if (isElse) hasElse = true
+            val exprResult = unwrapReturnBranchResult(b.result, targetSym, expectedReturnInnerType)
+            if (isElse) {
+                branches.add(IrElseBranchImpl(b.startOffset, b.endOffset, b.condition, exprResult))
+            } else {
+                branches.add(IrBranchImpl(b.startOffset, b.endOffset, b.condition, exprResult))
+            }
+        }
+        if (!hasElse && restStmts.isNotEmpty()) {
+            val elseBlock = if (restStmts.size == 1 && restStmts[0] is IrReturn && (restStmts[0] as IrReturn).returnTargetSymbol == targetSym) {
+                (restStmts[0] as IrReturn).value
+            } else {
+                val unwrapped = restStmts.map { st ->
+                    if (st is IrReturn && st.returnTargetSymbol == targetSym) st.value else st
+                }
+                IrBlockImpl(
+                    UNDEFINED_OFFSET,
+                    UNDEFINED_OFFSET,
+                    expectedReturnInnerType,
+                    null,
+                    unwrapped,
+                )
+            }
+            branches.add(
+                IrElseBranchImpl(
+                    UNDEFINED_OFFSET,
+                    UNDEFINED_OFFSET,
+                    IrConstImpl.boolean(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.booleanType, true),
+                    elseBlock,
+                ),
+            )
+        }
+        return IrWhenImpl(
+            startOffset = whenStmt.startOffset,
+            endOffset = whenStmt.endOffset,
+            type = expectedReturnInnerType,
+            origin = whenStmt.origin,
+            branches = branches,
+        )
     }
 
     /**
@@ -649,11 +804,12 @@ internal class CascadePureDagLowering(
             if (targetClass.primaryConstructor?.symbol != ctor.symbol) return null
             val regularParams = ctor.parameters.filter { it.kind == IrParameterKind.Regular }
             if (regularParams.isEmpty()) return null
-            // Ensure all regular params have concrete arguments (no defaulted/missing args)
             val fieldArgs = mutableListOf<Pair<IrExpression, IrType>>()
             for ((idx, param) in ctor.parameters.withIndex()) {
                 if (param.kind != IrParameterKind.Regular) continue
-                val arg = expr.arguments.getOrNull(idx) ?: return null
+                val arg = expr.arguments.getOrNull(idx)
+                    ?: param.defaultValue?.expression?.deepCopyWithSymbols(enclosingFunction)
+                    ?: return null
                 fieldArgs.add(arg to arg.type)
             }
             val typeArgs = expr.typeArguments.map { it ?: pluginContext.irBuiltIns.anyNType }
@@ -1280,7 +1436,7 @@ internal class CascadePureDagLowering(
         val info = pureFns.getValue(call.symbol)
         val lazyCls = lazyValueClassSymbol!!
         val targetFn = call.symbol.owner
-        val lazyReturnType = lazyCls.typeWith(unwrapLazyType(info.originalReturnType))
+        val lazyReturnType = lazyCls.typeWith(unwrapLazyType(call.type))
 
         val rebuilt = IrCallImpl(
             startOffset = call.startOffset,
@@ -1302,7 +1458,7 @@ internal class CascadePureDagLowering(
             rebuilt.arguments[idx] = if (origParamType != null) {
                 liftExpressionToLazy(
                     expr = origArg,
-                    expectedInnerType = unwrapLazyType(origParamType),
+                    expectedInnerType = unwrapLazyType(origArg.type),
                     enclosingFunction = enclosingFunction,
                     contextParam = contextParam,
                     lazyVars = lazyVars,
@@ -1377,21 +1533,60 @@ internal class CascadePureDagLowering(
         val newBranches = mutableListOf<IrBranch>()
         for (branch in whenExpr.branches) {
             val newCond = rewriteExprLazyReads(branch.condition, computeFn, contextParam, lazyVars)
-            val liftedBranchResult = liftExpressionToLazy(
-                expr = branch.result,
-                expectedInnerType = expectedInnerType,
-                enclosingFunction = computeFn,
-                contextParam = contextParam,
-                lazyVars = lazyVars,
-                preStatements = null,
-                locationHint = "$locationHint#branch",
-            )
+            val branchStmts = mutableListOf<IrStatement>()
+            val branchLazyVars = lazyVars.toMutableMap()
+            val rawResult = branch.result
+            val liftedBranchResult = if (rawResult is IrBlock && rawResult.statements.isNotEmpty()) {
+                val leadStmts = rawResult.statements.dropLast(1).toMutableList()
+                leadStmts.forEach { if (it is IrDeclaration) it.parent = computeFn }
+                if (leadStmts.isNotEmpty()) {
+                    lowerBlockStatements(
+                        statements = leadStmts,
+                        enclosingFunction = computeFn,
+                        contextParam = contextParam,
+                        lazyVars = branchLazyVars,
+                        expectedReturnInnerType = expectedInnerType,
+                    )
+                    branchStmts.addAll(leadStmts)
+                }
+                val tailExpr = rawResult.statements.last() as? IrExpression ?: rawResult
+                liftExpressionToLazy(
+                    expr = tailExpr,
+                    expectedInnerType = expectedInnerType,
+                    enclosingFunction = computeFn,
+                    contextParam = contextParam,
+                    lazyVars = branchLazyVars,
+                    preStatements = branchStmts,
+                    locationHint = "$locationHint#branch",
+                )
+            } else {
+                liftExpressionToLazy(
+                    expr = rawResult,
+                    expectedInnerType = expectedInnerType,
+                    enclosingFunction = computeFn,
+                    contextParam = contextParam,
+                    lazyVars = branchLazyVars,
+                    preStatements = branchStmts,
+                    locationHint = "$locationHint#branch",
+                )
+            }
             val awaitedBranchResult = buildLazyAwaitCall(liftedBranchResult, expectedInnerType)
+            val finalBranchExpr: IrExpression = if (branchStmts.isEmpty()) {
+                awaitedBranchResult
+            } else {
+                IrBlockImpl(
+                    startOffset = rawResult.startOffset,
+                    endOffset = rawResult.endOffset,
+                    type = expectedInnerType,
+                    origin = null,
+                    statements = branchStmts + awaitedBranchResult,
+                )
+            }
             val isElse = branch.condition is IrConst && (branch.condition as IrConst).value == true
             if (isElse) {
-                newBranches.add(IrElseBranchImpl(branch.startOffset, branch.endOffset, newCond, awaitedBranchResult))
+                newBranches.add(IrElseBranchImpl(branch.startOffset, branch.endOffset, newCond, finalBranchExpr))
             } else {
-                newBranches.add(IrBranchImpl(branch.startOffset, branch.endOffset, newCond, awaitedBranchResult))
+                newBranches.add(IrBranchImpl(branch.startOffset, branch.endOffset, newCond, finalBranchExpr))
             }
         }
 
@@ -1853,12 +2048,23 @@ internal class CascadePureDagLowering(
                 }
 
                 override fun visitCall(expression: IrCall): IrExpression {
+                    val fq = expression.symbol.owner.fqNameWhenAvailable
+                    if (fq == cascadeMapFqName) {
+                        val innerType = unwrapLazyType(expression.type)
+                        val lifted = lowerCascadeMapCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedMap")
+                        return buildLazyAwaitCall(lifted, innerType)
+                    }
+                    if (fq == tapWithLazyFqName) {
+                        val innerType = unwrapLazyType(expression.type)
+                        val lifted = lowerTapWithLazyCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedTap")
+                        return buildLazyAwaitCall(lifted, innerType)
+                    }
                     if (resolveOrPatchPureFn(expression.symbol) != null) {
-                        val innerType = unwrapLazyType(pureFns.getValue(expression.symbol).originalReturnType)
+                        val innerType = unwrapLazyType(expression.type)
                         val liftedCall = lowerPureCascadeCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nested")
                         return buildLazyAwaitCall(liftedCall, innerType)
                     }
-                    if (expression.symbol.owner.fqNameWhenAvailable == cascadeLeafFqName) {
+                    if (fq == cascadeLeafFqName) {
                         val innerType = expression.type
                         val liftedLeaf = lowerCascadeLeafCall(expression, innerType, enclosingFunction, contextParam, lazyVars)
                         return buildLazyAwaitCall(liftedLeaf, innerType)
@@ -1890,8 +2096,18 @@ internal class CascadePureDagLowering(
             }
             return expr
         }
+        if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == cascadeMapFqName) {
+            val innerType = unwrapLazyType(expr.type)
+            val lifted = lowerCascadeMapCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineMap")
+            return buildLazyAwaitCall(lifted, innerType)
+        }
+        if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == tapWithLazyFqName) {
+            val innerType = unwrapLazyType(expr.type)
+            val lifted = lowerTapWithLazyCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineTap")
+            return buildLazyAwaitCall(lifted, innerType)
+        }
         if (expr is IrCall && resolveOrPatchPureFn(expr.symbol) != null) {
-            val innerType = unwrapLazyType(pureFns.getValue(expr.symbol).originalReturnType)
+            val innerType = unwrapLazyType(expr.type)
             val liftedCall = lowerPureCascadeCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineCall")
             return buildLazyAwaitCall(liftedCall, innerType)
         }
@@ -1919,12 +2135,23 @@ internal class CascadePureDagLowering(
                 }
 
                 override fun visitCall(expression: IrCall): IrExpression {
+                    val fq = expression.symbol.owner.fqNameWhenAvailable
+                    if (fq == cascadeMapFqName) {
+                        val innerType = unwrapLazyType(expression.type)
+                        val lifted = lowerCascadeMapCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineMap")
+                        return buildLazyAwaitCall(lifted, innerType)
+                    }
+                    if (fq == tapWithLazyFqName) {
+                        val innerType = unwrapLazyType(expression.type)
+                        val lifted = lowerTapWithLazyCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineTap")
+                        return buildLazyAwaitCall(lifted, innerType)
+                    }
                     if (resolveOrPatchPureFn(expression.symbol) != null) {
-                        val innerType = unwrapLazyType(pureFns.getValue(expression.symbol).originalReturnType)
+                        val innerType = unwrapLazyType(expression.type)
                         val liftedCall = lowerPureCascadeCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineCall")
                         return buildLazyAwaitCall(liftedCall, innerType)
                     }
-                    if (expression.symbol.owner.fqNameWhenAvailable == cascadeLeafFqName) {
+                    if (fq == cascadeLeafFqName) {
                         val innerType = expression.type
                         val liftedLeaf = lowerCascadeLeafCall(expression, innerType, enclosingFunction, contextParam, lazyVars)
                         return buildLazyAwaitCall(liftedLeaf, innerType)

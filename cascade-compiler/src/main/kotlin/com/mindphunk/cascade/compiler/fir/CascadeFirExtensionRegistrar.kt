@@ -24,16 +24,17 @@ import org.jetbrains.kotlin.fir.analysis.checkers.expression.ExpressionCheckers
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirCallableReferenceAccessChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
+import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirVariableAssignmentChecker
 import org.jetbrains.kotlin.fir.analysis.extensions.FirAdditionalCheckersExtension
 import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
 
 internal class CascadeFirExtensionRegistrar : FirExtensionRegistrar() {
     override fun ExtensionRegistrarContext.configurePlugin() {
-        +::CascadeFirCheckersExtension
+        +::CascadeAdditionalCheckersExtension
     }
 }
 
-internal class CascadeFirCheckersExtension(session: FirSession) : FirAdditionalCheckersExtension(session) {
+private class CascadeAdditionalCheckersExtension(session: FirSession) : FirAdditionalCheckersExtension(session) {
     override val expressionCheckers: ExpressionCheckers = object : ExpressionCheckers() {
         override val functionCallCheckers: Set<FirFunctionCallChecker> = setOf(
             FirCascadeCallChecker,
@@ -44,6 +45,9 @@ internal class CascadeFirCheckersExtension(session: FirSession) : FirAdditionalC
         )
         override val callableReferenceAccessCheckers: Set<FirCallableReferenceAccessChecker> = setOf(
             FirCascadeSafetyChecker.CallableReferenceChecker,
+        )
+        override val variableAssignmentCheckers: Set<FirVariableAssignmentChecker> = setOf(
+            FirCascadeSafetyChecker.AssignmentChecker,
         )
     }
 

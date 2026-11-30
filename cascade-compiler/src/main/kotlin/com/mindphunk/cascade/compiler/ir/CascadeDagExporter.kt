@@ -201,7 +201,8 @@ internal class CascadeDagExporter(
                     val isFanOutCall = calleeFq in fanOutFqs
 
                     if (inEntryDepth > 0 && calleeFq != cascadeLeafFq && calleeFq !in cascadeEntryFqs) {
-                        val targetId = symbolToId[calleeSym] ?: if (calleeFn.hasAnnotation(cascadeFq)) {
+                        val isRuntimeIntrinsic = calleeFq?.asString()?.startsWith("com.mindphunk.cascade.runtime.") == true
+                        val targetId = symbolToId[calleeSym] ?: if (!isRuntimeIntrinsic && calleeFn.hasAnnotation(cascadeFq)) {
                             val extId = computeNodeId(calleeFn, nodes.keys)
                             symbolToId[calleeSym] = extId
                             val extFile = calleeFn.fileOrNull

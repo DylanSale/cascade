@@ -55,7 +55,7 @@ public class PureLazyValue<out T>(
  * - Projecting an individual field via [field] (or [projectLazyField]) returns that field's
  *   [LazyValue] directly without ever prefetching or evaluating sibling fields.
  * - Materializing the whole struct via [await] or [prefetch] (e.g., when returning from
- *   [cascadeGraph] or passing to a non-`@Cascade` function) prefetches all fields in parallel
+ *   [cascade] or passing to a non-`@Cascade` function) prefetches all fields in parallel
  *   and constructs the concrete Kotlin instance once.
  */
 @InternalCascadeApi
@@ -192,7 +192,7 @@ public fun <T> pureLazyValue(value: T): LazyValue<T> = PureLazyValue(value)
 public fun <T, R> List<T>.cascadeMap(
     @Suppress("UNUSED_PARAMETER") transform: @Cascade (T) -> R,
 ): List<R> = error(
-    "cascadeMap() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascadeGraph { ... } block.",
+    "cascadeMap() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascade { ... } block.",
 )
 
 /**
@@ -237,7 +237,7 @@ public fun <T, M, D> WarmStream<T>.tapWithLazy(
     @Suppress("UNUSED_PARAMETER") dependency: D,
     @Suppress("UNUSED_PARAMETER") computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M,
 ): Pair<WarmStream<T>, WarmStream<M>> = error(
-    "tapWithLazy() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascadeGraph { ... } block.",
+    "tapWithLazy() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascade { ... } block.",
 )
 
 /**
@@ -318,7 +318,7 @@ public suspend fun <T> cascade(
 )
 
 /**
- * Profiling variant of [cascadeGraph] returning both the computed result and its
+ * Profiling variant of [cascade] returning both the computed result and its
  * [CascadeProfileReport] (with critical-path slack/drag and Perfetto JSON export).
  */
 public suspend fun <T> cascadeProfiled(
@@ -330,7 +330,7 @@ public suspend fun <T> cascadeProfiled(
 )
 
 /**
- * Compiler-lowered runtime implementation of [cascadeGraph]: builds the DAG synchronously via
+ * Compiler-lowered runtime implementation of [cascade]: builds the DAG synchronously via
  * [build], seals stream blueprints, and lazily pulls the root [LazyValue] inside a tracked
  * [GraphContext].
  */
@@ -380,7 +380,7 @@ public suspend fun <T> cascadeGraphInternal(
 }
 
 /**
- * Compiler-lowered runtime implementation of [cascadeGraphProfiled].
+ * Compiler-lowered runtime implementation of [cascadeProfiled].
  */
 @InternalCascadeApi
 public suspend fun <T> cascadeGraphProfiledInternal(
