@@ -33,6 +33,7 @@ public class CascadePluginRegistrar : CompilerPluginRegistrar() {
         val verifyIr = configuration.get(CascadeConfigurationKeys.VERIFY_IR, false)
         val leanBinary = configuration.get(CascadeConfigurationKeys.LEAN_BINARY)
         val leanProofDir = configuration.get(CascadeConfigurationKeys.LEAN_PROOF_DIR)
+        val dagOutputDir = configuration.get(CascadeConfigurationKeys.DAG_OUTPUT_DIR)
 
         FirExtensionRegistrarAdapter.registerExtension(CascadeFirExtensionRegistrar())
         IrGenerationExtension.registerExtension(
@@ -40,6 +41,7 @@ public class CascadePluginRegistrar : CompilerPluginRegistrar() {
                 verifyIr = verifyIr,
                 leanBinary = leanBinary,
                 leanProofDir = leanProofDir,
+                dagOutputDir = dagOutputDir,
             ),
         )
     }

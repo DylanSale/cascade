@@ -16,9 +16,13 @@
 
 package com.mindphunk.cascade.gradle
 
+import org.gradle.testfixtures.ProjectBuilder
 import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
+import java.io.File
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class CascadeGradlePluginTest {
@@ -39,5 +43,79 @@ class CascadeGradlePluginTest {
         assertTrue(KotlinPlatformType.jvm in CascadeGradlePlugin.SUPPORTED_PLATFORMS)
         assertTrue(KotlinPlatformType.js in CascadeGradlePlugin.SUPPORTED_PLATFORMS)
         assertTrue(KotlinPlatformType.native in CascadeGradlePlugin.SUPPORTED_PLATFORMS)
+    }
+
+    @Test
+    fun `applying plugin registers cascade extension and cascadeDagDiagram task`() {
+        val project = ProjectBuilder.builder().withName("demo-app").build()
+        project.pluginManager.apply(CascadeGradlePlugin::class.java)
+
+        val ext = project.extensions.findByType(CascadeExtension::class.java)
+        assertNotNull(ext)
+        assertTrue(ext.dagDiagramEnabled)
+
+        val task = project.tasks.findByName(CascadeGradlePlugin.DAG_DIAGRAM_TASK_NAME)
+        assertNotNull(task)
+        assertTrue(task is CascadeDagDiagramTask)
+        assertEquals("documentation", task.group)
+    }
+
+    @Test
+    fun `cascadeDagDiagram task renders HTML SVG and Mermaid diagrams with clickable source links`() {
+        val tempDir = Files.createTempDirectory("cascade-gradle-dag-test").toFile()
+        val projectDir = File(tempDir, "my-service").apply { mkdirs() }
+        val srcFile = File(projectDir, "src/main/kotlin/ShopDag.kt").apply {
+            parentFile.mkdirs()
+            writeText("// sample source")
+        }
+        val metaDir = File(tempDir, "metadata").apply { mkdirs() }
+        val outDir = File(tempDir, "reports/cascade-dag")
+
+        val escapedPath = srcFile.absolutePath.replace("\\", "\\\\")
+        File(metaDir, "my-service.cascade-dag.json").writeText(
+            """
+            {
+              "module": "my-service",
+              "nodes": [
+                {"id": "shop.run", "name": "ShopDag.run", "fqName": "shop.run", "kind": "ROOT", "filePath": "$escapedPath", "line": 12, "column": 5, "location": "ShopDag.run"},
+                {"id": "shop.buildCard", "name": "ShopDag.buildCard", "fqName": "shop.buildCard", "kind": "NODE", "filePath": "$escapedPath", "line": 24, "column": 5, "location": "ShopDag.buildCard"},
+                {"id": "shop.loadFx", "name": "ShopDag.loadFx", "fqName": "shop.loadFx", "kind": "MEMOIZED_LEAF", "filePath": "$escapedPath", "line": 42, "column": 5, "location": "ShopDag.loadFx"}
+              ],
+              "edges": [
+                {"from": "shop.run", "to": "shop.buildCard", "callFilePath": "$escapedPath", "callLine": 15, "conditional": false, "fanOut": true},
+                {"from": "shop.buildCard", "to": "shop.loadFx", "callFilePath": "$escapedPath", "callLine": 28, "conditional": true, "fanOut": false}
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        val project = ProjectBuilder.builder().withName("my-service").withProjectDir(projectDir).build()
+        project.pluginManager.apply(CascadeGradlePlugin::class.java)
+        val task = project.tasks.named(CascadeGradlePlugin.DAG_DIAGRAM_TASK_NAME, CascadeDagDiagramTask::class.java).get()
+        task.metadataDirs.from(metaDir)
+        task.outputDir.set(outDir)
+        task.sourceLinkTemplate.set("https://github.com/mindphunk/cascade/blob/main/{path}#L{line}")
+        task.generate()
+
+        val htmlFile = File(outDir, "cascade-dag.html")
+        val mmdFile = File(outDir, "cascade-dag.mmd")
+        val jsonFile = File(outDir, "cascade-dag.json")
+        assertTrue(htmlFile.isFile, "Expected cascade-dag.html")
+        assertTrue(mmdFile.isFile, "Expected cascade-dag.mmd")
+        assertTrue(jsonFile.isFile, "Expected cascade-dag.json")
+
+        val html = htmlFile.readText()
+        assertTrue(html.contains("<svg"), "Expected inline SVG diagram in HTML")
+        assertTrue(html.contains("https://github.com/mindphunk/cascade/blob/main/src/main/kotlin/ShopDag.kt#L12"), html)
+        assertTrue(html.contains("https://github.com/mindphunk/cascade/blob/main/src/main/kotlin/ShopDag.kt#L24"), html)
+        assertTrue(html.contains("https://github.com/mindphunk/cascade/blob/main/src/main/kotlin/ShopDag.kt#L42"), html)
+        assertTrue(html.contains("idea://open?file="), "Expected IntelliJ link scheme switcher in HTML")
+
+        val mmd = mmdFile.readText()
+        assertTrue(mmd.contains("flowchart TD"), mmd)
+        assertTrue(mmd.contains("click N0 \"https://github.com/mindphunk/cascade/blob/main/src/main/kotlin/ShopDag.kt#L12\""), mmd)
+        assertTrue(mmd.contains("click N2 \"https://github.com/mindphunk/cascade/blob/main/src/main/kotlin/ShopDag.kt#L42\""), mmd)
+        assertTrue(mmd.contains("-. if/when .->"), "Expected dashed conditional edge in Mermaid")
+        assertTrue(mmd.contains("-- fan-out -->"), "Expected fan-out edge label in Mermaid")
     }
 }

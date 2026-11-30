@@ -30,6 +30,8 @@ internal object CascadeConfigurationKeys {
         CompilerConfigurationKey.create("com.mindphunk.cascade.compiler.leanBinary")
     val LEAN_PROOF_DIR: CompilerConfigurationKey<String> =
         CompilerConfigurationKey.create("com.mindphunk.cascade.compiler.leanProofDir")
+    val DAG_OUTPUT_DIR: CompilerConfigurationKey<String> =
+        CompilerConfigurationKey.create("com.mindphunk.cascade.compiler.dagOutputDir")
 }
 
 @OptIn(ExperimentalCompilerApi::class)
@@ -55,6 +57,12 @@ public class CascadeCommandLineProcessor : CommandLineProcessor {
             description = "Path to directory containing compiled CascadeProof.olean.",
             required = false,
         ),
+        CliOption(
+            optionName = "dagOutputDir",
+            valueDescription = "<path>",
+            description = "Directory where compile-time Cascade DAG metadata JSON is written for diagram generation.",
+            required = false,
+        ),
     )
 
     public override fun processOption(
@@ -66,6 +74,7 @@ public class CascadeCommandLineProcessor : CommandLineProcessor {
             "verifyIr" -> configuration.put(CascadeConfigurationKeys.VERIFY_IR, value.toBoolean())
             "leanBinary" -> configuration.put(CascadeConfigurationKeys.LEAN_BINARY, value)
             "leanProofDir" -> configuration.put(CascadeConfigurationKeys.LEAN_PROOF_DIR, value)
+            "dagOutputDir" -> configuration.put(CascadeConfigurationKeys.DAG_OUTPUT_DIR, value)
         }
     }
 }

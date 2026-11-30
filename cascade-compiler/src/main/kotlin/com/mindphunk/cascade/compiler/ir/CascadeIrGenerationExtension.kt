@@ -35,20 +35,26 @@ import org.jetbrains.kotlin.name.FqName
 /**
  * K2 IR lowering pipeline for pure non-suspending `@Cascade` DAGs:
  * 1. Module-wide acyclic call-graph check across all `@Cascade` and implicit `= cascadeLeaf { ... }` functions.
- * 2. [CascadePureDagLowering]: rewrites pure `@Cascade` functions to implicit `LazyValue<T>`
+ * 2. Optional [CascadeDagExporter]: when [dagOutputDir] is configured (automatically by the Gradle
+ *    plugin), exports static DAG nodes, edges, and source file/line metadata to JSON for diagram generation.
+ * 3. [CascadePureDagLowering]: rewrites pure `@Cascade` functions to implicit `LazyValue<T>`
  *    signatures with hidden `$context`/`$key`, lowers `cascadeLeaf`, `LazyProduct` (`Pair`/`Triple`/`data class`),
  *    `cascadeMap`, `tapWithLazy`, `@Memoize`, lazy `if`/`when`, and `cascade { ... }` / `cascadeProfiled { ... }` roots.
- * 3. Optional [CascadeIrVerifier]: when [verifyIr] is enabled, invokes Lean 4's `cascade_verify`
+ * 4. Optional [CascadeIrVerifier]: when [verifyIr] is enabled, invokes Lean 4's `cascade_verify`
  *    tactic to machine-check the pure DAG lowering invariants at compile time.
  */
 internal class CascadeIrGenerationExtension(
     private val verifyIr: Boolean = false,
     private val leanBinary: String? = null,
     private val leanProofDir: String? = null,
+    private val dagOutputDir: String? = null,
 ) : IrGenerationExtension {
 
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
         checkAcyclicCascadeCallGraph(moduleFragment)
+        if (!dagOutputDir.isNullOrBlank()) {
+            CascadeDagExporter(dagOutputDir).export(moduleFragment)
+        }
         CascadePureDagLowering(pluginContext).lower(moduleFragment)
 
         if (verifyIr) {

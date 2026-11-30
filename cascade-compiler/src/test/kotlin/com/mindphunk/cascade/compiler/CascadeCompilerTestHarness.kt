@@ -39,14 +39,12 @@ data class CompilationResult(
     val messages: List<CompilationMessage>,
 ) {
     val isSuccess: Boolean get() = exitCode == ExitCode.OK
-
-    val errors: List<CompilationMessage>
-        get() = messages.filter { it.severity == CompilerMessageSeverity.ERROR || it.severity == CompilerMessageSeverity.EXCEPTION }
+    val errors: List<CompilationMessage> get() = messages.filter { it.severity.isError }
 
     fun loadClass(fqName: String, extraClasspath: List<String> = emptyList()): Class<*> {
         val cpUrls = buildList {
             add(outputDir.toURI().toURL())
-            extraClasspath.forEach { add(File(it).toURI().toURL()) }
+            extraClasspath.filter { it.isNotBlank() }.forEach { add(File(it).toURI().toURL()) }
             System.getProperty("java.class.path")
                 .split(File.pathSeparator)
                 .filter { it.isNotBlank() }
@@ -66,6 +64,7 @@ object CascadeCompilerTestHarness {
         verifyIr: Boolean = false,
         leanBinary: String? = System.getProperty("cascade.lean.binary"),
         leanProofDir: String? = System.getProperty("cascade.lean.proof.dir"),
+        dagOutputDir: String? = null,
         optInInternalApi: Boolean = true,
         extraClasspath: List<String> = emptyList(),
         extraSources: Map<String, String> = emptyMap(),
@@ -108,14 +107,20 @@ object CascadeCompilerTestHarness {
             }
             if (enablePlugin) {
                 pluginClasspaths = arrayOf(pluginJar)
+                val opts = mutableListOf<String>()
                 if (verifyIr) {
-                    val opts = mutableListOf("plugin:com.mindphunk.cascade.compiler:verifyIr=true")
+                    opts.add("plugin:com.mindphunk.cascade.compiler:verifyIr=true")
                     if (!leanBinary.isNullOrBlank()) {
                         opts.add("plugin:com.mindphunk.cascade.compiler:leanBinary=$leanBinary")
                     }
                     if (!leanProofDir.isNullOrBlank()) {
                         opts.add("plugin:com.mindphunk.cascade.compiler:leanProofDir=$leanProofDir")
                     }
+                }
+                if (!dagOutputDir.isNullOrBlank()) {
+                    opts.add("plugin:com.mindphunk.cascade.compiler:dagOutputDir=$dagOutputDir")
+                }
+                if (opts.isNotEmpty()) {
                     pluginOptions = opts.toTypedArray()
                 }
             }
