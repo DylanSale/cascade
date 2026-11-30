@@ -32,6 +32,7 @@ internal class CascadeContextElement(
 }
 
 private val unkeyedNodeSeq = AtomicInteger(0)
+private val unkeyedBatchSeq = AtomicInteger(0)
 
 /**
  * Retrieves the implicit [GraphContext] for the current `cascade { ... }` coroutine scope.
@@ -90,6 +91,57 @@ public suspend fun <T> cascadeRandomAccessStream(
     @OptIn(InternalCascadeApi::class)
     currentGraphContext() // verifies active cascade context
     return randomAccessStream(size, fetch)
+}
+
+/**
+ * Coalesces a single-key lookup into the request-scoped batch queue named [groupName],
+ * flushing deterministically when the current applicative wave reaches quiescence
+ * (or after [windowMs] as a fallback when other branches perform non-batch I/O).
+ */
+@Cascade
+@OptIn(InternalCascadeApi::class)
+public suspend fun <K, V> cascadeBatch(
+    groupName: String,
+    key: K,
+    windowMs: Long = 2L,
+    batchFn: suspend (List<K>) -> Map<K, V>,
+): V = currentGraphContext().batchQueue(groupName, windowMs, batchFn).request(key)
+
+/**
+ * Coalesces a multi-key lookup into the request-scoped batch queue named [groupName],
+ * flushing deterministically when the current applicative wave reaches quiescence
+ * (or after [windowMs] as a fallback).
+ */
+@Cascade
+@OptIn(InternalCascadeApi::class)
+public suspend fun <K, V> cascadeBatchAll(
+    groupName: String,
+    keys: List<K>,
+    windowMs: Long = 2L,
+    batchFn: suspend (List<K>) -> Map<K, V>,
+): Map<K, V> = currentGraphContext().batchQueue(groupName, windowMs, batchFn).requestAll(keys)
+
+/**
+ * Reusable, stateless single-key and multi-key batch loader backed by the active request's
+ * [GraphContext]. Instances can be safely shared across requests (e.g., as repository fields)
+ * while isolating batch queues per request.
+ */
+public class BatchLoader<K, V>(
+    public val groupName: String = "BatchLoader@${unkeyedBatchSeq.incrementAndGet()}",
+    public val windowMs: Long = 2L,
+    private val batchFn: suspend (List<K>) -> Map<K, V>,
+) {
+    /**
+     * Loads a single [key], automatically coalescing with concurrent calls in the active wave.
+     */
+    @Cascade
+    public suspend fun load(key: K): V = cascadeBatch(groupName, key, windowMs, batchFn)
+
+    /**
+     * Loads all [keys], automatically coalescing with concurrent calls in the active wave.
+     */
+    @Cascade
+    public suspend fun loadAll(keys: List<K>): Map<K, V> = cascadeBatchAll(groupName, keys, windowMs, batchFn)
 }
 
 /**

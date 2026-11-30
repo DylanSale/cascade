@@ -20,8 +20,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 /**
  * Lazy, memoized single-value node in the Cascade DAG.
@@ -79,6 +82,8 @@ internal class LazyValueImpl<T>(
     private val lock = Any()
     private var deferred: Deferred<T>? = null
     private var reservedTickets: List<StreamTicket<*>>? = null
+    private var completed: Boolean = false
+    private val waiters = ArrayList<RoundWaitToken>()
 
     fun reserveTicketsOnce(): List<StreamTicket<*>> {
         synchronized(lock) {
@@ -88,6 +93,13 @@ internal class LazyValueImpl<T>(
 
     @Volatile
     private var parentTracePrefix: List<String> = emptyList()
+
+    private fun drainWaitersOnCompletion(): List<RoundWaitToken> = synchronized(lock) {
+        completed = true
+        val drained = waiters.toList()
+        waiters.clear()
+        drained
+    }
 
     fun prefetchWithTrace(context: GraphContext, callerTrace: List<String>): Deferred<T> {
         val resultDeferred: CompletableDeferred<T>
@@ -115,18 +127,39 @@ internal class LazyValueImpl<T>(
                 dep.prefetch(context)
             }
         }
-        context.coroutineScope.launch(CascadeContextElement(context), start = CoroutineStart.UNDISPATCHED) {
+        val coordinator = (context as? DefaultGraphContext)?.roundCoordinator
+        val taskElement = CascadeTrackedTaskElement()
+        val taskFinished = AtomicBoolean(false)
+        coordinator?.onTaskStarted()
+        val job = context.coroutineScope.launch(
+            CascadeContextElement(context) + taskElement,
+            start = CoroutineStart.UNDISPATCHED,
+        ) {
+            taskElement.trackedJob = coroutineContext[Job]
             val fullLoc = (traceForJob + location).joinToString(" -> ")
             try {
                 val value = context.withTraceFrame(fullLoc) {
                     compute(tickets)
                 }
+                drainWaitersOnCompletion().forEach { it.transferToActive() }
                 resultDeferred.complete(value)
             } catch (e: CancellationException) {
+                drainWaitersOnCompletion().forEach { it.transferToActive() }
                 resultDeferred.cancel(e)
                 throw e
             } catch (t: Throwable) {
+                drainWaitersOnCompletion().forEach { it.transferToActive() }
                 resultDeferred.completeExceptionally(t)
+            } finally {
+                if (taskFinished.compareAndSet(false, true)) {
+                    coordinator?.onTaskFinished()
+                }
+            }
+        }
+        job.invokeOnCompletion {
+            drainWaitersOnCompletion().forEach { it.transferToActive() }
+            if (taskFinished.compareAndSet(false, true)) {
+                coordinator?.onTaskFinished()
             }
         }
         return resultDeferred
@@ -139,7 +172,33 @@ internal class LazyValueImpl<T>(
         return ValueGateImpl(this, context, tickets)
     }
 
-    override suspend fun await(): T = prefetch(context).await()
+    override suspend fun await(): T {
+        val def = prefetch(context)
+        val coordinator = (context as? DefaultGraphContext)?.roundCoordinator
+        val isTracked = coordinator != null && isCurrentCoroutineTracked(coroutineContext)
+        if (!isTracked || def.isCompleted) {
+            return def.await()
+        }
+        val token = RoundWaitToken(coordinator, isTracked = true)
+        val registered = synchronized(lock) {
+            if (completed) {
+                false
+            } else {
+                coordinator.decrementActiveOnly()
+                waiters.add(token)
+                true
+            }
+        }
+        if (!registered) {
+            return def.await()
+        }
+        coordinator.checkQuiescence()
+        return try {
+            def.await()
+        } finally {
+            token.ensureResumed()
+        }
+    }
 }
 
 /**
@@ -170,7 +229,7 @@ internal class ValueGateImpl<T>(
         if (!state.compareAndSet(GateState.RESERVED, GateState.OPENED) && state.get() != GateState.OPENED) {
             throw IllegalStateException("Cannot open a ValueGate that has already been released")
         }
-        return node.prefetch(context).await()
+        return node.await()
     }
 
     override suspend fun releaseUnused() {

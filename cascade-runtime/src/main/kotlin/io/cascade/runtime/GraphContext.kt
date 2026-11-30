@@ -26,7 +26,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
@@ -35,6 +38,133 @@ internal class CascadeTraceElement(
     val trace: CascadeStackTrace,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<CascadeTraceElement>
+}
+
+/**
+ * Marker element placed on tracked Cascade graph tasks (root `cascade { ... }` scope and
+ * `LazyValueImpl` node coroutines) so [RoundCoordinator] can detect deterministic wave quiescence
+ * without being perturbed by untracked user-launched coroutines.
+ */
+internal class CascadeTrackedTaskElement(
+    @Volatile var trackedJob: Job? = null,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<CascadeTrackedTaskElement>
+}
+
+internal fun isCurrentCoroutineTracked(context: CoroutineContext): Boolean {
+    val element = context[CascadeTrackedTaskElement.Key] ?: return false
+    val currentJob = context[Job] ?: return false
+    return element.trackedJob === currentJob
+}
+
+/**
+ * One-shot atomic handoff token balancing [RoundCoordinator]'s active task count when a tracked
+ * coroutine suspends on a [LazyValue] or [BatchGroupScheduler].
+ *
+ * Calling [transferToActive] right before completing the awaited deferred guarantees that the
+ * waking waiter is already accounted for as active before the producer finishes, preventing
+ * premature multi-wave flushes across dispatcher threads.
+ */
+internal class RoundWaitToken(
+    private val coordinator: RoundCoordinator,
+    private val isTracked: Boolean,
+) {
+    private val resumed = AtomicBoolean(false)
+
+    fun transferToActive() {
+        if (isTracked && resumed.compareAndSet(false, true)) {
+            coordinator.onTaskResumed()
+        }
+    }
+
+    fun ensureResumed() {
+        if (isTracked && resumed.compareAndSet(false, true)) {
+            coordinator.onTaskResumed()
+        }
+    }
+}
+
+/**
+ * Tracks active Cascade graph tasks within a [GraphContext] and immediately flushes pending
+ * [BatchGroupScheduler] queues as soon as all tracked tasks reach quiescence (`activeTasks == 0`),
+ * eliminating fixed `windowMs` timer latency for deterministic applicative waves.
+ *
+ * Lock ordering invariant: `RoundCoordinator`'s internal lock is strictly a leaf lock and never
+ * acquires `LazyValueImpl.lock` or `BatchGroupScheduler.mutex`.
+ */
+@OptIn(InternalCascadeApi::class)
+internal class RoundCoordinator {
+    private val lock = Any()
+    private var activeTasks: Int = 0
+    private val pendingSchedulers: MutableSet<BatchGroupScheduler<*, *>> =
+        Collections.newSetFromMap(IdentityHashMap())
+
+    fun onTaskStarted() {
+        synchronized(lock) {
+            activeTasks++
+        }
+    }
+
+    fun onTaskResumed() {
+        synchronized(lock) {
+            activeTasks++
+        }
+    }
+
+    fun onTaskFinished() {
+        val toFlush = synchronized(lock) {
+            if (activeTasks > 0) {
+                activeTasks--
+            }
+            drainIfQuiescentLocked()
+        }
+        flushAll(toFlush)
+    }
+
+    fun decrementActiveOnly() {
+        synchronized(lock) {
+            if (activeTasks > 0) {
+                activeTasks--
+            }
+        }
+    }
+
+    fun decrementActiveAndRegisterBatch(scheduler: BatchGroupScheduler<*, *>) {
+        synchronized(lock) {
+            if (activeTasks > 0) {
+                activeTasks--
+            }
+            pendingSchedulers.add(scheduler)
+        }
+    }
+
+    fun registerPendingBatch(scheduler: BatchGroupScheduler<*, *>) {
+        synchronized(lock) {
+            pendingSchedulers.add(scheduler)
+        }
+    }
+
+    fun checkQuiescence() {
+        val toFlush = synchronized(lock) {
+            drainIfQuiescentLocked()
+        }
+        flushAll(toFlush)
+    }
+
+    private fun drainIfQuiescentLocked(): List<BatchGroupScheduler<*, *>> {
+        if (activeTasks != 0 || pendingSchedulers.isEmpty()) {
+            return emptyList()
+        }
+        val drained = pendingSchedulers.toList()
+        pendingSchedulers.clear()
+        return drained
+    }
+
+    private fun flushAll(schedulers: List<BatchGroupScheduler<*, *>>) {
+        for (scheduler in schedulers) {
+            scheduler.triggerImmediateFlush()
+        }
+    }
 }
 
 /**
@@ -89,7 +219,12 @@ public data class MemoizeKey(
 )
 
 /**
- * Coalesces concurrent calls within [windowMs] into a single batch execution.
+ * Coalesces concurrent calls into a single batch execution.
+ *
+ * Inside tracked Cascade graphs (`cascade { ... }` / `LazyValue` waves), batches flush
+ * deterministically as soon as all active graph tasks reach quiescence (`0 ms` timer overhead).
+ * [windowMs] acts as a maximum fallback window when unrelated graph branches are blocked on
+ * non-batch external I/O or when called from untracked coroutines.
  */
 @InternalCascadeApi
 public class BatchGroupScheduler<K, V>(
@@ -99,53 +234,97 @@ public class BatchGroupScheduler<K, V>(
 ) {
     private val mutex = Mutex()
     private val pendingKeys = LinkedHashMap<K, CompletableDeferred<V>>()
-    private var scheduledJob: Job? = null
+    private val pendingWaiters = ArrayList<RoundWaitToken>()
+    private var timerJob: Job? = null
 
     public suspend fun request(key: K): V {
+        val coordinator = (context as? DefaultGraphContext)?.roundCoordinator
+        val isTracked = coordinator != null && isCurrentCoroutineTracked(coroutineContext)
+        val token = if (isTracked) RoundWaitToken(coordinator, isTracked = true) else null
         val deferred: CompletableDeferred<V>
         mutex.withLock {
             deferred = pendingKeys.getOrPut(key) { CompletableDeferred() }
-            if (scheduledJob == null) {
-                scheduledJob = context.coroutineScope.launch {
-                    delay(windowMs)
-                    flushBatch()
-                }
+            if (coordinator != null && token != null) {
+                coordinator.decrementActiveAndRegisterBatch(this)
+                pendingWaiters.add(token)
+            } else {
+                coordinator?.registerPendingBatch(this)
             }
+            ensureTimerScheduledLocked()
         }
-        return deferred.await()
+        coordinator?.checkQuiescence()
+        return try {
+            deferred.await()
+        } finally {
+            token?.ensureResumed()
+        }
     }
 
     public suspend fun requestAll(keys: List<K>): Map<K, V> {
+        if (keys.isEmpty()) return emptyMap()
+        val coordinator = (context as? DefaultGraphContext)?.roundCoordinator
+        val isTracked = coordinator != null && isCurrentCoroutineTracked(coroutineContext)
+        val token = if (isTracked) RoundWaitToken(coordinator, isTracked = true) else null
         val deferreds = LinkedHashMap<K, CompletableDeferred<V>>(keys.size)
         mutex.withLock {
             for (key in keys) {
                 deferreds[key] = pendingKeys.getOrPut(key) { CompletableDeferred() }
             }
-            if (scheduledJob == null && pendingKeys.isNotEmpty()) {
-                scheduledJob = context.coroutineScope.launch {
+            if (coordinator != null && token != null) {
+                coordinator.decrementActiveAndRegisterBatch(this)
+                pendingWaiters.add(token)
+            } else {
+                coordinator?.registerPendingBatch(this)
+            }
+            ensureTimerScheduledLocked()
+        }
+        coordinator?.checkQuiescence()
+        return try {
+            val out = LinkedHashMap<K, V>(deferreds.size)
+            for ((k, d) in deferreds) {
+                out[k] = d.await()
+            }
+            out
+        } finally {
+            token?.ensureResumed()
+        }
+    }
+
+    private fun ensureTimerScheduledLocked() {
+        if (timerJob == null && pendingKeys.isNotEmpty()) {
+            timerJob = context.coroutineScope.launch {
+                if (windowMs > 0L) {
                     delay(windowMs)
+                }
+                context.coroutineScope.launch {
                     flushBatch()
                 }
             }
         }
-        val out = LinkedHashMap<K, V>(deferreds.size)
-        for ((k, d) in deferreds) {
-            out[k] = d.await()
+    }
+
+    internal fun triggerImmediateFlush() {
+        context.coroutineScope.launch {
+            flushBatch()
         }
-        return out
     }
 
     private suspend fun flushBatch() {
         val batchToExecute: Map<K, CompletableDeferred<V>>
+        val waitersToResume: List<RoundWaitToken>
         mutex.withLock {
-            batchToExecute = HashMap(pendingKeys)
+            if (pendingKeys.isEmpty()) return
+            batchToExecute = LinkedHashMap(pendingKeys)
+            waitersToResume = pendingWaiters.toList()
             pendingKeys.clear()
-            scheduledJob = null
+            pendingWaiters.clear()
+            timerJob?.cancel()
+            timerJob = null
         }
-        if (batchToExecute.isEmpty()) return
 
         try {
             val results = batchFn(batchToExecute.keys.toList())
+            waitersToResume.forEach { it.transferToActive() }
             for ((key, deferred) in batchToExecute) {
                 val value = results[key]
                 if (value != null) {
@@ -155,9 +334,11 @@ public class BatchGroupScheduler<K, V>(
                 }
             }
         } catch (e: CancellationException) {
+            waitersToResume.forEach { it.transferToActive() }
             batchToExecute.values.forEach { it.cancel(e) }
             throw e
         } catch (t: Throwable) {
+            waitersToResume.forEach { it.transferToActive() }
             batchToExecute.values.forEach { it.completeExceptionally(t) }
         }
     }
@@ -220,6 +401,8 @@ internal class DefaultGraphContext(
     private val stallThresholdMs: Long? = null,
     private val onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
 ) : GraphContext {
+
+    internal val roundCoordinator = RoundCoordinator()
 
     private val nodes = ConcurrentHashMap<Int, LazyValue<*>>()
     private val streamBlueprints = ConcurrentHashMap<Int, WarmStreamBlueprint<*>>()
@@ -305,9 +488,22 @@ internal class DefaultGraphContext(
             null
         }
 
+        val outerTracked = coroutineContext[CascadeTrackedTaskElement.Key]
+        val outerJob = coroutineContext[Job]
+        val propagateTracked = outerTracked != null && outerJob != null && outerTracked.trackedJob === outerJob
+
         return try {
             withContext(CascadeTraceElement(updated)) {
-                block()
+                if (propagateTracked) {
+                    outerTracked.trackedJob = coroutineContext[Job]
+                }
+                try {
+                    block()
+                } finally {
+                    if (propagateTracked) {
+                        outerTracked.trackedJob = outerJob
+                    }
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -337,8 +533,15 @@ public suspend fun <T> cascade(
         stallThresholdMs = stallThresholdMs,
         onStall = onStall,
     )
-    withContext(CascadeContextElement(context)) {
-        block()
+    val taskElement = CascadeTrackedTaskElement()
+    context.roundCoordinator.onTaskStarted()
+    try {
+        withContext(CascadeContextElement(context) + taskElement) {
+            taskElement.trackedJob = coroutineContext[Job]
+            block()
+        }
+    } finally {
+        context.roundCoordinator.onTaskFinished()
     }
 }
 
@@ -357,7 +560,14 @@ public suspend fun <T> cascadeWithContext(
         stallThresholdMs = stallThresholdMs,
         onStall = onStall,
     )
-    withContext(CascadeContextElement(context)) {
-        block(context)
+    val taskElement = CascadeTrackedTaskElement()
+    context.roundCoordinator.onTaskStarted()
+    try {
+        withContext(CascadeContextElement(context) + taskElement) {
+            taskElement.trackedJob = coroutineContext[Job]
+            block(context)
+        }
+    } finally {
+        context.roundCoordinator.onTaskFinished()
     }
 }
