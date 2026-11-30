@@ -36,6 +36,7 @@ import kotlin.coroutines.coroutineContext
 
 internal class CascadeTraceElement(
     val trace: CascadeStackTrace,
+    val currentSpanId: Int? = null,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<CascadeTraceElement>
 }
@@ -231,19 +232,30 @@ public class BatchGroupScheduler<K, V>(
     private val context: GraphContext,
     private val windowMs: Long,
     private val batchFn: suspend (List<K>) -> Map<K, V>,
+    private val groupName: String = "",
 ) {
     private val mutex = Mutex()
     private val pendingKeys = LinkedHashMap<K, CompletableDeferred<V>>()
     private val pendingWaiters = ArrayList<RoundWaitToken>()
+    private val pendingCallerSpanIds = ArrayList<Int>()
     private var timerJob: Job? = null
 
     public suspend fun request(key: K): V {
-        val coordinator = (context as? DefaultGraphContext)?.roundCoordinator
+        val defaultCtx = context as? DefaultGraphContext
+        val coordinator = defaultCtx?.roundCoordinator
         val isTracked = coordinator != null && isCurrentCoroutineTracked(coroutineContext)
         val token = if (isTracked) RoundWaitToken(coordinator, isTracked = true) else null
+        val callerSpanId = if (defaultCtx?.profiler != null) {
+            coroutineContext[CascadeTraceElement.Key]?.currentSpanId
+        } else {
+            null
+        }
         val deferred: CompletableDeferred<V>
         mutex.withLock {
             deferred = pendingKeys.getOrPut(key) { CompletableDeferred() }
+            if (callerSpanId != null) {
+                pendingCallerSpanIds.add(callerSpanId)
+            }
             if (coordinator != null && token != null) {
                 coordinator.decrementActiveAndRegisterBatch(this)
                 pendingWaiters.add(token)
@@ -262,13 +274,22 @@ public class BatchGroupScheduler<K, V>(
 
     public suspend fun requestAll(keys: List<K>): Map<K, V> {
         if (keys.isEmpty()) return emptyMap()
-        val coordinator = (context as? DefaultGraphContext)?.roundCoordinator
+        val defaultCtx = context as? DefaultGraphContext
+        val coordinator = defaultCtx?.roundCoordinator
         val isTracked = coordinator != null && isCurrentCoroutineTracked(coroutineContext)
         val token = if (isTracked) RoundWaitToken(coordinator, isTracked = true) else null
+        val callerSpanId = if (defaultCtx?.profiler != null) {
+            coroutineContext[CascadeTraceElement.Key]?.currentSpanId
+        } else {
+            null
+        }
         val deferreds = LinkedHashMap<K, CompletableDeferred<V>>(keys.size)
         mutex.withLock {
             for (key in keys) {
                 deferreds[key] = pendingKeys.getOrPut(key) { CompletableDeferred() }
+            }
+            if (callerSpanId != null) {
+                pendingCallerSpanIds.add(callerSpanId)
             }
             if (coordinator != null && token != null) {
                 coordinator.decrementActiveAndRegisterBatch(this)
@@ -297,7 +318,7 @@ public class BatchGroupScheduler<K, V>(
                     delay(windowMs)
                 }
                 context.coroutineScope.launch {
-                    flushBatch()
+                    flushBatch(BatchFlushReason.TIMER_FALLBACK)
                 }
             }
         }
@@ -305,25 +326,43 @@ public class BatchGroupScheduler<K, V>(
 
     internal fun triggerImmediateFlush() {
         context.coroutineScope.launch {
-            flushBatch()
+            flushBatch(BatchFlushReason.QUIESCENT)
         }
     }
 
-    private suspend fun flushBatch() {
+    private suspend fun flushBatch(flushReason: BatchFlushReason) {
         val batchToExecute: Map<K, CompletableDeferred<V>>
         val waitersToResume: List<RoundWaitToken>
+        val callerSpanIds: List<Int>
         mutex.withLock {
             if (pendingKeys.isEmpty()) return
             batchToExecute = LinkedHashMap(pendingKeys)
             waitersToResume = pendingWaiters.toList()
+            callerSpanIds = pendingCallerSpanIds.toList()
             pendingKeys.clear()
             pendingWaiters.clear()
+            pendingCallerSpanIds.clear()
             timerJob?.cancel()
             timerJob = null
         }
 
+        val profiler = (context as? DefaultGraphContext)?.profiler
+        val startNanos = profiler?.startBatchTimestamp() ?: 0L
+
+        fun recordRound(status: ProfileSpanStatus) {
+            profiler?.finishBatchRound(
+                groupName = groupName.ifBlank { "batch" },
+                startNanos = startNanos,
+                keyCount = batchToExecute.size,
+                flushReason = flushReason,
+                status = status,
+                callerSpanIds = callerSpanIds,
+            )
+        }
+
         try {
             val results = batchFn(batchToExecute.keys.toList())
+            recordRound(ProfileSpanStatus.OK)
             waitersToResume.forEach { it.transferToActive() }
             for ((key, deferred) in batchToExecute) {
                 val value = results[key]
@@ -334,10 +373,12 @@ public class BatchGroupScheduler<K, V>(
                 }
             }
         } catch (e: CancellationException) {
+            recordRound(ProfileSpanStatus.CANCELLED)
             waitersToResume.forEach { it.transferToActive() }
             batchToExecute.values.forEach { it.cancel(e) }
             throw e
         } catch (t: Throwable) {
+            recordRound(ProfileSpanStatus.FAILED)
             waitersToResume.forEach { it.transferToActive() }
             batchToExecute.values.forEach { it.completeExceptionally(t) }
         }
@@ -400,6 +441,7 @@ internal class DefaultGraphContext(
     override val callSiteTrace: CascadeStackTrace = CascadeStackTrace(),
     private val stallThresholdMs: Long? = null,
     private val onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
+    internal val profiler: CascadeProfileCollector? = null,
 ) : GraphContext {
 
     internal val roundCoordinator = RoundCoordinator()
@@ -436,12 +478,17 @@ internal class DefaultGraphContext(
     } as WarmStreamBlueprint<T>
 
     override fun acquireMemoSlot(memoKey: MemoizeKey): MemoSlot {
-        memoSlotCache[memoKey]?.let { return MemoSlot(isOwner = false, key = memoKey, deferred = it) }
+        memoSlotCache[memoKey]?.let {
+            profiler?.recordMemoEvent(memoKey.functionId, hit = true)
+            return MemoSlot(isOwner = false, key = memoKey, deferred = it)
+        }
         val candidate = CompletableDeferred<Any?>()
         val existing = memoSlotCache.putIfAbsent(memoKey, candidate)
         return if (existing == null) {
+            profiler?.recordMemoEvent(memoKey.functionId, hit = false)
             MemoSlot(isOwner = true, key = memoKey, deferred = candidate)
         } else {
+            profiler?.recordMemoEvent(memoKey.functionId, hit = true)
             MemoSlot(isOwner = false, key = memoKey, deferred = existing)
         }
     }
@@ -466,7 +513,7 @@ internal class DefaultGraphContext(
         windowMs: Long,
         batchFn: suspend (List<K>) -> Map<K, V>,
     ): BatchGroupScheduler<K, V> = batchSchedulers.computeIfAbsent(groupName) {
-        BatchGroupScheduler(this, windowMs, batchFn)
+        BatchGroupScheduler(this, windowMs, batchFn, groupName)
     } as BatchGroupScheduler<K, V>
 
     override fun sealBlueprints() {
@@ -475,8 +522,14 @@ internal class DefaultGraphContext(
         }
     }
 
-    override suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T {
-        val previous = coroutineContext[CascadeTraceElement]?.trace ?: callSiteTrace
+    override suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T = withTraceFrameAndSpan(location, spanId = coroutineContext[CascadeTraceElement.Key]?.currentSpanId, block = block)
+
+    internal suspend fun <T> withTraceFrameAndSpan(
+        location: String,
+        spanId: Int?,
+        block: suspend () -> T,
+    ): T {
+        val previous = coroutineContext[CascadeTraceElement.Key]?.trace ?: callSiteTrace
         val updated = previous.append(location)
 
         val watchdog: Job? = if (stallThresholdMs != null && onStall != null) {
@@ -493,7 +546,7 @@ internal class DefaultGraphContext(
         val propagateTracked = outerTracked != null && outerJob != null && outerTracked.trackedJob === outerJob
 
         return try {
-            withContext(CascadeTraceElement(updated)) {
+            withContext(CascadeTraceElement(updated, currentSpanId = spanId)) {
                 if (propagateTracked) {
                     outerTracked.trackedJob = coroutineContext[Job]
                 }
@@ -522,27 +575,72 @@ internal class DefaultGraphContext(
  * Root entry point DSL for executing Cascade DAG pipelines with an implicit [GraphContext].
  * Construct nodes and streams inside [block] using built-in `@Cascade` functions such as
  * [cascadeValue] and [cascadeStream].
+ *
+ * When [onProfile] is supplied, per-node timings, batch rounds, memoization hits/misses,
+ * and critical-path slack/drag metrics are collected and delivered upon completion.
  */
 public suspend fun <T> cascade(
     stallThresholdMs: Long? = null,
     onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
+    onProfile: ((CascadeProfileReport) -> Unit)? = null,
     block: @Cascade suspend () -> T,
 ): T = coroutineScope {
+    val profiler = if (onProfile != null) CascadeProfileCollector() else null
     val context = DefaultGraphContext(
         coroutineScope = this,
         stallThresholdMs = stallThresholdMs,
         onStall = onStall,
+        profiler = profiler,
     )
+    val rootSpanId = profiler?.startNodeSpan("cascade.root", parentSpanId = null)
     val taskElement = CascadeTrackedTaskElement()
+    val traceElement: CoroutineContext = if (rootSpanId != null) {
+        CascadeTraceElement(CascadeStackTrace(listOf("cascade.root")), currentSpanId = rootSpanId)
+    } else {
+        kotlin.coroutines.EmptyCoroutineContext
+    }
+    var status = ProfileSpanStatus.OK
     context.roundCoordinator.onTaskStarted()
     try {
-        withContext(CascadeContextElement(context) + taskElement) {
+        withContext(CascadeContextElement(context) + taskElement + traceElement) {
             taskElement.trackedJob = coroutineContext[Job]
             block()
         }
+    } catch (e: CancellationException) {
+        status = ProfileSpanStatus.CANCELLED
+        throw e
+    } catch (t: Throwable) {
+        status = ProfileSpanStatus.FAILED
+        throw t
     } finally {
         context.roundCoordinator.onTaskFinished()
+        if (profiler != null && rootSpanId != null) {
+            profiler.finishNodeSpan(rootSpanId, status)
+            onProfile?.invoke(profiler.buildReport())
+        }
     }
+}
+
+/**
+ * Executes a Cascade DAG pipeline with profiling enabled and returns both the computed result
+ * and its [CascadeProfileReport] (with critical-path slack/drag and Perfetto JSON export).
+ */
+public suspend fun <T> cascadeProfiled(
+    stallThresholdMs: Long? = null,
+    onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
+    block: @Cascade suspend () -> T,
+): CascadeProfiledResult<T> {
+    var captured: CascadeProfileReport? = null
+    val value = cascade(
+        stallThresholdMs = stallThresholdMs,
+        onStall = onStall,
+        onProfile = { captured = it },
+        block = block,
+    )
+    return CascadeProfiledResult(
+        value = value,
+        profile = requireNotNull(captured) { "CascadeProfileReport was not captured" },
+    )
 }
 
 /**

@@ -85,6 +85,9 @@ internal class LazyValueImpl<T>(
     private var completed: Boolean = false
     private val waiters = ArrayList<RoundWaitToken>()
 
+    @Volatile
+    private var profileSpanId: Int? = null
+
     fun reserveTicketsOnce(): List<StreamTicket<*>> {
         synchronized(lock) {
             return reservedTickets ?: onReserveTickets().also { reservedTickets = it }
@@ -107,6 +110,9 @@ internal class LazyValueImpl<T>(
         val depsToPrefetch: List<LazyValue<*>>
         val tickets: List<StreamTicket<*>>
         val traceForJob: List<String>
+        val defaultCtx = context as? DefaultGraphContext
+        val profiler = defaultCtx?.profiler
+        val spanId: Int?
         synchronized(lock) {
             if (deferred == null && callerTrace.isNotEmpty()) {
                 parentTracePrefix = callerTrace
@@ -118,6 +124,8 @@ internal class LazyValueImpl<T>(
             traceForJob = parentTracePrefix
             resultDeferred = CompletableDeferred()
             deferred = resultDeferred
+            spanId = profiler?.startNodeSpan(location = location, parentSpanId = null)
+            profileSpanId = spanId
         }
         // Recurse into dependencies OUTSIDE synchronized(lock) to prevent AB-BA monitor deadlocks
         for (dep in depsToPrefetch) {
@@ -127,7 +135,7 @@ internal class LazyValueImpl<T>(
                 dep.prefetch(context)
             }
         }
-        val coordinator = (context as? DefaultGraphContext)?.roundCoordinator
+        val coordinator = defaultCtx?.roundCoordinator
         val taskElement = CascadeTrackedTaskElement()
         val taskFinished = AtomicBoolean(false)
         coordinator?.onTaskStarted()
@@ -138,16 +146,31 @@ internal class LazyValueImpl<T>(
             taskElement.trackedJob = coroutineContext[Job]
             val fullLoc = (traceForJob + location).joinToString(" -> ")
             try {
-                val value = context.withTraceFrame(fullLoc) {
-                    compute(tickets)
+                val value = if (defaultCtx != null) {
+                    defaultCtx.withTraceFrameAndSpan(fullLoc, spanId) {
+                        compute(tickets)
+                    }
+                } else {
+                    context.withTraceFrame(fullLoc) {
+                        compute(tickets)
+                    }
+                }
+                if (profiler != null && spanId != null) {
+                    profiler.finishNodeSpan(spanId, ProfileSpanStatus.OK)
                 }
                 drainWaitersOnCompletion().forEach { it.transferToActive() }
                 resultDeferred.complete(value)
             } catch (e: CancellationException) {
+                if (profiler != null && spanId != null) {
+                    profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
+                }
                 drainWaitersOnCompletion().forEach { it.transferToActive() }
                 resultDeferred.cancel(e)
                 throw e
             } catch (t: Throwable) {
+                if (profiler != null && spanId != null) {
+                    profiler.finishNodeSpan(spanId, ProfileSpanStatus.FAILED)
+                }
                 drainWaitersOnCompletion().forEach { it.transferToActive() }
                 resultDeferred.completeExceptionally(t)
             } finally {
@@ -174,9 +197,30 @@ internal class LazyValueImpl<T>(
 
     override suspend fun await(): T {
         val def = prefetch(context)
-        val coordinator = (context as? DefaultGraphContext)?.roundCoordinator
-        val isTracked = coordinator != null && isCurrentCoroutineTracked(coroutineContext)
-        if (!isTracked || def.isCompleted) {
+        val defaultCtx = context as? DefaultGraphContext
+        // Preserve Kotlin suspend tail-call optimization (0 B allocation) on hot cache hits
+        if (defaultCtx?.profiler == null && def.isCompleted) {
+            return def.await()
+        }
+        return awaitSlowPath(def, defaultCtx)
+    }
+
+    private suspend fun awaitSlowPath(def: Deferred<T>, defaultCtx: DefaultGraphContext?): T {
+        val profiler = defaultCtx?.profiler
+        if (profiler != null) {
+            val depSpanId = profileSpanId
+            if (depSpanId != null) {
+                val callerSpanId = coroutineContext[CascadeTraceElement.Key]?.currentSpanId
+                if (callerSpanId != null) {
+                    profiler.recordDependency(consumerSpanId = callerSpanId, dependencySpanId = depSpanId)
+                }
+            }
+        }
+        if (def.isCompleted) {
+            return def.await()
+        }
+        val coordinator = defaultCtx?.roundCoordinator
+        if (coordinator == null || !isCurrentCoroutineTracked(coroutineContext)) {
             return def.await()
         }
         val token = RoundWaitToken(coordinator, isTracked = true)

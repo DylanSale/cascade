@@ -7,7 +7,7 @@ Prioritized engineering roadmap derived from the gap analysis comparing Cascade 
 - [x] **Deterministic Round-Based Batching + Single-Key API** *(Inspired by Haskell Haxl)*
   - Add a quiescent-round barrier (`RoundCoordinator`) to `GraphContext` / `BatchGroupScheduler` so concurrent batches flush immediately (`0 ms` timer penalty) once all active tracked graph tasks are suspended waiting on batch queues or `LazyValue`s, while keeping `windowMs` as a max fallback when other branches perform non-batch I/O.
   - Add single-key batch ergonomics (`cascadeBatch`, `cascadeBatchAll`, and reusable `BatchLoader<K, V>`) so callers can write `fetchUser(id)` instead of `fetchUsers(listOf(id)).getValue(id)`.
-- [ ] **Per-Node Profiler & Perfetto Critical-Path Export** *(Inspired by Google QFlow & Haskell Haxl)*
+- [x] **Per-Node Profiler & Perfetto Critical-Path Export** *(Inspired by Google QFlow & Haskell Haxl)*
   - Extend `CascadeTraceElement` to record node start/suspend/resume/complete timestamps, cache hits, and batch rounds.
   - Emit Chrome/Perfetto JSON traces with critical-path slack and drag calculations.
 
