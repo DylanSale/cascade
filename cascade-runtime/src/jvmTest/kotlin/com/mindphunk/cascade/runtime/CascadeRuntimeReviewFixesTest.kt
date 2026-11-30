@@ -175,4 +175,64 @@ class CascadeRuntimeReviewFixesTest {
         val root = (tapError as? CascadeExecutionException)?.cause ?: tapError
         assertTrue(root is IllegalStateException && root.message == "telemetry-down")
     }
+
+    @Test
+    fun `BlueprintCursor close releases ticket so GatedEvictingLog evicts remaining items`() = runBlocking(Dispatchers.Default) {
+        lateinit var blueprint: WarmStreamBlueprint<Int>
+        val secondItems = cascadeWithContext { ctx ->
+            blueprint = ctx.memoizeStream(key = 42, location = "bp-close-test") {
+                warmStream { emit ->
+                    for (i in 1..10) emit(i)
+                }
+            }
+            val cursor1 = blueprint.openCursor(ctx)
+            val cursor2 = blueprint.openCursor(ctx)
+            ctx.sealBlueprints()
+
+            // Cursor 1 reads 1 item then closes early (simulating take(1))
+            assertEquals(1, cursor1.next().value)
+            cursor1.close()
+
+            // Cursor 2 drains all 10 items; log must evict everything once cursor 1's ticket is released
+            val collected = mutableListOf<Int>()
+            while (true) {
+                val res = cursor2.next()
+                if (res.isDone) break
+                collected.add(res.value)
+            }
+            cursor2.close()
+            collected
+        }
+        assertEquals((1..10).toList(), secondItems)
+        assertEquals(0, blueprint.currentWindowSize, "Closed BlueprintCursor must release its ticket so GatedEvictingLog evicts to 0")
+    }
+
+    @Test
+    fun `cascadeMapInternal prefetches all element subgraphs in parallel and preserves order`() = runBlocking(Dispatchers.Default) {
+        lateinit var mapped: List<Int>
+        val elapsedMs = measureTimeMillis {
+            mapped = cascadeWithContext { ctx ->
+                val node = cascadeMapInternal(
+                    items = pureLazyValue(listOf(1, 2, 3, 4, 5)),
+                    context = ctx,
+                    key = 77,
+                    location = "map-parallel-test",
+                ) { itemLazy, innerCtx, itemKey ->
+                    innerCtx.node(
+                        key = itemKey,
+                        location = "map-item",
+                        prefetch = { listOf(itemLazy) },
+                        compute = {
+                            val v = itemLazy.await()
+                            delay(50)
+                            v * 10
+                        },
+                    )
+                }
+                node.await()
+            }
+        }
+        assertEquals(listOf(10, 20, 30, 40, 50), mapped)
+        assertTrue(elapsedMs < 150, "5x 50ms cascadeMapInternal items should prefetch in parallel, took ${elapsedMs}ms")
+    }
 }
