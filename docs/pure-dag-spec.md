@@ -107,3 +107,9 @@ Covered by `CascadePureDagIrTest` and `PetShopExampleTest`:
 - FIR enforcement of expression-body-only `cascadeLeaf` and explicit `@Cascade` on public leaf APIs, with implicit `@Cascade` on `private`/`internal` leaves.
 - Per-field lazy pruning on `Pair` (`to`), `Triple` (destructuring), and `data class` multi-output returns (`SearchOutput`, `PetHydrationOutputs`).
 - Full interoperability with quiescent `BatchLoader` coalescing and multiplatform `commonMain` runtime (JVM, JS Node, Linux Native / iOS).
+
+## 5. Additional Completed Capabilities & Lean 4 Formalization
+
+- **Cross-module external stub patching**: `CascadePureDagLowering.resolveOrPatchPureFn` patches external non-suspending `@Cascade` stubs across Gradle modules (verified in `CascadePureDagIrTest`).
+- **Per-request `@Memoize` on pure `@Cascade` functions**: `memoizeLazyValue` resolves argument `LazyValue`s before acquiring `MemoSlot`, avoiding duplicate computation on cache hits (verified in `CascadePureDagIrTest`).
+- **Lean 4.36.0 machine-checked proofs (`cascade-proof/CascadeProof.lean`)**: Proves `lazy_product_projection_prunes_siblings`, `lazy_product_projection_evaluates_target`, and `pure_dag_memo_deduplicates` with zero `sorry`s.

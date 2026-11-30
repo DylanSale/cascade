@@ -138,6 +138,43 @@ public fun <S, F> projectLazyField(
 }
 
 /**
+ * Per-request `@Memoize` wrapper for pure non-suspending `@Cascade` functions.
+ * Resolves [argValues] first, acquires an atomic [MemoSlot] keyed by `(functionId, resolvedArgs)`,
+ * and only pulls [inner] on a cache miss (preventing thundering-herd duplicate execution).
+ */
+@InternalCascadeApi
+public fun <T> memoizeLazyValue(
+    context: GraphContext,
+    key: Int,
+    functionId: String,
+    argValues: Array<LazyValue<*>>,
+    inner: LazyValue<T>,
+): LazyValue<T> = context.node(
+    key = key,
+    location = "memo:$functionId",
+    prefetch = { argValues.toList() },
+    compute = {
+        val resolvedArgs = ArrayList<Any?>(argValues.size)
+        for (arg in argValues) {
+            resolvedArgs.add(arg.await())
+        }
+        val slot = context.acquireMemoSlot(MemoizeKey(functionId, resolvedArgs))
+        if (slot.isOwner) {
+            try {
+                val value = inner.await()
+                context.completeMemoSlot(slot, value)
+            } catch (t: Throwable) {
+                context.failMemoSlot(slot, t)
+                throw t
+            }
+        } else {
+            @Suppress("UNCHECKED_CAST")
+            slot.awaitValue() as T
+        }
+    },
+)
+
+/**
  * Wraps an already-computed value in a zero-overhead [LazyValue].
  * Primarily emitted by the Cascade K2 compiler plugin for non-suspending `@Cascade` functions.
  */

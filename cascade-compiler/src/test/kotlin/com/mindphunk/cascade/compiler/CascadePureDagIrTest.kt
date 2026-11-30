@@ -354,4 +354,123 @@ class CascadePureDagIrTest {
             "Expected CASCADE_LEAF_MUST_BE_EXPRESSION_BODY, got: ${nestedInBlock.errors}",
         )
     }
+
+    @Test
+    fun `Memoize on pure non-suspending @Cascade deduplicates repeated calls with same resolved args`() = runBlocking(Dispatchers.Default) {
+        val result = CascadeCompilerTestHarness.compile(
+            """
+                package test.puredag
+
+                import com.mindphunk.cascade.runtime.Cascade
+                import com.mindphunk.cascade.runtime.CascadeProfiledResult
+                import com.mindphunk.cascade.runtime.Memoize
+                import com.mindphunk.cascade.runtime.cascadeGraphProfiled
+                import com.mindphunk.cascade.runtime.cascadeLeaf
+                import kotlinx.coroutines.delay
+                import java.util.concurrent.atomic.AtomicInteger
+
+                class PureMemoSample(
+                    val fxCalls: AtomicInteger,
+                ) {
+                    @Cascade
+                    @Memoize
+                    fun loadFx(currency: String): Double = cascadeLeaf {
+                        fxCalls.incrementAndGet()
+                        delay(15L)
+                        if (currency == "AUD") 1.5 else 1.0
+                    }
+
+                    @Cascade
+                    fun computePrices(): String {
+                        val r1 = loadFx("AUD")
+                        val r2 = loadFx("AUD")
+                        val r3 = loadFx("USD")
+                        return "${'$'}r1|${'$'}r2|${'$'}r3"
+                    }
+
+                    suspend fun execute(): CascadeProfiledResult<String> = cascadeGraphProfiled {
+                        computePrices()
+                    }
+                }
+            """.trimIndent(),
+            fileName = "PureMemoSample.kt",
+        )
+
+        assertTrue(result.isSuccess, "Compilation failed: ${result.errors}")
+
+        val clazz = result.loadClass("test.puredag.PureMemoSample")
+        val fxCalls = AtomicInteger(0)
+        val instance = clazz.getDeclaredConstructor(AtomicInteger::class.java).newInstance(fxCalls)
+        val executeMethod = clazz.getMethod("execute", kotlin.coroutines.Continuation::class.java)
+
+        @Suppress("UNCHECKED_CAST")
+        val profiled = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<CascadeProfiledResult<String>> { cont ->
+            executeMethod.invoke(instance, cont)
+        }
+
+        assertEquals("1.5|1.5|1.0", profiled.value)
+        assertEquals(2, fxCalls.get(), "loadFx must execute once for AUD and once for USD")
+        assertEquals(1, profiled.profile.totalMemoHits, "Second AUD call must hit MemoSlot cache")
+        assertEquals(2, profiled.profile.totalMemoMisses)
+    }
+
+    @Test
+    fun `cross-module pure non-suspending @Cascade function call patches external stub cleanly`() = runBlocking(Dispatchers.Default) {
+        val moduleA = CascadeCompilerTestHarness.compile(
+            """
+                package test.puredag.moda
+
+                import com.mindphunk.cascade.runtime.Cascade
+                import com.mindphunk.cascade.runtime.cascadeLeaf
+
+                class ExternalLeafLib {
+                    @Cascade
+                    fun fetchGreeting(name: String): String = cascadeLeaf {
+                        "Hello, ${'$'}name!"
+                    }
+                }
+            """.trimIndent(),
+            fileName = "ExternalLeafLib.kt",
+        )
+        assertTrue(moduleA.isSuccess, "Module A failed: ${moduleA.errors}")
+
+        val moduleB = CascadeCompilerTestHarness.compile(
+            """
+                package test.puredag.modb
+
+                import com.mindphunk.cascade.runtime.Cascade
+                import com.mindphunk.cascade.runtime.cascadeGraph
+                import test.puredag.moda.ExternalLeafLib
+
+                class ExternalLeafCaller(private val lib: ExternalLeafLib) {
+                    @Cascade
+                    fun greetBoth(): String {
+                        val a = lib.fetchGreeting("Alice")
+                        val b = lib.fetchGreeting("Bob")
+                        return "${'$'}a / ${'$'}b"
+                    }
+
+                    suspend fun execute(): String = cascadeGraph { greetBoth() }
+                }
+            """.trimIndent(),
+            fileName = "ExternalLeafCaller.kt",
+            extraClasspath = listOf(moduleA.outputDir.absolutePath),
+        )
+        assertTrue(moduleB.isSuccess, "Module B failed: ${moduleB.errors}")
+
+        val loader = java.net.URLClassLoader(
+            arrayOf(moduleA.outputDir.toURI().toURL(), moduleB.outputDir.toURI().toURL()),
+            this::class.java.classLoader,
+        )
+        val libClazz = loader.loadClass("test.puredag.moda.ExternalLeafLib")
+        val callerClazz = loader.loadClass("test.puredag.modb.ExternalLeafCaller")
+        val libInstance = libClazz.getDeclaredConstructor().newInstance()
+        val callerInstance = callerClazz.getDeclaredConstructor(libClazz).newInstance(libInstance)
+        val executeMethod = callerClazz.getMethod("execute", kotlin.coroutines.Continuation::class.java)
+
+        val greeting = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
+            executeMethod.invoke(callerInstance, cont)
+        }
+        assertEquals("Hello, Alice! / Hello, Bob!", greeting)
+    }
 }

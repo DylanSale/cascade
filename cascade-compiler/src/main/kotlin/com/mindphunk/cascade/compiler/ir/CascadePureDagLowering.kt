@@ -102,6 +102,7 @@ internal class CascadePureDagLowering(
 ) {
     private val runtimePkg = FqName("com.mindphunk.cascade.runtime")
     private val cascadeFqName = FqName("com.mindphunk.cascade.runtime.Cascade")
+    private val memoizeFqName = FqName("com.mindphunk.cascade.runtime.Memoize")
     private val graphContextClassId = ClassId.topLevel(FqName("com.mindphunk.cascade.runtime.GraphContext"))
     private val lazyValueClassId = ClassId.topLevel(FqName("com.mindphunk.cascade.runtime.LazyValue"))
     private val streamTicketClassId = ClassId.topLevel(FqName("com.mindphunk.cascade.runtime.StreamTicket"))
@@ -120,6 +121,9 @@ internal class CascadePureDagLowering(
     private val streamTicketClassSymbol by lazy { builtinsFinder.findClass(streamTicketClassId) }
     private val pairClassSymbol by lazy { builtinsFinder.findClass(pairClassId) }
 
+    private val memoizeLazyValueSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("memoizeLazyValue"))).firstOrNull()
+    }
     private val pureLazyValueSymbol by lazy {
         builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("pureLazyValue"))).firstOrNull()
     }
@@ -267,6 +271,53 @@ internal class CascadePureDagLowering(
         return isImplicitCascadeLeafBody(declaration)
     }
 
+    private fun resolveOrPatchPureFn(symbol: IrSimpleFunctionSymbol): PureFnInfo? {
+        pureFns[symbol]?.let { return it }
+        val owner = symbol.owner
+        if (owner.isSuspend) return null
+        val isRuntimeBuiltin = owner.fqNameWhenAvailable?.asString()?.startsWith("com.mindphunk.cascade.runtime.") == true
+        if (isRuntimeBuiltin) return null
+        val isExternalPureCascade = owner.hasAnnotation(cascadeFqName) ||
+            owner.overriddenSymbols.any { it.owner.hasAnnotation(cascadeFqName) }
+        if (!isExternalPureCascade) return null
+        val lazyCls = lazyValueClassSymbol ?: return null
+        val ctxCls = graphContextClassSymbol ?: return null
+        val origReturn = owner.returnType
+        val origParamTypes = mutableMapOf<Int, IrType>()
+        for ((idx, param) in owner.parameters.withIndex()) {
+            if (param.kind == IrParameterKind.Regular &&
+                param.name.asString() != CascadeSignatureLowering.CONTEXT_PARAM_NAME &&
+                param.name.asString() != CascadeSignatureLowering.KEY_PARAM_NAME
+            ) {
+                origParamTypes[idx] = param.type
+                if (!isLazyValueType(param.type)) {
+                    param.type = lazyCls.typeWith(param.type)
+                }
+            }
+        }
+        if (!isLazyValueType(origReturn)) {
+            owner.returnType = lazyCls.typeWith(origReturn)
+        }
+        if (owner.parameters.none { it.name.asString() == CascadeSignatureLowering.CONTEXT_PARAM_NAME }) {
+            owner.addValueParameter {
+                name = Name.identifier(CascadeSignatureLowering.CONTEXT_PARAM_NAME)
+                type = ctxCls.typeWith()
+                origin = IrDeclarationOrigin.DEFINED
+                kind = IrParameterKind.Regular
+            }
+            owner.addValueParameter {
+                name = Name.identifier(CascadeSignatureLowering.KEY_PARAM_NAME)
+                type = pluginContext.irBuiltIns.intType
+                origin = IrDeclarationOrigin.DEFINED
+                kind = IrParameterKind.Regular
+            }
+        }
+        return PureFnInfo(
+            originalReturnType = origReturn,
+            originalParamTypes = origParamTypes,
+        ).also { pureFns[symbol] = it }
+    }
+
     private fun isImplicitCascadeLeafBody(declaration: IrSimpleFunction): Boolean {
         val body = declaration.body as? IrBlockBody ?: return false
         if (body.statements.size != 1) return false
@@ -308,12 +359,84 @@ internal class CascadePureDagLowering(
             lazyVars[param.symbol] = unwrapLazyType(origType)
         }
 
+        val returnInnerType = unwrapLazyType(info.originalReturnType)
         lowerBlockStatements(
             statements = body.statements,
             enclosingFunction = declaration,
             contextParam = contextParam,
             lazyVars = lazyVars,
-            expectedReturnInnerType = unwrapLazyType(info.originalReturnType),
+            expectedReturnInnerType = returnInnerType,
+        )
+
+        if (declaration.hasAnnotation(memoizeFqName)) {
+            wrapReturnsWithPureMemoize(declaration, info, contextParam, returnInnerType)
+        }
+    }
+
+    private fun wrapReturnsWithPureMemoize(
+        declaration: IrSimpleFunction,
+        info: PureFnInfo,
+        contextParam: IrValueParameter,
+        returnInnerType: IrType,
+    ) {
+        val memoFn = memoizeLazyValueSymbol ?: return
+        val lazyCls = lazyValueClassSymbol ?: return
+        val arrayOfFn = arrayOfSymbol ?: return
+        val body = declaration.body as? IrBlockBody ?: return
+        val lazyAnyType = lazyCls.typeWith(pluginContext.irBuiltIns.anyNType)
+        val argsArrayType = pluginContext.irBuiltIns.arrayClass.typeWith(lazyAnyType)
+        val fnId = declaration.fqNameWhenAvailable?.asString() ?: declaration.name.asString()
+
+        val paramExprs = info.originalParamTypes.keys.sorted().map { idx ->
+            val p = declaration.parameters[idx]
+            IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, lazyAnyType, p.symbol)
+        }
+
+        body.transformChildren(
+            object : IrElementTransformerVoid() {
+                override fun visitReturn(expression: IrReturn): IrExpression {
+                    val visited = super.visitReturn(expression) as IrReturn
+                    if (visited.returnTargetSymbol != declaration.symbol) return visited
+                    val argsArray = IrCallImpl(
+                        UNDEFINED_OFFSET,
+                        UNDEFINED_OFFSET,
+                        argsArrayType,
+                        arrayOfFn,
+                        typeArgumentsCount = 1,
+                    ).apply {
+                        typeArguments[0] = lazyAnyType
+                        arguments[0] = IrVarargImpl(
+                            UNDEFINED_OFFSET,
+                            UNDEFINED_OFFSET,
+                            argsArrayType,
+                            lazyAnyType,
+                            paramExprs,
+                        )
+                    }
+                    val memoCall = IrCallImpl(
+                        visited.startOffset,
+                        visited.endOffset,
+                        lazyCls.typeWith(returnInnerType),
+                        memoFn,
+                        typeArgumentsCount = 1,
+                    ).apply {
+                        typeArguments[0] = returnInnerType
+                        arguments[0] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
+                        arguments[1] = buildNodeKeyExpr(declaration)
+                        arguments[2] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, fnId)
+                        arguments[3] = argsArray
+                        arguments[4] = visited.value
+                    }
+                    return IrReturnImpl(
+                        visited.startOffset,
+                        visited.endOffset,
+                        visited.type,
+                        visited.returnTargetSymbol,
+                        memoCall,
+                    )
+                }
+            },
+            null,
         )
     }
 
@@ -412,7 +535,7 @@ internal class CascadePureDagLowering(
         }
 
         // 3. Call to another pure `@Cascade` function -> lift each argument and return its LazyValue<T>
-        if (expr is IrCall && expr.symbol in pureFns) {
+        if (expr is IrCall && resolveOrPatchPureFn(expr.symbol) != null) {
             return lowerPureCascadeCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
         }
 
@@ -1469,14 +1592,14 @@ internal class CascadePureDagLowering(
             }
 
             override fun visitCall(expression: IrCall) {
-                if (expression.symbol in pureFns || expression.symbol.owner.fqNameWhenAvailable == cascadeLeafFqName) {
+                if (resolveOrPatchPureFn(expression.symbol) != null || expression.symbol.owner.fqNameWhenAvailable == cascadeLeafFqName) {
                     found = true
                     return
                 }
                 super.visitCall(expression)
             }
         })
-        if (element is IrCall && (element.symbol in pureFns || element.symbol.owner.fqNameWhenAvailable == cascadeLeafFqName)) {
+        if (element is IrCall && (resolveOrPatchPureFn(element.symbol) != null || element.symbol.owner.fqNameWhenAvailable == cascadeLeafFqName)) {
             found = true
         }
         return found
@@ -1518,7 +1641,7 @@ internal class CascadePureDagLowering(
                 }
 
                 override fun visitCall(expression: IrCall): IrExpression {
-                    if (expression.symbol in pureFns) {
+                    if (resolveOrPatchPureFn(expression.symbol) != null) {
                         val innerType = unwrapLazyType(pureFns.getValue(expression.symbol).originalReturnType)
                         val liftedCall = lowerPureCascadeCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nested")
                         return buildLazyAwaitCall(liftedCall, innerType)
@@ -1555,7 +1678,7 @@ internal class CascadePureDagLowering(
             }
             return expr
         }
-        if (expr is IrCall && expr.symbol in pureFns) {
+        if (expr is IrCall && resolveOrPatchPureFn(expr.symbol) != null) {
             val innerType = unwrapLazyType(pureFns.getValue(expr.symbol).originalReturnType)
             val liftedCall = lowerPureCascadeCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineCall")
             return buildLazyAwaitCall(liftedCall, innerType)
@@ -1584,7 +1707,7 @@ internal class CascadePureDagLowering(
                 }
 
                 override fun visitCall(expression: IrCall): IrExpression {
-                    if (expression.symbol in pureFns) {
+                    if (resolveOrPatchPureFn(expression.symbol) != null) {
                         val innerType = unwrapLazyType(pureFns.getValue(expression.symbol).originalReturnType)
                         val liftedCall = lowerPureCascadeCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineCall")
                         return buildLazyAwaitCall(liftedCall, innerType)

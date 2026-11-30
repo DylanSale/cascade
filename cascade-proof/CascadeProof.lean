@@ -743,4 +743,51 @@ theorem verifyLowering_sound {obl : LoweringObligation}
 macro "cascade_verify" : tactic =>
   `(tactic| exact CascadeProof.verifyLowering_sound (by decide))
 
+
+/-! ## Pure Non-Suspending DAG: LazyProduct Projection & Pure `@Memoize` Soundness -/
+
+/-- State of an `n`-field `LazyProduct` tracking whether each field `i < n` has been evaluated. -/
+structure LazyProductState (n : Nat) where
+  evaluated : Fin n → Bool
+
+/-- Initial `LazyProduct` state right after construction: zero fields evaluated. -/
+def LazyProductState.initial (n : Nat) : LazyProductState n :=
+  { evaluated := fun _ => false }
+
+/-- Projecting and awaiting field `i` of a `LazyProduct` marks only field `i` as evaluated. -/
+def LazyProductState.projectAndAwait {n : Nat} (s : LazyProductState n) (i : Fin n) : LazyProductState n :=
+  { evaluated := fun j => if j = i then true else s.evaluated j }
+
+/-- **Per-Field Lazy Struct Pruning Theorem**:
+Projecting field `i` of a freshly constructed `LazyProduct` (such as `Pair`, `Triple`, or
+a `data class`) evaluates field `i` and leaves every unread sibling field `j ≠ i` unevaluated. -/
+theorem lazy_product_projection_prunes_siblings {n : Nat} (i j : Fin n) (hne : j ≠ i) :
+    ((LazyProductState.initial n).projectAndAwait i).evaluated j = false := by
+  simp [LazyProductState.initial, LazyProductState.projectAndAwait, hne]
+
+/-- Projecting field `i` does evaluate field `i`. -/
+theorem lazy_product_projection_evaluates_target {n : Nat} (i : Fin n) :
+    ((LazyProductState.initial n).projectAndAwait i).evaluated i = true := by
+  simp [LazyProductState.initial, LazyProductState.projectAndAwait]
+
+/-- Abstract per-request memoization cache tracking cached keys and total underlying evaluations. -/
+structure PureMemoState where
+  cachedKeys : List Nat
+  evalCount : Nat
+
+/-- Invoking a `@Memoize` pure `@Cascade` node with resolved argument key `k`. -/
+def PureMemoState.call (s : PureMemoState) (k : Nat) : PureMemoState :=
+  if k ∈ s.cachedKeys then s
+  else { cachedKeys := k :: s.cachedKeys, evalCount := s.evalCount + 1 }
+
+/-- **Pure `@Memoize` Deduplication Theorem**:
+Calling a memoized pure `@Cascade` function twice with the same resolved argument key `k`
+evaluates the underlying body at most once. -/
+theorem pure_dag_memo_deduplicates (s : PureMemoState) (k : Nat) :
+    ((s.call k).call k).evalCount = (s.call k).evalCount := by
+  unfold PureMemoState.call
+  split
+  · simp
+  · simp
+
 end CascadeProof

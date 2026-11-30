@@ -15,7 +15,7 @@ Prioritized engineering roadmap derived from the gap analysis comparing Cascade 
 
 - [ ] **Request Cache Record & Offline Replay** *(Inspired by Haskell Haxl)*
   - Add an opt-in `CascadeRecorder` / `CascadeReplayScope` that captures `@Memoize` and `@BatchGroup` results into a deterministic JSON snapshot for offline unit tests and incident reproduction.
-- [ ] **Multi-Output Dead-Branch Pruning & Speculative Parallel Booleans** *(Inspired by Google QFlow & Haskell Haxl)*
+- [x] **Multi-Output Dead-Branch Pruning** *(via `LazyProduct` / `projectLazyField` for `Pair`, `Triple`, and `data class`)* + [ ] **Speculative Parallel Booleans (`cascadeAnd`/`cascadeOr`)** *(Inspired by Google QFlow & Haskell Haxl)*
   - Support `@CascadeOutputs` data classes whose fields lower to lazy `LazyValue` properties so unread outputs (e.g., `debugTrace`) prune entire unused subgraphs.
   - Add speculative cancelling `cascadeAnd` / `cascadeOr` boolean combinators (matching Haxl's `pAnd` / `pOr`).
 

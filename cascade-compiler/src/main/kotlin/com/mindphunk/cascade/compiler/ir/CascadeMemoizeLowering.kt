@@ -110,7 +110,7 @@ internal class CascadeMemoizeLowering(
     }
 
     override fun visitSimpleFunction(declaration: IrSimpleFunction): IrStatement {
-        if (!declaration.hasAnnotation(cascadeFqName) || !declaration.hasAnnotation(memoizeFqName)) {
+        if (!declaration.isSuspend || !declaration.hasAnnotation(cascadeFqName) || !declaration.hasAnnotation(memoizeFqName)) {
             return super.visitSimpleFunction(declaration)
         }
 
