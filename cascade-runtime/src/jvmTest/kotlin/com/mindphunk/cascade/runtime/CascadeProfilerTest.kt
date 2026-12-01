@@ -171,4 +171,37 @@ class CascadeProfilerTest {
         val root = report.nodes.first { it.spanId == 0 }
         assertEquals(ProfileSpanStatus.FAILED, root.status)
     }
+
+    @Test
+    fun `toPerfettoJson packs concurrent spans into non-overlapping lanes with zero slice spill overlaps`() = runBlocking(Dispatchers.Default) {
+        val profiled = cascadeProfiledWithContext { ctx ->
+            val nodes = (1..6).map { i ->
+                ctx.lazyValue(key = i, location = "parallel-$i") {
+                    delay(20L + (i % 3) * 15L)
+                    i
+                }
+            }
+            nodes.awaitAll().sum()
+        }
+        assertEquals(21, profiled.value)
+        val json = profiled.profile.toPerfettoJson()
+        val xEventRegex = Regex("""\{"name":"[^"]*","cat":"[^"]*","ph":"X","pid":1,"tid":(\d+),"ts":(\d+),"dur":(\d+)""")
+        val byTid = mutableMapOf<Int, MutableList<Pair<Long, Long>>>()
+        for (m in xEventRegex.findAll(json)) {
+            val tid = m.groupValues[1].toInt()
+            val ts = m.groupValues[2].toLong()
+            val dur = m.groupValues[3].toLong()
+            byTid.getOrPut(tid) { mutableListOf() }.add(ts to (ts + dur))
+        }
+        assertTrue(byTid.isNotEmpty(), "Expected X events in Perfetto JSON")
+        for ((tid, intervals) in byTid) {
+            val sorted = intervals.sortedBy { it.first }
+            for (i in 1 until sorted.size) {
+                assertTrue(
+                    sorted[i - 1].second <= sorted[i].first,
+                    "Overlapping X slices on tid=$tid: ${sorted[i - 1]} overlaps ${sorted[i]}",
+                )
+            }
+        }
+    }
 }
