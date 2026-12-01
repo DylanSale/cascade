@@ -140,4 +140,44 @@ class CascadeMultiplatformTest {
         assertTrue(ex.cascadeTrace.frames.any { it.contains("brokenNode") })
         assertEquals("kmp-boom", ex.cause?.message)
     }
+
+    @Test
+    fun concurrentMemoSlotWaiterParksRoundWaitTokenSoBatchedOwnerFlushesQuiescently() = runTest {
+        var batchCalls = 0
+        var fetchCount = 0
+        val loader = BatchLoader<String, String>(groupName = "kmpMemoBatch", windowMs = 60_000L) { ids ->
+            batchCalls++
+            ids.associateWith { id ->
+                fetchCount++
+                "val-$id"
+            }
+        }
+
+        val (first, second) = cascadeWithContext { ctx ->
+            val memoKey = MemoizeKey("loadShared", listOf("k1"))
+            val a = ctx.lazyValue(key = 1, location = "memoCallerA") {
+                val slot = ctx.acquireMemoSlot(memoKey)
+                if (slot.isOwner) {
+                    ctx.completeMemoSlot(slot, loader.load("k1"))
+                } else {
+                    slot.awaitValue() as String
+                }
+            }
+            val b = ctx.lazyValue(key = 2, location = "memoCallerB") {
+                val slot = ctx.acquireMemoSlot(memoKey)
+                if (slot.isOwner) {
+                    ctx.completeMemoSlot(slot, loader.load("k1"))
+                } else {
+                    slot.awaitValue() as String
+                }
+            }
+            val results = listOf(a, b).awaitAll()
+            results[0] to results[1]
+        }
+
+        assertEquals("val-k1", first)
+        assertEquals("val-k1", second)
+        assertEquals(1, batchCalls, "Concurrent @Memoize waiter must park RoundWaitToken so batched owner flushes in 1 round")
+        assertEquals(1, fetchCount, "MemoSlot must deduplicate the underlying BatchLoader fetch")
+    }
 }

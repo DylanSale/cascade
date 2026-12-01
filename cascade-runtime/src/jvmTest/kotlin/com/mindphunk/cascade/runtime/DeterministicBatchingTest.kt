@@ -216,4 +216,37 @@ class DeterministicBatchingTest {
         assertEquals(emptyMap(), result)
         assertFalse(invoked.get())
     }
+
+    @Test
+    fun `concurrent MemoSlot waiter parks RoundWaitToken so batched owner flushes in 0ms without hitting 60s window`() = runBlocking(Dispatchers.Default) {
+        val batchCalls = AtomicInteger(0)
+        val fetchCount = AtomicInteger(0)
+        val loader = BatchLoader<String, String>(groupName = "memoQuiescentBatch", windowMs = 60_000L) { ids ->
+            batchCalls.incrementAndGet()
+            delay(15)
+            ids.associateWith { id ->
+                fetchCount.incrementAndGet()
+                "vet-$id"
+            }
+        }
+
+        val results = withTimeout(1_000L) {
+            cascadeWithContext { ctx ->
+                val memoKey = MemoizeKey("loadVet", listOf("vet-1"))
+                val w1 = ctx.lazyValue(key = 10, location = "vetHistory") {
+                    val slot = ctx.acquireMemoSlot(memoKey)
+                    if (slot.isOwner) ctx.completeMemoSlot(slot, loader.load("vet-1")) else slot.awaitValue() as String
+                }
+                val w2 = ctx.lazyValue(key = 11, location = "vetAudit") {
+                    val slot = ctx.acquireMemoSlot(memoKey)
+                    if (slot.isOwner) ctx.completeMemoSlot(slot, loader.load("vet-1")) else slot.awaitValue() as String
+                }
+                listOf(w1, w2).awaitAll()
+            }
+        }
+
+        assertEquals(listOf("vet-vet-1", "vet-vet-1"), results)
+        assertEquals(1, batchCalls.get())
+        assertEquals(1, fetchCount.get())
+    }
 }
