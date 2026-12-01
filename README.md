@@ -29,6 +29,8 @@ Modern backend services, BFFs, and data-aggregation layers spend most of their t
 - Fan-out calls (`cascadeMap`) automatically coalesce into **quiescent batch RPCs** (`BatchLoader`) and deduplicate shared lookups (`@Memoize`).
 - Streams (`WarmStream`) push `skip(n)` down in **O(1)** and keep single-consumer memory bounded to 1 item.
 
+![Cascade Before vs. After Execution Trace Comparison](docs/images/cascade-trace-comparison.png)
+
 ---
 
 ## Examples
