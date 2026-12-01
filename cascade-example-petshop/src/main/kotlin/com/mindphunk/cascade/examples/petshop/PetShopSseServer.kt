@@ -51,7 +51,13 @@ class PetShopSseServer(
             handleStream(exchange)
         }
         server.createContext("/pets/profile.json") { exchange ->
-            handleProfile(exchange)
+            handleProfileAsync(exchange)
+        }
+        server.createContext("/pets/profile-flow.json") { exchange ->
+            handleProfileFlow(exchange)
+        }
+        server.createContext("/pets/dag.html") { exchange ->
+            handleDagHtml(exchange)
         }
     }
 
@@ -91,10 +97,42 @@ class PetShopSseServer(
         }
     }
 
-    private fun handleProfile(exchange: HttpExchange) {
-        val json = lastProfile.get()?.toPerfettoJson() ?: """{"traceEvents":[]}"""
+    private fun handleProfileAsync(exchange: HttpExchange) {
+        val params = parseQueryParams(exchange.requestURI.rawQuery)
+        val verbose = params["verbose"]?.toBooleanStrictOrNull() ?: false
+        val json = lastProfile.get()?.toPerfettoJson(includeInternalNodes = verbose) ?: """{"traceEvents":[]}"""
         val bytes = json.toByteArray(StandardCharsets.UTF_8)
         exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+        exchange.sendResponseHeaders(200, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+
+    private fun handleProfileFlow(exchange: HttpExchange) {
+        val params = parseQueryParams(exchange.requestURI.rawQuery)
+        val verbose = params["verbose"]?.toBooleanStrictOrNull() ?: false
+        val json = lastProfile.get()?.toPerfettoFlowJson(includeInternalNodes = verbose) ?: """{"traceEvents":[]}"""
+        val bytes = json.toByteArray(StandardCharsets.UTF_8)
+        exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+        exchange.sendResponseHeaders(200, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+
+    private fun handleDagHtml(exchange: HttpExchange) {
+        val params = parseQueryParams(exchange.requestURI.rawQuery)
+        val verbose = params["verbose"]?.toBooleanStrictOrNull() ?: false
+        val report = lastProfile.get()
+        val html = report?.toInteractiveHtml(
+            title = "Pet Shop Cascade DAG",
+            includeInternalNodesByDefault = verbose,
+        ) ?: """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Pet Shop Cascade DAG</title></head>
+<body style="font-family:sans-serif;background:#0f1117;color:#e6ebf5;padding:32px;">
+  <h1>No Cascade DAG run captured yet</h1>
+  <p>Trigger a stream request first, then reload this page:</p>
+  <p><a style="color:#60a5fa;" href="/pets/stream?userId=dylan&currency=AUD&offset=9990&limit=5&includeVetHistory=true&includeAudit=true&includeTelemetry=true">/pets/stream?userId=dylan&amp;currency=AUD&amp;offset=9990&amp;limit=5&amp;includeVetHistory=true&amp;includeAudit=true&amp;includeTelemetry=true</a></p>
+</body></html>"""
+        val bytes = html.toByteArray(StandardCharsets.UTF_8)
+        exchange.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
         exchange.sendResponseHeaders(200, bytes.size.toLong())
         exchange.responseBody.use { it.write(bytes) }
     }
@@ -121,5 +159,7 @@ fun main() {
     server.start()
     println("Cascade Pet Shop SSE server listening on http://127.0.0.1:${server.actualPort}")
     println("Try: curl -N 'http://127.0.0.1:${server.actualPort}/pets/stream?userId=dylan&currency=AUD&offset=9990&limit=5&includeVetHistory=true&includeTelemetry=true'")
-    println("Perfetto trace: http://127.0.0.1:${server.actualPort}/pets/profile.json")
+    println("Perfetto async trace: http://127.0.0.1:${server.actualPort}/pets/profile.json")
+    println("Perfetto flow trace:  http://127.0.0.1:${server.actualPort}/pets/profile-flow.json")
+    println("Interactive DAG HTML: http://127.0.0.1:${server.actualPort}/pets/dag.html")
 }

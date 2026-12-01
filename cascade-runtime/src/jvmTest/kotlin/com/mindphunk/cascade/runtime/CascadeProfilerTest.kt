@@ -142,8 +142,13 @@ class CascadeProfilerTest {
         assertTrue(json.contains("\"Batch Rounds\""))
         assertTrue(json.contains("\"Memoize Cache\""))
         assertTrue(json.contains("\"flushReason\":\"QUIESCENT\""))
-        assertTrue(json.contains("\"ph\":\"s\""))
-        assertTrue(json.contains("\"ph\":\"f\""))
+        assertFalse(json.contains("\"ph\":\"s\""), "Async track export must not emit unbound ph='s' flow events")
+        assertFalse(json.contains("\"ph\":\"f\""), "Async track export must not emit unbound ph='f' flow events")
+
+        val flowJson = profile.toPerfettoFlowJson()
+        assertTrue(flowJson.contains("\"ph\":\"X\""))
+        assertTrue(flowJson.contains("\"ph\":\"s\""))
+        assertTrue(flowJson.contains("\"ph\":\"f\""))
         // Escaped quotes and backslashes must not break JSON
         assertTrue(json.contains("load\\\"u1\\\""))
         assertTrue(json.contains("load\\\\u2"))
@@ -197,5 +202,87 @@ class CascadeProfilerTest {
             val endUs = ends.getValue(id)
             assertTrue(endUs > startUs, "Expected endUs ($endUs) > startUs ($startUs) for async span $id")
         }
+    }
+
+    @Test
+    fun `toPerfettoFlowJson packs non-overlapping lanes and encloses every flow event strictly inside its slice`() = runBlocking(Dispatchers.Default) {
+        val loader = BatchLoader<String, String>(groupName = "flow-batch", windowMs = 60_000L) { ids ->
+            delay(15L)
+            ids.associateWith { "V-$it" }
+        }
+        val profiled = cascadeProfiledWithContext { ctx ->
+            val items = (1..5).map { i ->
+                ctx.lazyValue(key = i, location = "fetchItem$i") {
+                    loader.load("k$i")
+                }
+            }
+            val joined = ctx.lazyValue(key = 100, location = "combineItems") {
+                items.awaitAll().joinToString(",")
+            }
+            joined.await()
+        }
+
+        val flowJson = profiled.profile.toPerfettoFlowJson()
+        val xRegex = Regex("""\{"name":"[^"]*","cat":"[^"]*","ph":"X","pid":1,"tid":(\d+),"ts":(\d+),"dur":(\d+)""")
+        val slicesByTid = HashMap<Int, MutableList<Pair<Long, Long>>>()
+        for (m in xRegex.findAll(flowJson)) {
+            val tid = m.groupValues[1].toInt()
+            val ts = m.groupValues[2].toLong()
+            val dur = m.groupValues[3].toLong()
+            assertTrue(dur >= 1L)
+            slicesByTid.getOrPut(tid) { mutableListOf() }.add(ts to (ts + dur))
+        }
+        assertTrue(slicesByTid.isNotEmpty(), "Expected ph='X' slices in flow JSON")
+
+        // Verify zero overlapping slices on every virtual thread lane (zero slice_spill_overlapping_complete_event)
+        for ((tid, intervals) in slicesByTid) {
+            val sorted = intervals.sortedBy { it.first }
+            for (i in 1 until sorted.size) {
+                assertTrue(
+                    sorted[i - 1].second <= sorted[i].first,
+                    "Overlapping slices on tid=$tid: ${sorted[i - 1]} vs ${sorted[i]}",
+                )
+            }
+        }
+
+        // Verify EVERY flow event ('s' and 'f') is enclosed by an X slice on its exact tid (zero flow_no_enclosing_slice)
+        val flowRegex = Regex("""\{"name":"[^"]*","cat":"[^"]*","ph":"([sf])"(?:,"bp":"e")?,"id":(\d+),"pid":1,"tid":(\d+),"ts":(\d+)\}""")
+        val startsById = HashMap<Int, Long>()
+        var flowCount = 0
+        for (m in flowRegex.findAll(flowJson)) {
+            flowCount++
+            val ph = m.groupValues[1]
+            val id = m.groupValues[2].toInt()
+            val tid = m.groupValues[3].toInt()
+            val ts = m.groupValues[4].toLong()
+            val intervals = slicesByTid[tid]
+            assertNotNull(intervals, "Flow $ph id=$id references tid=$tid with no X slices")
+            val enclosed = intervals.any { (start, end) -> ts in start..end }
+            assertTrue(enclosed, "Flow $ph id=$id at ts=$ts on tid=$tid has no enclosing slice in $intervals")
+            if (ph == "s") {
+                startsById[id] = ts
+            } else {
+                val startTs = startsById[id]
+                assertNotNull(startTs, "Flow finish id=$id missing start")
+                assertTrue(ts >= startTs, "Flow finish ts=$ts < start ts=$startTs for id=$id")
+            }
+        }
+        assertTrue(flowCount >= 10, "Expected dependency and batch flow events, got $flowCount")
+    }
+
+    @Test
+    fun `toInteractiveHtml embeds profile data and interactive DAG controls`() = runBlocking(Dispatchers.Default) {
+        val profiled = cascadeProfiledWithContext { ctx ->
+            val a = ctx.lazyValue(key = 1, location = "loadUser") { "u1" }
+            val b = ctx.lazyValue(key = 2, location = "buildCard") { a.await() + "-card" }
+            b.await()
+        }
+        val html = profiled.profile.toInteractiveHtml(title = "Test DAG")
+        assertTrue(html.startsWith("<!DOCTYPE html>"))
+        assertTrue(html.contains("<title>Test DAG</title>"))
+        assertTrue(html.contains("loadUser"))
+        assertTrue(html.contains("buildCard"))
+        assertTrue(html.contains("id=\"dag-svg\""))
+        assertTrue(html.contains("toggle-internal"))
     }
 }

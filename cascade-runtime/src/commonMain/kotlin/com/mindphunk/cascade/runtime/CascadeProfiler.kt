@@ -104,11 +104,16 @@ public data class CascadeProfileReport(
     public val totalBatchRounds: Int,
 ) {
     /**
-     * Exports this profile as Chrome Trace Event JSON directly loadable in Perfetto (`ui.perfetto.dev`)
-     * or `chrome://tracing`, including dedicated tracks for DAG nodes, the critical path, batch rounds,
-     * memoization events, and clickable dependency flow arrows.
+     * Exports this profile as Chrome Trace Event JSON using nestable async tracks (`ph: "b"` / `"e"`)
+     * directly loadable in Perfetto (`ui.perfetto.dev`) with zero overlapping-slice warnings and zero
+     * unbound flow errors.
+     *
+     * By default ([includeInternalNodes] = `false`), synthetic compiler wrappers (`memo:*`, `#fieldN`,
+     * `<get-*>`, `<destruct>`, `#branch`, `<anonymous>#return`) are omitted and their edges are
+     * transitively contracted so the trace focuses on real functions, leaves, and batch rounds.
+     * Pass `includeInternalNodes = true` to include every low-level DAG node.
      */
-    public fun toPerfettoJson(): String {
+    public fun toPerfettoJson(includeInternalNodes: Boolean = false): String {
         val sb = StringBuilder(1024)
         sb.append("{\"displayTimeUnit\":\"ms\",\"traceEvents\":[")
         var first = true
@@ -119,34 +124,37 @@ public data class CascadeProfileReport(
             sb.append(json)
         }
 
-        // Process & thread metadata
         appendEvent("""{"name":"process_name","ph":"M","pid":1,"tid":0,"args":{"name":"Cascade Graph"}}""")
-        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":1,"args":{"name":"Cascade DAG Nodes"}}""")
-        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":2,"args":{"name":"Critical Path"}}""")
-        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":3,"args":{"name":"Batch Rounds"}}""")
         appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":4,"args":{"name":"Memoize Cache"}}""")
 
-        val nodeById = nodes.associateBy { it.spanId }
+        val (selectedNodes, depsById) = selectNodesAndContractEdges(includeInternalNodes)
 
-        // Emit DAG nodes as nestable async events (ph="b"/"e") under a single collapsible
-        // "Cascade DAG Nodes" track (and "Critical Path" mirror track), eliminating
-        // Perfetto's slice_spill_overlapping_complete_event warnings without 100+ thread lanes.
-        for (node in nodes) {
+        // Batch rounds first so the real I/O waterfall is immediately visible at the top
+        for (round in batchRounds) {
+            val startUs = round.startNanos / 1_000L
+            val endUs = startUs + maxOf(1L, round.durationNanos / 1_000L)
+            val callersJson = round.callerSpanIds.joinToString(prefix = "[", postfix = "]")
+            val name = escapeJsonString("Batch[${round.groupName}] (${round.keyCount} keys)")
+            val groupEsc = escapeJsonString(round.groupName)
+            val batchId = "batch-${round.roundId}"
+            appendEvent(
+                """{"name":"$name","cat":"Batch Rounds","ph":"b","id":"$batchId","pid":1,"ts":$startUs,"args":{"roundId":${round.roundId},"groupName":"$groupEsc","keyCount":${round.keyCount},"flushReason":"${round.flushReason.name}","status":"${round.status.name}","callerSpanIds":$callersJson}}""",
+            )
+            appendEvent(
+                """{"name":"$name","cat":"Batch Rounds","ph":"e","id":"$batchId","pid":1,"ts":$endUs}""",
+            )
+        }
+
+        // DAG nodes as nestable async events (ph="b"/"e") under collapsible tracks.
+        // Flow events (ph="s"/"f") are intentionally omitted in async mode because Chrome Trace Event
+        // flow events only bind to synchronous thread-track slices; use toPerfettoFlowJson() for
+        // clickable dependency flow arrows.
+        for (node in selectedNodes) {
             val startUs = node.startNanos / 1_000L
             val endUs = startUs + maxOf(1L, node.durationNanos / 1_000L)
-            val depsJson = node.dependencySpanIds.joinToString(prefix = "[", postfix = "]")
-            val argsJson = buildString {
-                append("{")
-                append("\"spanId\":").append(node.spanId)
-                append(",\"status\":\"").append(node.status.name).append('"')
-                append(",\"criticalPath\":").append(node.criticalPath)
-                append(",\"slackUs\":").append(node.slackNanos / 1_000L)
-                append(",\"dragUs\":").append(node.dragNanos / 1_000L)
-                append(",\"batchRounds\":").append(node.batchRounds)
-                append(",\"dependencies\":").append(depsJson)
-                append("}")
-            }
-            val escapedName = escapeJson(node.location)
+            val depsJson = depsById[node.spanId].orEmpty().joinToString(prefix = "[", postfix = "]")
+            val argsJson = buildNodeArgsJson(node, depsJson)
+            val escapedName = escapeJsonString(node.location)
             val asyncId = "node-${node.spanId}"
             appendEvent(
                 """{"name":"$escapedName","cat":"Cascade DAG Nodes","ph":"b","id":"$asyncId","pid":1,"ts":$startUs,"args":$argsJson}""",
@@ -165,53 +173,228 @@ public data class CascadeProfileReport(
             }
         }
 
-        // Flow arrows connecting dependency -> consumer
+        appendMemoInstantEvents(::appendEvent)
+
+        sb.append("]}")
+        return sb.toString()
+    }
+
+    /**
+     * Exports this profile as Chrome Trace Event JSON using non-overlapping virtual thread lanes
+     * (`ph: "X"`) so Perfetto renders real clickable dependency flow arrows (`ph: "s"` / `"f"`)
+     * between DAG nodes and batch rounds with zero `slice_spill_overlapping_complete_event` warnings
+     * and zero `flow_no_enclosing_slice` errors.
+     */
+    public fun toPerfettoFlowJson(includeInternalNodes: Boolean = false): String {
+        val sb = StringBuilder(2048)
+        sb.append("{\"displayTimeUnit\":\"ms\",\"traceEvents\":[")
+        var first = true
+
+        fun appendEvent(json: String) {
+            if (!first) sb.append(',')
+            first = false
+            sb.append(json)
+        }
+
+        appendEvent("""{"name":"process_name","ph":"M","pid":1,"tid":0,"args":{"name":"Cascade Graph (Flow Lanes)"}}""")
+
+        val (selectedNodes, depsById) = selectNodesAndContractEdges(includeInternalNodes)
+
+        // 1. Pack Batch Rounds into non-overlapping lanes (tid = 10 + lane)
+        val batchLaneEnds = ArrayList<Long>()
+        val batchPlacement = HashMap<Int, Triple<Int, Long, Long>>(batchRounds.size)
+        val sortedBatches = batchRounds.sortedWith(compareBy<ProfileBatchRound> { it.startNanos }.thenBy { it.roundId })
+        for (round in sortedBatches) {
+            val startUs = round.startNanos / 1_000L
+            val durUs = maxOf(1L, round.durationNanos / 1_000L)
+            val endUs = startUs + durUs
+            val lane = assignNonOverlappingLane(batchLaneEnds, startUs, endUs)
+            batchPlacement[round.roundId] = Triple(10 + lane, startUs, endUs)
+        }
+        for (lane in batchLaneEnds.indices) {
+            val tid = 10 + lane
+            appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":$tid,"args":{"name":"Batch Lane ${lane + 1}"}}""")
+            appendEvent("""{"name":"thread_sort_index","ph":"M","pid":1,"tid":$tid,"args":{"sort_index":${10 + lane}}}""")
+        }
+
+        // 2. Pack selected DAG nodes into non-overlapping lanes (tid = 100 + lane)
+        val nodeLaneEnds = ArrayList<Long>()
+        val nodePlacement = HashMap<Int, Triple<Int, Long, Long>>(selectedNodes.size)
+        val sortedNodes = selectedNodes.sortedWith(compareBy<ProfileNodeSpan> { it.startNanos }.thenBy { it.endNanos }.thenBy { it.spanId })
+        for (node in sortedNodes) {
+            val startUs = node.startNanos / 1_000L
+            val durUs = maxOf(1L, node.durationNanos / 1_000L)
+            val endUs = startUs + durUs
+            val lane = assignNonOverlappingLane(nodeLaneEnds, startUs, endUs)
+            nodePlacement[node.spanId] = Triple(100 + lane, startUs, endUs)
+        }
+        for (lane in nodeLaneEnds.indices) {
+            val tid = 100 + lane
+            appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":$tid,"args":{"name":"DAG Lane ${lane + 1}"}}""")
+            appendEvent("""{"name":"thread_sort_index","ph":"M","pid":1,"tid":$tid,"args":{"sort_index":${100 + lane}}}""")
+        }
+
+        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":4,"args":{"name":"Memoize Cache"}}""")
+        appendEvent("""{"name":"thread_sort_index","ph":"M","pid":1,"tid":4,"args":{"sort_index":10000}}""")
+
+        // Emit Batch Round complete slices
+        for (round in sortedBatches) {
+            val (tid, startUs, endUs) = batchPlacement.getValue(round.roundId)
+            val durUs = endUs - startUs
+            val callersJson = round.callerSpanIds.joinToString(prefix = "[", postfix = "]")
+            val name = escapeJsonString("Batch[${round.groupName}] (${round.keyCount} keys)")
+            val groupEsc = escapeJsonString(round.groupName)
+            appendEvent(
+                """{"name":"$name","cat":"Batch Rounds","ph":"X","pid":1,"tid":$tid,"ts":$startUs,"dur":$durUs,"args":{"roundId":${round.roundId},"groupName":"$groupEsc","keyCount":${round.keyCount},"flushReason":"${round.flushReason.name}","status":"${round.status.name}","callerSpanIds":$callersJson}}""",
+            )
+        }
+
+        // Emit DAG node complete slices
+        val selectedById = selectedNodes.associateBy { it.spanId }
+        for (node in sortedNodes) {
+            val (tid, startUs, endUs) = nodePlacement.getValue(node.spanId)
+            val durUs = endUs - startUs
+            val depsJson = depsById[node.spanId].orEmpty().joinToString(prefix = "[", postfix = "]")
+            val argsJson = buildNodeArgsJson(node, depsJson)
+            val escapedName = escapeJsonString(node.location)
+            val cat = if (node.criticalPath) "Critical Path" else "Cascade DAG Nodes"
+            appendEvent(
+                """{"name":"$escapedName","cat":"$cat","ph":"X","pid":1,"tid":$tid,"ts":$startUs,"dur":$durUs,"args":$argsJson}""",
+            )
+        }
+
+        // Emit interior-bound dependency flow arrows (dep -> consumer)
         var flowId = 1
-        for (consumer in nodes) {
-            for (depId in consumer.dependencySpanIds) {
-                val dep = nodeById[depId] ?: continue
-                val startUs = dep.endNanos / 1_000L
-                val endUs = maxOf(startUs, consumer.startNanos / 1_000L)
-                val edgeName = escapeJson("${dep.location} -> ${consumer.location}")
+        for (consumer in sortedNodes) {
+            val (consumerTid, consumerStartUs, consumerEndUs) = nodePlacement[consumer.spanId] ?: continue
+            val consumerMaxInterior = maxOf(consumerStartUs, consumerEndUs - 1L)
+            for (depId in depsById[consumer.spanId].orEmpty()) {
+                val dep = selectedById[depId] ?: continue
+                val (depTid, depStartUs, depEndUs) = nodePlacement[depId] ?: continue
+                val startTs = maxOf(depStartUs, depEndUs - 1L)
+                if (startTs > consumerEndUs) continue
+                val endTs = minOf(maxOf(startTs, consumerStartUs), consumerMaxInterior)
+                if (endTs < startTs) continue
+                val edgeName = escapeJsonString("${dep.location} -> ${consumer.location}")
                 appendEvent(
-                    """{"name":"$edgeName","cat":"cascade.dep","ph":"s","id":$flowId,"pid":1,"tid":1,"ts":$startUs}""",
+                    """{"name":"$edgeName","cat":"cascade.dep","ph":"s","id":$flowId,"pid":1,"tid":$depTid,"ts":$startTs}""",
                 )
                 appendEvent(
-                    """{"name":"$edgeName","cat":"cascade.dep","ph":"f","bp":"e","id":$flowId,"pid":1,"tid":1,"ts":$endUs}""",
+                    """{"name":"$edgeName","cat":"cascade.dep","ph":"f","bp":"e","id":$flowId,"pid":1,"tid":$consumerTid,"ts":$endTs}""",
                 )
                 flowId++
             }
         }
 
-        // Batch rounds as nestable async events under a single collapsible "Batch Rounds" track
-        for (round in batchRounds) {
-            val startUs = round.startNanos / 1_000L
-            val endUs = startUs + maxOf(1L, round.durationNanos / 1_000L)
-            val callersJson = round.callerSpanIds.joinToString(prefix = "[", postfix = "]")
-            val name = escapeJson("Batch[${round.groupName}] (${round.keyCount} keys)")
-            val groupEsc = escapeJson(round.groupName)
-            val batchId = "batch-${round.roundId}"
-            appendEvent(
-                """{"name":"$name","cat":"Batch Rounds","ph":"b","id":"$batchId","pid":1,"ts":$startUs,"args":{"roundId":${round.roundId},"groupName":"$groupEsc","keyCount":${round.keyCount},"flushReason":"${round.flushReason.name}","status":"${round.status.name}","callerSpanIds":$callersJson}}""",
-            )
-            appendEvent(
-                """{"name":"$name","cat":"Batch Rounds","ph":"e","id":"$batchId","pid":1,"ts":$endUs}""",
-            )
+        // Emit interior-bound batch -> caller flow arrows
+        for (round in sortedBatches) {
+            val (batchTid, batchStartUs, batchEndUs) = batchPlacement[round.roundId] ?: continue
+            val startTs = maxOf(batchStartUs, batchEndUs - 1L)
+            for (callerId in round.callerSpanIds) {
+                val caller = selectedById[callerId] ?: continue
+                val (callerTid, callerStartUs, callerEndUs) = nodePlacement[callerId] ?: continue
+                val callerMaxInterior = maxOf(callerStartUs, callerEndUs - 1L)
+                if (startTs > callerEndUs) continue
+                val endTs = minOf(maxOf(startTs, callerStartUs), callerMaxInterior)
+                if (endTs < startTs) continue
+                val edgeName = escapeJsonString("Batch[${round.groupName}] -> ${caller.location}")
+                appendEvent(
+                    """{"name":"$edgeName","cat":"cascade.batch","ph":"s","id":$flowId,"pid":1,"tid":$batchTid,"ts":$startTs}""",
+                )
+                appendEvent(
+                    """{"name":"$edgeName","cat":"cascade.batch","ph":"f","bp":"e","id":$flowId,"pid":1,"tid":$callerTid,"ts":$endTs}""",
+                )
+                flowId++
+            }
         }
 
-        // Memoize cache instant events
+        appendMemoInstantEvents(::appendEvent)
+
+        sb.append("]}")
+        return sb.toString()
+    }
+
+    /**
+     * Renders a self-contained, offline interactive HTML/SVG DAG viewer for this profile run,
+     * supporting pan/zoom, critical-path & batch-round highlighting, click-to-inspect node details,
+     * and toggling compiler-internal nodes with live transitive edge contraction.
+     */
+    public fun toInteractiveHtml(
+        title: String = "Cascade DAG Profile",
+        includeInternalNodesByDefault: Boolean = false,
+    ): String = renderInteractiveDagHtml(
+        report = this,
+        title = title,
+        includeInternalNodesByDefault = includeInternalNodesByDefault,
+    )
+
+    private fun selectNodesAndContractEdges(
+        includeInternalNodes: Boolean,
+    ): Pair<List<ProfileNodeSpan>, Map<Int, List<Int>>> {
+        if (includeInternalNodes) {
+            return nodes to nodes.associate { it.spanId to it.dependencySpanIds }
+        }
+        val allById = nodes.associateBy { it.spanId }
+        val visible = nodes.filter { !isInternalCompilerNode(it.location) }
+        val visibleIds = visible.map { it.spanId }.toSet()
+        val memo = HashMap<Int, List<Int>>(nodes.size)
+
+        fun resolve(id: Int, visiting: MutableSet<Int>): List<Int> {
+            memo[id]?.let { return it }
+            if (!visiting.add(id)) return emptyList()
+            val node = allById[id] ?: return emptyList()
+            val out = LinkedHashSet<Int>()
+            for (depId in node.dependencySpanIds) {
+                if (depId in visibleIds) {
+                    out.add(depId)
+                } else {
+                    out.addAll(resolve(depId, visiting))
+                }
+            }
+            visiting.remove(id)
+            return out.toList().also { memo[id] = it }
+        }
+
+        val contracted = HashMap<Int, List<Int>>(visible.size)
+        for (node in visible) {
+            contracted[node.spanId] = resolve(node.spanId, HashSet()).filter { it != node.spanId }
+        }
+        return visible to contracted
+    }
+
+    private fun assignNonOverlappingLane(laneEnds: MutableList<Long>, startUs: Long, endUs: Long): Int {
+        for (i in laneEnds.indices) {
+            if (laneEnds[i] <= startUs) {
+                laneEnds[i] = endUs
+                return i
+            }
+        }
+        laneEnds.add(endUs)
+        return laneEnds.lastIndex
+    }
+
+    private fun buildNodeArgsJson(node: ProfileNodeSpan, depsJson: String): String = buildString {
+        append("{")
+        append("\"spanId\":").append(node.spanId)
+        append(",\"status\":\"").append(node.status.name).append('"')
+        append(",\"criticalPath\":").append(node.criticalPath)
+        append(",\"slackUs\":").append(node.slackNanos / 1_000L)
+        append(",\"dragUs\":").append(node.dragNanos / 1_000L)
+        append(",\"batchRounds\":").append(node.batchRounds)
+        append(",\"dependencies\":").append(depsJson)
+        append("}")
+    }
+
+    private fun appendMemoInstantEvents(appendEvent: (String) -> Unit) {
         for (memo in memoEvents) {
             val tsUs = memo.timestampNanos / 1_000L
             val label = if (memo.hit) "HIT" else "MISS"
-            val name = escapeJson("Memo $label: ${memo.functionId}")
-            val fnEsc = escapeJson(memo.functionId)
+            val name = escapeJsonString("Memo $label: ${memo.functionId}")
+            val fnEsc = escapeJsonString(memo.functionId)
             appendEvent(
                 """{"name":"$name","cat":"cascade.memo","ph":"i","s":"t","pid":1,"tid":4,"ts":$tsUs,"args":{"functionId":"$fnEsc","hit":${memo.hit}}}""",
             )
         }
-
-        sb.append("]}")
-        return sb.toString()
     }
 
     /**
@@ -236,7 +419,18 @@ public data class CascadeProfileReport(
     }
 }
 
-private fun escapeJson(value: String): String {
+internal fun isInternalCompilerNode(location: String): Boolean = location.startsWith("memo:") ||
+    location.contains("#field") ||
+    location.contains("#branch") ||
+    location.contains(".<get-") ||
+    location.startsWith("<get-") ||
+    location.contains(".<destruct>") ||
+    location.endsWith(".component1") ||
+    location.endsWith(".component2") ||
+    location.endsWith(".component3") ||
+    location.startsWith("<anonymous>#return")
+
+internal fun escapeJsonString(value: String): String {
     val sb = StringBuilder(value.length)
     for (ch in value) {
         when (ch) {

@@ -218,4 +218,36 @@ class PetShopExampleTest {
         assertEquals(0, backends.vetBatchRpcCount.get(), "vetLoader batch must never fire when both flags are false")
         assertEquals(0, backends.vetFetchCount.get(), "loadVetRecord must never be called when both flags are false")
     }
+
+    @Test
+    fun `PetShopSseServer serves async Perfetto JSON, lane-packed flow JSON, and interactive HTML DAG`() {
+        val backends = PetShopBackends(catalogSize = 100, simulatedRpcDelayMs = 5L)
+        val service = PetShopDagService(backends)
+        PetShopSseServer(service, port = 0).use { server ->
+            server.start()
+            val base = "http://127.0.0.1:${server.actualPort}"
+
+            val streamBody = java.net.URI("$base/pets/stream?userId=dylan&currency=AUD&offset=10&limit=3&includeVetHistory=true&includeAudit=true")
+                .toURL().readText()
+            assertTrue(streamBody.contains("event: pet"))
+            assertTrue(streamBody.contains("event: audit"))
+
+            val asyncJson = java.net.URI("$base/pets/profile.json").toURL().readText()
+            assertTrue(asyncJson.contains("\"Batch Rounds\""))
+            assertTrue(asyncJson.contains("\"ph\":\"b\""))
+            assertTrue(!asyncJson.contains("\"ph\":\"s\""), "Async profile must not emit unbound flow events")
+
+            val flowJson = java.net.URI("$base/pets/profile-flow.json").toURL().readText()
+            assertTrue(flowJson.contains("\"ph\":\"X\""))
+            assertTrue(flowJson.contains("\"ph\":\"s\""))
+            assertTrue(flowJson.contains("\"ph\":\"f\""))
+            assertTrue(flowJson.contains("Batch Lane 1"))
+
+            val dagHtml = java.net.URI("$base/pets/dag.html").toURL().readText()
+            assertTrue(dagHtml.startsWith("<!DOCTYPE html>"))
+            assertTrue(dagHtml.contains("Pet Shop Cascade DAG"))
+            assertTrue(dagHtml.contains("loadVetRecord"))
+            assertTrue(dagHtml.contains("id=\"dag-svg\""))
+        }
+    }
 }
