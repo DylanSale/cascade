@@ -1,5 +1,8 @@
 # Cascade
 
+> [!WARNING]
+> **Experimental & AI-Generated:** Cascade is an experimental project and was largely AI-generated. APIs, compiler behavior, and formal proofs are under active iteration and are **not** recommended for production use without thorough independent review and testing.
+
 **Write sequential, idiomatic Kotlin. Get a lazy, maximally parallel, auto-batched DAG.**
 
 Cascade (`com.mindphunk.cascade`) is a standalone Kotlin Multiplatform K2 compiler plugin, coroutine runtime, Gradle plugin, and Lean 4 formal verification library. It transforms ordinary **non-suspending** `@Cascade` functions into a pull-based, lazily evaluated, proactively parallel Applicative Directed Acyclic Graph (DAG).
