@@ -358,11 +358,12 @@ internal class CascadeProfileCollector {
         val depsById = HashMap<Int, List<Int>>(workNodes.size)
         val dependentsById = HashMap<Int, MutableList<Int>>(workNodes.size)
 
+        val recordById = workNodes.associateBy { it.spanId }
         for (rec in workNodes) {
-            durationById[rec.spanId] = maxOf(0L, rec.endNanos - rec.startNanos)
             val validDeps = rec.dependencies.snapshot().filter { it in workIds }.sorted()
             depsById[rec.spanId] = validDeps
             dependentsById.getOrPut(rec.spanId) { mutableListOf() }
+            durationById[rec.spanId] = computeSelfDurationNanos(rec, validDeps, recordById)
         }
         for ((consumerId, deps) in depsById) {
             for (depId in deps) {
@@ -494,6 +495,41 @@ internal class CascadeProfileCollector {
             }
         }
         return order
+    }
+
+    private fun computeSelfDurationNanos(
+        rec: MutableNodeRecord,
+        deps: List<Int>,
+        recordById: Map<Int, MutableNodeRecord>,
+    ): Long {
+        val inclusive = maxOf(0L, rec.endNanos - rec.startNanos)
+        if (inclusive == 0L || deps.isEmpty()) return inclusive
+        val clipped = ArrayList<Pair<Long, Long>>(deps.size)
+        for (depId in deps) {
+            val dep = recordById[depId] ?: continue
+            val s = maxOf(rec.startNanos, dep.startNanos)
+            val e = minOf(rec.endNanos, dep.endNanos)
+            if (e > s) {
+                clipped.add(s to e)
+            }
+        }
+        if (clipped.isEmpty()) return inclusive
+        clipped.sortBy { it.first }
+        var waitedNanos = 0L
+        var curStart = clipped[0].first
+        var curEnd = clipped[0].second
+        for (i in 1 until clipped.size) {
+            val (s, e) = clipped[i]
+            if (s <= curEnd) {
+                if (e > curEnd) curEnd = e
+            } else {
+                waitedNanos += curEnd - curStart
+                curStart = s
+                curEnd = e
+            }
+        }
+        waitedNanos += curEnd - curStart
+        return maxOf(0L, inclusive - waitedNanos)
     }
 
     private fun computeMakespanWithZeroedNode(

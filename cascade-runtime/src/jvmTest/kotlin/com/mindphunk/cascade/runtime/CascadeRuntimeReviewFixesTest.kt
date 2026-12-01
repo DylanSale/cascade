@@ -443,4 +443,52 @@ class CascadeRuntimeReviewFixesTest {
         assertEquals(listOf(7, 8), page2)
         assertEquals(2, fetched.get(), "Chained skip(5).take(6).skip(2).take(2) must fuse to exact range [7, 9)")
     }
+
+    @Test
+    fun `projectLazyField on PureLazyValue returns PureLazyValue directly without creating a profiler span`() = runBlocking(Dispatchers.Default) {
+        val profiled = cascadeProfiledWithContext { ctx ->
+            val purePair = pureLazyValue("hello" to 99)
+            val projected = projectLazyField(
+                source = purePair,
+                fieldIndex = 1,
+                context = ctx,
+                key = 555,
+                location = "pure-proj",
+                fallbackExtract = { it.second },
+            )
+            assertTrue(projected is PureLazyValue<Int>, "Expected PureLazyValue fast-path, got ${projected::class.simpleName}")
+            projected.await()
+        }
+        assertEquals(99, profiled.value)
+        assertTrue(
+            profiled.profile.nodes.none { it.location == "pure-proj" },
+            "PureLazyValue projection must not allocate a GraphContext.node profiler span",
+        )
+    }
+
+    @Test
+    fun `CascadeProfiler CPM drag uses self-time so wrapper nodes do not inflate drag over leaf bottlenecks`() = runBlocking(Dispatchers.Default) {
+        val profiled = cascadeProfiledWithContext { ctx ->
+            val slowLeaf = ctx.lazyValue(key = 601, location = "slowLeaf") {
+                delay(60)
+                42
+            }
+            val thinWrapper = ctx.node(
+                key = 602,
+                location = "thinWrapper",
+                prefetch = { listOf(slowLeaf) },
+                compute = { slowLeaf.await() + 1 },
+            )
+            thinWrapper.await()
+        }
+        assertEquals(43, profiled.value)
+        val leafSpan = profiled.profile.nodes.first { it.location == "slowLeaf" }
+        val wrapperSpan = profiled.profile.nodes.first { it.location == "thinWrapper" }
+        assertTrue(leafSpan.criticalPath, "slowLeaf should be on the critical path")
+        assertTrue(leafSpan.dragNanos >= 40_000_000L, "slowLeaf should carry the ~60ms drag, got ${leafSpan.dragNanos / 1_000_000}ms")
+        assertTrue(
+            wrapperSpan.dragNanos < leafSpan.dragNanos / 2,
+            "thinWrapper drag (${wrapperSpan.dragNanos / 1_000_000}ms) must reflect self-time, not slowLeaf's ${leafSpan.dragNanos / 1_000_000}ms",
+        )
+    }
 }

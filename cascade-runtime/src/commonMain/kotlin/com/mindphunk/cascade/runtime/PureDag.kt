@@ -31,7 +31,7 @@ import kotlin.coroutines.EmptyCoroutineContext
  */
 @InternalCascadeApi
 public class PureLazyValue<out T>(
-    private val value: T,
+    internal val value: T,
 ) : LazyValue<T> {
     @InternalCascadeApi
     override fun prefetch(context: GraphContext): Deferred<T> = CompletableDeferred(value)
@@ -128,6 +128,9 @@ public fun <S, F> projectLazyField(
 ): LazyValue<F> {
     if (source is LazyProduct<*>) {
         return source.field(fieldIndex)
+    }
+    if (source is PureLazyValue<S>) {
+        return pureLazyValue(fallbackExtract(source.value))
     }
     return context.node(
         key = key,
