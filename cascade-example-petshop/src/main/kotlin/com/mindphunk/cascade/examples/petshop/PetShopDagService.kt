@@ -77,11 +77,9 @@ class PetShopDagService(
         backends.vetLoader.load(vetRecordId)
     }
 
-    private fun openPaginatedCatalogStream(offset: Int, limit: Int): WarmStream<PetSummary> = cascadeLeaf {
-        randomAccessStream(size = backends.catalogSize) { idx ->
-            backends.fetchCatalogEntry(idx)
-        }.skip(offset).take(limit)
-    }
+    private fun openPaginatedCatalogStream(offset: Int, limit: Int): WarmStream<PetSummary> = randomAccessStream(size = backends.catalogSize) { idx ->
+        backends.fetchCatalogEntry(idx)
+    }.skip(offset).take(limit)
 
     private fun collectPets(stream: WarmStream<PetSummary>): List<PetSummary> = cascadeLeaf {
         stream.collectToList()

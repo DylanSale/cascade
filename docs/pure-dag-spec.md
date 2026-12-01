@@ -72,8 +72,8 @@ val card: HydratedPetCard = cascade {
 
 ### 3.1 FIR Rules
 - **Expression-body-only `cascadeLeaf`**: `FirCascadeSafetyChecker.CallChecker` enforces `CASCADE_LEAF_MUST_BE_EXPRESSION_BODY` — `cascadeLeaf { ... }` may only appear as the single top-level return expression of a non-suspending function (`fun f(...) = cascadeLeaf { ... }`).
-- **Explicit `@Cascade` on public leaf APIs**: `FirCascadeSafetyChecker.FunctionChecker` enforces `PUBLIC_CASCADE_LEAF_REQUIRES_ANNOTATION` for `public` / `protected` functions defined with `= cascadeLeaf { ... }`. `private` and `internal` leaf functions are implicitly treated as `@Cascade` by both `FirCascadeCallChecker` and `CascadePureDagLowering`.
-- **Entry points**: `FirCascadeCallChecker` recognizes `cascade` and `cascadeProfiled` alongside `cascade` and `cascadeWithContext`.
+- **Explicit `@Cascade` on public leaf APIs**: `FirCascadeSafetyChecker.FunctionChecker` enforces `PUBLIC_CASCADE_LEAF_REQUIRES_ANNOTATION` for `public`, `protected`, and `internal` functions defined with `= cascadeLeaf { ... }`. `private` and local leaf functions are implicitly treated as `@Cascade` by both `FirCascadeCallChecker` and `CascadePureDagLowering`.
+- **Entry points**: `FirCascadeCallChecker` recognizes `cascade` and `cascadeProfiled`.
 
 ### 3.2 IR Pass 1 — Implicit `LazyValue<T>` Signature Rewriting (`CascadePureDagLowering`)
 For every non-suspending `@Cascade` function and implicit non-public `= cascadeLeaf { ... }` function:
@@ -104,7 +104,7 @@ fun f(a: LazyValue<A>, b: LazyValue<B>, $context: GraphContext, $key: Int): Lazy
 Covered by `CascadePureDagIrTest` and `PetShopExampleTest`:
 - Parallel execution of independent leaves with zero `suspend`, `cascadeValue`, or `.await()`.
 - Auto-inferred `ClassName.funName` locations in `CascadeProfileReport` / Perfetto JSON.
-- FIR enforcement of expression-body-only `cascadeLeaf` and explicit `@Cascade` on public leaf APIs, with implicit `@Cascade` on `private`/`internal` leaves.
+- FIR enforcement of expression-body-only `cascadeLeaf` and explicit `@Cascade` on public leaf APIs, with implicit `@Cascade` on `private`/local leaves.
 - Per-field lazy pruning on `Pair` (`to`), `Triple` (destructuring), and `data class` multi-output returns (`SearchOutput`, `PetHydrationOutputs`).
 - Full interoperability with quiescent `BatchLoader` coalescing and multiplatform `commonMain` runtime (JVM, JS Node, Linux Native / iOS).
 

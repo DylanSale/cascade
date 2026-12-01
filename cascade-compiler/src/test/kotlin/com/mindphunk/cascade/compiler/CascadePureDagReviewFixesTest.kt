@@ -231,11 +231,9 @@ class CascadePureDagReviewFixesTest {
 
             class BranchIntrinsicsService {
                 private fun doubleLeaf(n: Int): Int = cascadeLeaf { n * 2 }
-                private fun loadStream(): WarmStream<Int> = cascadeLeaf {
-                    warmStream { emit ->
-                        emit(1)
-                        emit(2)
-                    }
+                private fun loadStream(): WarmStream<Int> = warmStream { emit ->
+                    emit(1)
+                    emit(2)
                 }
                 private fun collectAll(s: WarmStream<Int>): List<Int> = cascadeLeaf { s.collectToList() }
                 private fun loadTag(): String = cascadeLeaf { "tag" }
@@ -679,11 +677,10 @@ class CascadePureDagReviewFixesTest {
                         ids.associateWith { "entry-${'$'}it" }
                     }
 
-                    private fun openPage(offset: Int, limit: Int): WarmStream<String> = cascadeLeaf {
+                    private fun openPage(offset: Int, limit: Int): WarmStream<String> =
                         randomAccessStream(size = 500) { idx ->
                             loader.load(idx)
                         }.skip(offset).take(limit)
-                    }
 
                     private fun drain(s: WarmStream<String>): List<String> = cascadeLeaf {
                         s.collectToList()
