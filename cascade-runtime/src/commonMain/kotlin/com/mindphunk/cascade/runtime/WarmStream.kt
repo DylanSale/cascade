@@ -284,8 +284,9 @@ public class GatedEvictingLog<T> {
                 waiters.add(waiter)
             }
             val ctx = kotlinx.coroutines.currentCoroutineContext()
-            val coordinator = (ctx[CascadeContextElement]?.graphContext as? DefaultGraphContext)?.roundCoordinator
-            if (coordinator != null && isCurrentCoroutineTracked(ctx)) {
+            val defaultCtx = ctx[CascadeContextElement]?.graphContext as? DefaultGraphContext
+            val coordinator = defaultCtx?.roundCoordinator
+            if (coordinator != null && defaultCtx.roundDispatcher == null && isCurrentCoroutineTracked(ctx)) {
                 val token = RoundWaitToken(coordinator, isTracked = true)
                 coordinator.decrementActiveOnly()
                 coordinator.checkQuiescence()

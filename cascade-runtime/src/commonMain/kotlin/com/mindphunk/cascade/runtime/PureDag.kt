@@ -352,17 +352,30 @@ public suspend fun <T> cascadeGraphInternal(
         profiler = profiler,
     )
     val rootSpanId = profiler?.startNodeSpan("cascade.root", parentSpanId = null)
-    val taskElement = CascadeTrackedTaskElement()
+    val roundDispatcher = context.roundDispatcher
+    val taskElement: CoroutineContext = if (roundDispatcher == null) {
+        CascadeTrackedTaskElement()
+    } else {
+        EmptyCoroutineContext
+    }
     val traceElement: CoroutineContext = if (rootSpanId != null) {
         CascadeTraceElement(CascadeStackTrace(listOf("cascade.root")), currentSpanId = rootSpanId)
     } else {
         EmptyCoroutineContext
     }
+    val extraContext: CoroutineContext = CascadeContextElement(context) +
+        taskElement +
+        traceElement +
+        (roundDispatcher ?: EmptyCoroutineContext)
     var status = ProfileSpanStatus.OK
-    context.roundCoordinator.onTaskStarted()
+    if (roundDispatcher == null) {
+        context.roundCoordinator.onTaskStarted()
+    }
     try {
-        withContext(CascadeContextElement(context) + taskElement + traceElement) {
-            taskElement.trackedJob = coroutineContext[Job]
+        withContext(extraContext) {
+            if (taskElement is CascadeTrackedTaskElement) {
+                taskElement.trackedJob = coroutineContext[Job]
+            }
             val rootNode = build(context)
             context.sealBlueprints()
             rootNode.await()
@@ -374,7 +387,9 @@ public suspend fun <T> cascadeGraphInternal(
         status = ProfileSpanStatus.FAILED
         throw t
     } finally {
-        context.roundCoordinator.onTaskFinished()
+        if (roundDispatcher == null) {
+            context.roundCoordinator.onTaskFinished()
+        }
         if (profiler != null && rootSpanId != null) {
             profiler.finishNodeSpan(rootSpanId, status)
             onProfile?.invoke(profiler.buildReport())

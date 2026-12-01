@@ -18,8 +18,13 @@ package com.mindphunk.cascade.runtime
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -28,7 +33,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.coroutineContext
 
 internal class CascadeTraceElement(
@@ -79,6 +86,85 @@ internal class RoundWaitToken(
         if (isTracked && resumed.compareAndSet(false, true)) {
             coordinator.onTaskResumed()
         }
+    }
+}
+
+/**
+ * Lightweight [CoroutineDispatcher] wrapper that tracks active Cascade graph execution slices in
+ * [RoundCoordinator] across every suspension point (`delay()`, HTTP/DB/gRPC clients, `BatchLoader`,
+ * `LazyValue.await()`, `MemoSlot`, and `WarmStream`).
+ *
+ * Whenever any graph coroutine suspends, the enclosing `dispatch` runnable exits and decrements
+ * `activeTasks` in `finally`; when all graph coroutines are suspended (`activeTasks == 0`), any
+ * pending [BatchGroupScheduler] rounds flush immediately without waiting for unrelated suspended
+ * non-batch RPCs or `windowMs` timers.
+ */
+private class CascadeRoundDispatcher(
+    private val delegate: CoroutineDispatcher,
+    private val coordinator: RoundCoordinator,
+) : CoroutineDispatcher() {
+    override fun isDispatchNeeded(context: CoroutineContext): Boolean = true
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        coordinator.onTaskStarted()
+        try {
+            delegate.dispatch(
+                context,
+                Runnable {
+                    try {
+                        block.run()
+                    } finally {
+                        coordinator.onTaskFinished()
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            coordinator.onTaskFinished()
+            throw t
+        }
+    }
+}
+
+@OptIn(InternalCoroutinesApi::class)
+private class CascadeRoundDelayDispatcher(
+    private val delegate: CoroutineDispatcher,
+    private val delayDelegate: Delay,
+    private val coordinator: RoundCoordinator,
+) : CoroutineDispatcher(),
+    Delay by delayDelegate {
+    override fun isDispatchNeeded(context: CoroutineContext): Boolean = true
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        coordinator.onTaskStarted()
+        try {
+            delegate.dispatch(
+                context,
+                Runnable {
+                    try {
+                        block.run()
+                    } finally {
+                        coordinator.onTaskFinished()
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            coordinator.onTaskFinished()
+            throw t
+        }
+    }
+}
+
+@OptIn(InternalCoroutinesApi::class)
+internal fun wrapWithRoundDispatcher(
+    parentContext: CoroutineContext,
+    coordinator: RoundCoordinator,
+): CoroutineDispatcher? {
+    val parent = parentContext[ContinuationInterceptor] as? CoroutineDispatcher ?: return null
+    if (parent === Dispatchers.Unconfined) return null
+    return if (parent is Delay) {
+        CascadeRoundDelayDispatcher(parent, parent, coordinator)
+    } else {
+        CascadeRoundDispatcher(parent, coordinator)
     }
 }
 
@@ -192,8 +278,9 @@ public class MemoSlot(
     public suspend fun awaitValue(): Any? {
         if (deferred.isCompleted) return deferred.await()
         val ctx = coroutineContext
-        val coordinator = (ctx[CascadeContextElement]?.graphContext as? DefaultGraphContext)?.roundCoordinator
-        if (coordinator != null && isCurrentCoroutineTracked(ctx)) {
+        val defaultCtx = ctx[CascadeContextElement]?.graphContext as? DefaultGraphContext
+        val coordinator = defaultCtx?.roundCoordinator
+        if (coordinator != null && defaultCtx.roundDispatcher == null && isCurrentCoroutineTracked(ctx)) {
             val token = RoundWaitToken(coordinator, isTracked = true)
             coordinator.decrementActiveOnly()
             coordinator.checkQuiescence()
@@ -252,7 +339,9 @@ public class BatchGroupScheduler<K, V>(
     public suspend fun request(key: K): V {
         val defaultCtx = context as? DefaultGraphContext
         val coordinator = defaultCtx?.roundCoordinator
-        val isTracked = coordinator != null && isCurrentCoroutineTracked(coroutineContext)
+        val roundDispatcher = defaultCtx?.roundDispatcher
+        val isOnRoundDispatcher = roundDispatcher != null && coroutineContext[ContinuationInterceptor] === roundDispatcher
+        val isTracked = coordinator != null && roundDispatcher == null && isCurrentCoroutineTracked(coroutineContext)
         val token = if (isTracked) RoundWaitToken(coordinator, isTracked = true) else null
         val callerSpanId = if (defaultCtx?.profiler != null) {
             coroutineContext[CascadeTraceElement.Key]?.currentSpanId
@@ -268,12 +357,14 @@ public class BatchGroupScheduler<K, V>(
             if (coordinator != null && token != null) {
                 coordinator.decrementActiveAndRegisterBatch(this)
                 pendingWaiters.add(token)
-            } else {
+            } else if (isOnRoundDispatcher) {
                 coordinator?.registerPendingBatch(this)
             }
             ensureTimerScheduledLocked()
         }
-        coordinator?.checkQuiescence()
+        if (token != null) {
+            coordinator?.checkQuiescence()
+        }
         return try {
             deferred.await()
         } finally {
@@ -285,7 +376,9 @@ public class BatchGroupScheduler<K, V>(
         if (keys.isEmpty()) return emptyMap()
         val defaultCtx = context as? DefaultGraphContext
         val coordinator = defaultCtx?.roundCoordinator
-        val isTracked = coordinator != null && isCurrentCoroutineTracked(coroutineContext)
+        val roundDispatcher = defaultCtx?.roundDispatcher
+        val isOnRoundDispatcher = roundDispatcher != null && coroutineContext[ContinuationInterceptor] === roundDispatcher
+        val isTracked = coordinator != null && roundDispatcher == null && isCurrentCoroutineTracked(coroutineContext)
         val token = if (isTracked) RoundWaitToken(coordinator, isTracked = true) else null
         val callerSpanId = if (defaultCtx?.profiler != null) {
             coroutineContext[CascadeTraceElement.Key]?.currentSpanId
@@ -303,12 +396,14 @@ public class BatchGroupScheduler<K, V>(
             if (coordinator != null && token != null) {
                 coordinator.decrementActiveAndRegisterBatch(this)
                 pendingWaiters.add(token)
-            } else {
+            } else if (isOnRoundDispatcher) {
                 coordinator?.registerPendingBatch(this)
             }
             ensureTimerScheduledLocked()
         }
-        coordinator?.checkQuiescence()
+        if (token != null) {
+            coordinator?.checkQuiescence()
+        }
         return try {
             val out = LinkedHashMap<K, V>(deferreds.size)
             for ((k, d) in deferreds) {
@@ -355,7 +450,9 @@ public class BatchGroupScheduler<K, V>(
             timerJob = null
         }
 
-        val profiler = (context as? DefaultGraphContext)?.profiler
+        val defaultCtx = context as? DefaultGraphContext
+        val profiler = defaultCtx?.profiler
+        val coordinator = defaultCtx?.roundCoordinator
         val startNanos = profiler?.startBatchTimestamp() ?: 0L
 
         fun recordRound(status: ProfileSpanStatus) {
@@ -372,24 +469,39 @@ public class BatchGroupScheduler<K, V>(
         try {
             val results = batchFn(batchToExecute.keys.toList())
             recordRound(ProfileSpanStatus.OK)
-            waitersToResume.forEach { it.transferToActive() }
-            for ((key, deferred) in batchToExecute) {
-                val value = results[key]
-                if (value != null) {
-                    deferred.complete(value)
-                } else {
-                    deferred.completeExceptionally(NoSuchElementException("Batch result missing for key: $key"))
+            coordinator?.onTaskStarted()
+            try {
+                waitersToResume.forEach { it.transferToActive() }
+                for ((key, deferred) in batchToExecute) {
+                    val value = results[key]
+                    if (value != null) {
+                        deferred.complete(value)
+                    } else {
+                        deferred.completeExceptionally(NoSuchElementException("Batch result missing for key: $key"))
+                    }
                 }
+            } finally {
+                coordinator?.onTaskFinished()
             }
         } catch (e: CancellationException) {
             recordRound(ProfileSpanStatus.CANCELLED)
-            waitersToResume.forEach { it.transferToActive() }
-            batchToExecute.values.forEach { it.cancel(e) }
+            coordinator?.onTaskStarted()
+            try {
+                waitersToResume.forEach { it.transferToActive() }
+                batchToExecute.values.forEach { it.cancel(e) }
+            } finally {
+                coordinator?.onTaskFinished()
+            }
             throw e
         } catch (t: Throwable) {
             recordRound(ProfileSpanStatus.FAILED)
-            waitersToResume.forEach { it.transferToActive() }
-            batchToExecute.values.forEach { it.completeExceptionally(t) }
+            coordinator?.onTaskStarted()
+            try {
+                waitersToResume.forEach { it.transferToActive() }
+                batchToExecute.values.forEach { it.completeExceptionally(t) }
+            } finally {
+                coordinator?.onTaskFinished()
+            }
         }
     }
 }
@@ -454,6 +566,10 @@ internal class DefaultGraphContext(
 ) : GraphContext {
 
     internal val roundCoordinator = RoundCoordinator()
+    internal val roundDispatcher: CoroutineDispatcher? = wrapWithRoundDispatcher(
+        parentContext = coroutineScope.coroutineContext,
+        coordinator = roundCoordinator,
+    )
 
     private val nodes = CascadeConcurrentMap<Int, LazyValue<*>>()
     private val streamBlueprints = CascadeConcurrentMap<Int, WarmStreamBlueprint<*>>()
@@ -599,17 +715,30 @@ public suspend fun <T> cascadeWithContext(
         profiler = profiler,
     )
     val rootSpanId = profiler?.startNodeSpan("cascade.root", parentSpanId = null)
-    val taskElement = CascadeTrackedTaskElement()
+    val roundDispatcher = context.roundDispatcher
+    val taskElement: CoroutineContext = if (roundDispatcher == null) {
+        CascadeTrackedTaskElement()
+    } else {
+        EmptyCoroutineContext
+    }
     val traceElement: CoroutineContext = if (rootSpanId != null) {
         CascadeTraceElement(CascadeStackTrace(listOf("cascade.root")), currentSpanId = rootSpanId)
     } else {
-        kotlin.coroutines.EmptyCoroutineContext
+        EmptyCoroutineContext
     }
+    val extraContext: CoroutineContext = CascadeContextElement(context) +
+        taskElement +
+        traceElement +
+        (roundDispatcher ?: EmptyCoroutineContext)
     var status = ProfileSpanStatus.OK
-    context.roundCoordinator.onTaskStarted()
+    if (roundDispatcher == null) {
+        context.roundCoordinator.onTaskStarted()
+    }
     try {
-        withContext(CascadeContextElement(context) + taskElement + traceElement) {
-            taskElement.trackedJob = coroutineContext[Job]
+        withContext(extraContext) {
+            if (taskElement is CascadeTrackedTaskElement) {
+                taskElement.trackedJob = coroutineContext[Job]
+            }
             block(context)
         }
     } catch (e: CancellationException) {
@@ -619,7 +748,9 @@ public suspend fun <T> cascadeWithContext(
         status = ProfileSpanStatus.FAILED
         throw t
     } finally {
-        context.roundCoordinator.onTaskFinished()
+        if (roundDispatcher == null) {
+            context.roundCoordinator.onTaskFinished()
+        }
         if (profiler != null && rootSpanId != null) {
             profiler.finishNodeSpan(rootSpanId, status)
             onProfile?.invoke(profiler.buildReport())

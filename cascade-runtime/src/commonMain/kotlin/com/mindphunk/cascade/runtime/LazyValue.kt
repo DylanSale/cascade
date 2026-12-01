@@ -134,6 +134,49 @@ internal class LazyValueImpl<T>(
                 dep.prefetch(context)
             }
         }
+        val roundDispatcher = defaultCtx?.roundDispatcher
+        if (roundDispatcher != null) {
+            val coordinator = defaultCtx.roundCoordinator
+            coordinator.onTaskStarted()
+            val job = try {
+                context.coroutineScope.launch(
+                    CascadeContextElement(context) + roundDispatcher,
+                    start = CoroutineStart.UNDISPATCHED,
+                ) {
+                    val fullLoc = (traceForJob + location).joinToString(" -> ")
+                    try {
+                        val value = defaultCtx.withTraceFrameAndSpan(fullLoc, spanId) {
+                            compute(tickets)
+                        }
+                        if (profiler != null && spanId != null) {
+                            profiler.finishNodeSpan(spanId, ProfileSpanStatus.OK)
+                        }
+                        resultDeferred.complete(value)
+                    } catch (e: CancellationException) {
+                        if (profiler != null && spanId != null) {
+                            profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
+                        }
+                        resultDeferred.cancel(e)
+                        throw e
+                    } catch (t: Throwable) {
+                        if (profiler != null && spanId != null) {
+                            profiler.finishNodeSpan(spanId, ProfileSpanStatus.FAILED)
+                        }
+                        resultDeferred.completeExceptionally(t)
+                    }
+                }
+            } finally {
+                coordinator.onTaskFinished()
+            }
+            job.invokeOnCompletion { cause ->
+                if (!resultDeferred.isCompleted) {
+                    val cancelCause = cause as? CancellationException
+                        ?: CancellationException("Cascade node cancelled", cause)
+                    resultDeferred.cancel(cancelCause)
+                }
+            }
+            return resultDeferred
+        }
         val coordinator = defaultCtx?.roundCoordinator
         val taskElement = CascadeTrackedTaskElement()
         val taskFinished = CascadeAtomicBoolean(false)
@@ -219,7 +262,7 @@ internal class LazyValueImpl<T>(
             return def.await()
         }
         val coordinator = defaultCtx?.roundCoordinator
-        if (coordinator == null || !isCurrentCoroutineTracked(coroutineContext)) {
+        if (coordinator == null || defaultCtx.roundDispatcher != null || !isCurrentCoroutineTracked(coroutineContext)) {
             return def.await()
         }
         val token = RoundWaitToken(coordinator, isTracked = true)

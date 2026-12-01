@@ -249,4 +249,69 @@ class DeterministicBatchingTest {
         assertEquals(1, batchCalls.get())
         assertEquals(1, fetchCount.get())
     }
+
+    @Test
+    fun `batch flushes immediately on quiescence while sibling non-batch leaf is suspended in delay`() = runBlocking(Dispatchers.Default) {
+        val slowFinished = AtomicBoolean(false)
+        val batchFlushedBeforeSlowFinished = AtomicBoolean(false)
+        val batchStartedMs = AtomicInteger(0)
+        val batchCalls = AtomicInteger(0)
+        val loader = BatchLoader<String, String>(groupName = "quiescent-parallel", windowMs = 60_000L) { ids ->
+            batchCalls.incrementAndGet()
+            batchFlushedBeforeSlowFinished.set(!slowFinished.get())
+            ids.associateWith { "batched-$it" }
+        }
+
+        val startNs = System.nanoTime()
+        val profiled = withTimeout(2_000L) {
+            cascadeProfiledWithContext { ctx ->
+                val slow = ctx.lazyValue(key = 201, location = "nonBatchRpc") {
+                    delay(200L)
+                    slowFinished.set(true)
+                    "slow-done"
+                }
+                val b1 = ctx.lazyValue(key = 202, location = "batched1") {
+                    val v = loader.load("k1")
+                    batchStartedMs.compareAndSet(0, ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1))
+                    v
+                }
+                val b2 = ctx.lazyValue(key = 203, location = "batched2") {
+                    loader.load("k2")
+                }
+                listOf(slow, b1, b2).awaitAll()
+            }
+        }
+
+        assertEquals(listOf("slow-done", "batched-k1", "batched-k2"), profiled.value)
+        assertEquals(1, batchCalls.get(), "Both keys must coalesce into a single batch")
+        assertTrue(
+            batchFlushedBeforeSlowFinished.get(),
+            "BatchLoader must flush immediately when non-batch leaf suspends, not wait 200ms or 60s",
+        )
+        assertTrue(
+            batchStartedMs.get() < 100,
+            "Expected batched leaf to complete well before 200ms slow leaf, took ${batchStartedMs.get()}ms",
+        )
+        val round = profiled.profile.batchRounds.single()
+        assertEquals(BatchFlushReason.QUIESCENT, round.flushReason)
+        assertEquals(2, round.keyCount)
+    }
+
+    @Test
+    fun `Dispatchers Unconfined gracefully falls back to tracked task quiescence`() = runBlocking(Dispatchers.Unconfined) {
+        val batchCalls = AtomicInteger(0)
+        val loader = BatchLoader<String, String>(groupName = "unconfined-fallback", windowMs = 60_000L) { ids ->
+            batchCalls.incrementAndGet()
+            ids.associateWith { "u-$it" }
+        }
+        val result = withTimeout(2_000L) {
+            cascadeWithContext { ctx ->
+                val a = ctx.lazyValue(key = 204) { loader.load("a") }
+                val b = ctx.lazyValue(key = 205) { loader.load("b") }
+                listOf(a, b).awaitAll()
+            }
+        }
+        assertEquals(listOf("u-a", "u-b"), result)
+        assertEquals(1, batchCalls.get())
+    }
 }

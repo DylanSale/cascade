@@ -180,4 +180,34 @@ class CascadeMultiplatformTest {
         assertEquals(1, batchCalls, "Concurrent @Memoize waiter must park RoundWaitToken so batched owner flushes in 1 round")
         assertEquals(1, fetchCount, "MemoSlot must deduplicate the underlying BatchLoader fetch")
     }
+
+    @Test
+    fun batchFlushesQuiescentlyWhileSiblingNonBatchLeafSuspendsAcrossPlatforms() = runTest {
+        var slowFinished = false
+        var flushedBeforeSlowFinished = false
+        var batchCalls = 0
+        val loader = BatchLoader<String, String>(groupName = "kmpParallelSuspend", windowMs = 60_000L) { ids ->
+            batchCalls++
+            flushedBeforeSlowFinished = !slowFinished
+            ids.associateWith { "v-$it" }
+        }
+
+        val profiled = cascadeProfiledWithContext { ctx ->
+            val slow = ctx.lazyValue(key = 1, location = "slowNonBatch") {
+                delay(200L)
+                slowFinished = true
+                "slow"
+            }
+            val b1 = ctx.lazyValue(key = 2, location = "batchA") { loader.load("a") }
+            val b2 = ctx.lazyValue(key = 3, location = "batchB") { loader.load("b") }
+            listOf(slow, b1, b2).awaitAll()
+        }
+
+        assertEquals(listOf("slow", "v-a", "v-b"), profiled.value)
+        assertEquals(1, batchCalls)
+        assertTrue(flushedBeforeSlowFinished, "BatchLoader must flush as soon as sibling non-batch leaf suspends")
+        val round = profiled.profile.batchRounds.single()
+        assertEquals(BatchFlushReason.QUIESCENT, round.flushReason)
+        assertEquals(2, round.keyCount)
+    }
 }
