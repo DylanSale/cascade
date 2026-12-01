@@ -173,7 +173,7 @@ class CascadeProfilerTest {
     }
 
     @Test
-    fun `toPerfettoJson packs concurrent spans into non-overlapping lanes with zero slice spill overlaps`() = runBlocking(Dispatchers.Default) {
+    fun `toPerfettoJson emits balanced async b-e events with zero overlapping complete X events`() = runBlocking(Dispatchers.Default) {
         val profiled = cascadeProfiledWithContext { ctx ->
             val nodes = (1..6).map { i ->
                 ctx.lazyValue(key = i, location = "parallel-$i") {
@@ -185,23 +185,17 @@ class CascadeProfilerTest {
         }
         assertEquals(21, profiled.value)
         val json = profiled.profile.toPerfettoJson()
-        val xEventRegex = Regex("""\{"name":"[^"]*","cat":"[^"]*","ph":"X","pid":1,"tid":(\d+),"ts":(\d+),"dur":(\d+)""")
-        val byTid = mutableMapOf<Int, MutableList<Pair<Long, Long>>>()
-        for (m in xEventRegex.findAll(json)) {
-            val tid = m.groupValues[1].toInt()
-            val ts = m.groupValues[2].toLong()
-            val dur = m.groupValues[3].toLong()
-            byTid.getOrPut(tid) { mutableListOf() }.add(ts to (ts + dur))
-        }
-        assertTrue(byTid.isNotEmpty(), "Expected X events in Perfetto JSON")
-        for ((tid, intervals) in byTid) {
-            val sorted = intervals.sortedBy { it.first }
-            for (i in 1 until sorted.size) {
-                assertTrue(
-                    sorted[i - 1].second <= sorted[i].first,
-                    "Overlapping X slices on tid=$tid: ${sorted[i - 1]} overlaps ${sorted[i]}",
-                )
-            }
+        assertTrue(!json.contains("\"ph\":\"X\""), "Async b/e tracks should not emit overlapping ph='X' complete events")
+
+        val bRegex = Regex("""\{"name":"[^"]*","cat":"[^"]*","ph":"b","id":"([^"]+)","pid":1,"ts":(\d+)""")
+        val eRegex = Regex("""\{"name":"[^"]*","cat":"[^"]*","ph":"e","id":"([^"]+)","pid":1,"ts":(\d+)""")
+        val begins = bRegex.findAll(json).associate { it.groupValues[1] to it.groupValues[2].toLong() }
+        val ends = eRegex.findAll(json).associate { it.groupValues[1] to it.groupValues[2].toLong() }
+        assertTrue(begins.isNotEmpty(), "Expected async 'b' events in Perfetto JSON")
+        assertEquals(begins.keys, ends.keys, "Every async 'b' event must have a matching 'e' event")
+        for ((id, startUs) in begins) {
+            val endUs = ends.getValue(id)
+            assertTrue(endUs > startUs, "Expected endUs ($endUs) > startUs ($startUs) for async span $id")
         }
     }
 }

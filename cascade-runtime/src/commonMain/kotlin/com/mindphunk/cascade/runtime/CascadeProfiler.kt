@@ -119,92 +119,21 @@ public data class CascadeProfileReport(
             sb.append(json)
         }
 
-        // Greedy microsecond-resolution lane packing ensures no two 'X' slices partially overlap
-        // on the same tid track (preventing Perfetto's slice_spill_overlapping_complete_event warning).
-        fun <E> assignLanes(
-            items: List<E>,
-            baseTid: Int,
-            startUsOf: (E) -> Long,
-            durUsOf: (E) -> Long,
-        ): Pair<Map<E, Int>, Int> {
-            val sorted = items.sortedWith(compareBy<E> { startUsOf(it) }.thenBy { durUsOf(it) })
-            val laneEnds = ArrayList<Long>()
-            val assigned = HashMap<E, Int>(items.size)
-            for (item in sorted) {
-                val ts = startUsOf(item)
-                val end = ts + durUsOf(item)
-                var chosen = -1
-                for (i in laneEnds.indices) {
-                    if (laneEnds[i] <= ts) {
-                        chosen = i
-                        laneEnds[i] = end
-                        break
-                    }
-                }
-                if (chosen < 0) {
-                    chosen = laneEnds.size
-                    laneEnds.add(end)
-                }
-                assigned[item] = baseTid + chosen
-            }
-            return assigned to maxOf(1, laneEnds.size)
-        }
-
-        val nodeTsUs = nodes.associate { it.spanId to (it.startNanos / 1_000L) }
-        val nodeDurUs = nodes.associate { it.spanId to maxOf(1L, it.durationNanos / 1_000L) }
-        val (nodeLaneByNode, nodeLaneCount) = assignLanes(
-            items = nodes,
-            baseTid = 1000,
-            startUsOf = { nodeTsUs.getValue(it.spanId) },
-            durUsOf = { nodeDurUs.getValue(it.spanId) },
-        )
-        val nodeTidById = nodeLaneByNode.entries.associate { it.key.spanId to it.value }
-
-        val criticalNodes = nodes.filter { it.criticalPath }
-        val (critLaneByNode, critLaneCount) = assignLanes(
-            items = criticalNodes,
-            baseTid = 2000,
-            startUsOf = { nodeTsUs.getValue(it.spanId) },
-            durUsOf = { nodeDurUs.getValue(it.spanId) },
-        )
-
-        val (batchLaneByRound, batchLaneCount) = assignLanes(
-            items = batchRounds,
-            baseTid = 3000,
-            startUsOf = { it.startNanos / 1_000L },
-            durUsOf = { maxOf(1L, it.durationNanos / 1_000L) },
-        )
-
         // Process & thread metadata
         appendEvent("""{"name":"process_name","ph":"M","pid":1,"tid":0,"args":{"name":"Cascade Graph"}}""")
-        for (i in 0 until nodeLaneCount) {
-            val tid = 1000 + i
-            val label = if (i == 0) "Cascade DAG Nodes" else "Cascade DAG Nodes #${i + 1}"
-            appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":$tid,"args":{"name":"$label"}}""")
-            appendEvent("""{"name":"thread_sort_index","ph":"M","pid":1,"tid":$tid,"args":{"sort_index":$tid}}""")
-        }
-        for (i in 0 until critLaneCount) {
-            val tid = 2000 + i
-            val label = if (i == 0) "Critical Path" else "Critical Path #${i + 1}"
-            appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":$tid,"args":{"name":"$label"}}""")
-            appendEvent("""{"name":"thread_sort_index","ph":"M","pid":1,"tid":$tid,"args":{"sort_index":$tid}}""")
-        }
-        for (i in 0 until batchLaneCount) {
-            val tid = 3000 + i
-            val label = if (i == 0) "Batch Rounds" else "Batch Rounds #${i + 1}"
-            appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":$tid,"args":{"name":"$label"}}""")
-            appendEvent("""{"name":"thread_sort_index","ph":"M","pid":1,"tid":$tid,"args":{"sort_index":$tid}}""")
-        }
-        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":4000,"args":{"name":"Memoize Cache"}}""")
-        appendEvent("""{"name":"thread_sort_index","ph":"M","pid":1,"tid":4000,"args":{"sort_index":4000}}""")
+        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":1,"args":{"name":"Cascade DAG Nodes"}}""")
+        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":2,"args":{"name":"Critical Path"}}""")
+        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":3,"args":{"name":"Batch Rounds"}}""")
+        appendEvent("""{"name":"thread_name","ph":"M","pid":1,"tid":4,"args":{"name":"Memoize Cache"}}""")
 
         val nodeById = nodes.associateBy { it.spanId }
 
-        // DAG nodes packed onto non-overlapping lanes (+ Critical Path mirror lanes)
+        // Emit DAG nodes as nestable async events (ph="b"/"e") under a single collapsible
+        // "Cascade DAG Nodes" track (and "Critical Path" mirror track), eliminating
+        // Perfetto's slice_spill_overlapping_complete_event warnings without 100+ thread lanes.
         for (node in nodes) {
-            val tsUs = nodeTsUs.getValue(node.spanId)
-            val durUs = nodeDurUs.getValue(node.spanId)
-            val tid = nodeTidById.getValue(node.spanId)
+            val startUs = node.startNanos / 1_000L
+            val endUs = startUs + maxOf(1L, node.durationNanos / 1_000L)
             val depsJson = node.dependencySpanIds.joinToString(prefix = "[", postfix = "]")
             val argsJson = buildString {
                 append("{")
@@ -218,60 +147,66 @@ public data class CascadeProfileReport(
                 append("}")
             }
             val escapedName = escapeJson(node.location)
+            val asyncId = "node-${node.spanId}"
             appendEvent(
-                """{"name":"$escapedName","cat":"cascade.node","ph":"X","pid":1,"tid":$tid,"ts":$tsUs,"dur":$durUs,"args":$argsJson}""",
+                """{"name":"$escapedName","cat":"Cascade DAG Nodes","ph":"b","id":"$asyncId","pid":1,"ts":$startUs,"args":$argsJson}""",
+            )
+            appendEvent(
+                """{"name":"$escapedName","cat":"Cascade DAG Nodes","ph":"e","id":"$asyncId","pid":1,"ts":$endUs}""",
             )
             if (node.criticalPath) {
-                val critTid = critLaneByNode.getValue(node)
+                val critId = "crit-${node.spanId}"
                 appendEvent(
-                    """{"name":"$escapedName","cat":"cascade.critical","ph":"X","pid":1,"tid":$critTid,"ts":$tsUs,"dur":$durUs,"args":$argsJson}""",
+                    """{"name":"$escapedName","cat":"Critical Path","ph":"b","id":"$critId","pid":1,"ts":$startUs,"args":$argsJson}""",
+                )
+                appendEvent(
+                    """{"name":"$escapedName","cat":"Critical Path","ph":"e","id":"$critId","pid":1,"ts":$endUs}""",
                 )
             }
         }
 
-        // Flow arrows connecting dependency -> consumer across their assigned lanes
+        // Flow arrows connecting dependency -> consumer
         var flowId = 1
         for (consumer in nodes) {
-            val consumerTid = nodeTidById.getValue(consumer.spanId)
-            val consumerStartUs = nodeTsUs.getValue(consumer.spanId)
-            val consumerEndUs = consumerStartUs + nodeDurUs.getValue(consumer.spanId)
             for (depId in consumer.dependencySpanIds) {
                 val dep = nodeById[depId] ?: continue
-                val depTid = nodeTidById[depId] ?: continue
-                val depEndUs = nodeTsUs.getValue(depId) + nodeDurUs.getValue(depId)
-                val endUs = maxOf(consumerStartUs, minOf(depEndUs, consumerEndUs))
+                val startUs = dep.endNanos / 1_000L
+                val endUs = maxOf(startUs, consumer.startNanos / 1_000L)
                 val edgeName = escapeJson("${dep.location} -> ${consumer.location}")
                 appendEvent(
-                    """{"name":"$edgeName","cat":"cascade.dep","ph":"s","id":$flowId,"pid":1,"tid":$depTid,"ts":$depEndUs}""",
+                    """{"name":"$edgeName","cat":"cascade.dep","ph":"s","id":$flowId,"pid":1,"tid":1,"ts":$startUs}""",
                 )
                 appendEvent(
-                    """{"name":"$edgeName","cat":"cascade.dep","ph":"f","bp":"e","id":$flowId,"pid":1,"tid":$consumerTid,"ts":$endUs}""",
+                    """{"name":"$edgeName","cat":"cascade.dep","ph":"f","bp":"e","id":$flowId,"pid":1,"tid":1,"ts":$endUs}""",
                 )
                 flowId++
             }
         }
 
-        // Batch rounds packed onto non-overlapping lanes
+        // Batch rounds as nestable async events under a single collapsible "Batch Rounds" track
         for (round in batchRounds) {
-            val tsUs = round.startNanos / 1_000L
-            val durUs = maxOf(1L, round.durationNanos / 1_000L)
-            val tid = batchLaneByRound.getValue(round)
+            val startUs = round.startNanos / 1_000L
+            val endUs = startUs + maxOf(1L, round.durationNanos / 1_000L)
             val callersJson = round.callerSpanIds.joinToString(prefix = "[", postfix = "]")
             val name = escapeJson("Batch[${round.groupName}] (${round.keyCount} keys)")
             val groupEsc = escapeJson(round.groupName)
+            val batchId = "batch-${round.roundId}"
             appendEvent(
-                """{"name":"$name","cat":"cascade.batch","ph":"X","pid":1,"tid":$tid,"ts":$tsUs,"dur":$durUs,"args":{"roundId":${round.roundId},"groupName":"$groupEsc","keyCount":${round.keyCount},"flushReason":"${round.flushReason.name}","status":"${round.status.name}","callerSpanIds":$callersJson}}""",
+                """{"name":"$name","cat":"Batch Rounds","ph":"b","id":"$batchId","pid":1,"ts":$startUs,"args":{"roundId":${round.roundId},"groupName":"$groupEsc","keyCount":${round.keyCount},"flushReason":"${round.flushReason.name}","status":"${round.status.name}","callerSpanIds":$callersJson}}""",
+            )
+            appendEvent(
+                """{"name":"$name","cat":"Batch Rounds","ph":"e","id":"$batchId","pid":1,"ts":$endUs}""",
             )
         }
 
-        // Memoize cache events
+        // Memoize cache instant events
         for (memo in memoEvents) {
             val tsUs = memo.timestampNanos / 1_000L
             val label = if (memo.hit) "HIT" else "MISS"
             val name = escapeJson("Memo $label: ${memo.functionId}")
             val fnEsc = escapeJson(memo.functionId)
             appendEvent(
-                """{"name":"$name","cat":"cascade.memo","ph":"i","s":"t","pid":1,"tid":4000,"ts":$tsUs,"args":{"functionId":"$fnEsc","hit":${memo.hit}}}""",
+                """{"name":"$name","cat":"cascade.memo","ph":"i","s":"t","pid":1,"tid":4,"ts":$tsUs,"args":{"functionId":"$fnEsc","hit":${memo.hit}}}""",
             )
         }
 
