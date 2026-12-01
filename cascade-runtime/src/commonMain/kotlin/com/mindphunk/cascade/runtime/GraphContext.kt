@@ -189,7 +189,22 @@ public class MemoSlot(
     internal val key: MemoizeKey,
     internal val deferred: CompletableDeferred<Any?>,
 ) {
-    public suspend fun awaitValue(): Any? = deferred.await()
+    public suspend fun awaitValue(): Any? {
+        if (deferred.isCompleted) return deferred.await()
+        val ctx = coroutineContext
+        val coordinator = (ctx[CascadeContextElement]?.graphContext as? DefaultGraphContext)?.roundCoordinator
+        if (coordinator != null && isCurrentCoroutineTracked(ctx)) {
+            val token = RoundWaitToken(coordinator, isTracked = true)
+            coordinator.decrementActiveOnly()
+            coordinator.checkQuiescence()
+            return try {
+                deferred.await()
+            } finally {
+                token.ensureResumed()
+            }
+        }
+        return deferred.await()
+    }
 
     internal fun complete(value: Any?) {
         deferred.complete(value)

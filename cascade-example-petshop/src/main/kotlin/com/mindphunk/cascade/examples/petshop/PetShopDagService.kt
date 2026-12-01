@@ -73,6 +73,7 @@ class PetShopDagService(
         backends.inventoryLoader.load(petId)
     }
 
+    @Memoize
     private fun loadVetRecord(vetRecordId: String): VetRecord = cascadeLeaf {
         backends.vetLoader.load(vetRecordId)
     }
@@ -132,8 +133,17 @@ class PetShopDagService(
         prefs: UserPreferences,
         fxRate: Double,
         includeVetHistory: Boolean,
-    ): List<HydratedPetCard> = page.cascadeMap { summary ->
-        hydrateWithOutputs(summary, prefs, fxRate, includeVetHistory).card
+        includeAudit: Boolean,
+    ): Pair<List<HydratedPetCard>, List<VetAuditEvent>> = if (includeAudit) {
+        val outputs = page.cascadeMap { summary ->
+            hydrateWithOutputs(summary, prefs, fxRate, includeVetHistory)
+        }
+        outputs.map { it.card } to outputs.map { VetAuditEvent(it.card.petId, it.vetAuditSummary) }
+    } else {
+        val cards = page.cascadeMap { summary ->
+            hydrateWithOutputs(summary, prefs, fxRate, includeVetHistory).card
+        }
+        cards to emptyList()
     }
 
     @Cascade
@@ -144,7 +154,7 @@ class PetShopDagService(
         collectTelemetry(telemetryStream) to collectPets(resultsStream)
 
     @Cascade
-    fun runCatalogDag(request: PetCatalogRequest): Pair<List<HydratedPetCard>, List<StreamTelemetryEvent>> {
+    fun runCatalogDag(request: PetCatalogRequest): Triple<List<HydratedPetCard>, List<VetAuditEvent>, List<StreamTelemetryEvent>> {
         val prefs = loadUserPreferences(request.userId)
         val fxRate = loadExchangeRate(request.currency)
         val telemetryRegion = loadTelemetryRegion()
@@ -165,8 +175,8 @@ class PetShopDagService(
             emptyList<StreamTelemetryEvent>() to collectPets(resultsStream)
         }
 
-        val cards = hydratePage(page, prefs, fxRate, request.includeVetHistory)
-        return cards to telemetryEvents
+        val (cards, auditEvents) = hydratePage(page, prefs, fxRate, request.includeVetHistory, request.includeAudit)
+        return Triple(cards, auditEvents, telemetryEvents)
     }
 
     /**
@@ -181,12 +191,15 @@ class PetShopDagService(
             runCatalogDag(request)
         }
 
-        val (cards, telemetryEvents) = profiled.value
+        val (cards, auditEvents, telemetryEvents) = profiled.value
         val report = profiled.profile
         var seq = 1
 
         for (card in cards) {
             onEvent(SseEvent(id = "${seq++}", event = "pet", data = card.toJson()))
+        }
+        for (audit in auditEvents) {
+            onEvent(SseEvent(id = "${seq++}", event = "audit", data = audit.toJson()))
         }
         for (telemetry in telemetryEvents) {
             onEvent(SseEvent(id = "${seq++}", event = "telemetry", data = telemetry.toJson()))

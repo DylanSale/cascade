@@ -36,6 +36,7 @@ class PetShopBackends(
     val shelterBatchRpcCount = AtomicInteger(0)
     val inventoryBatchRpcCount = AtomicInteger(0)
     val vetBatchRpcCount = AtomicInteger(0)
+    val vetFetchCount = AtomicInteger(0)
     val telemetryConfigRpcCount = AtomicInteger(0)
 
     private val speciesList = listOf("Dog", "Cat", "Rabbit", "Parrot")
@@ -87,6 +88,7 @@ class PetShopBackends(
         vetBatchRpcCount.incrementAndGet()
         delay(simulatedRpcDelayMs)
         vetIds.associateWith { id ->
+            vetFetchCount.incrementAndGet()
             VetRecord(
                 vetRecordId = id,
                 vaccinated = true,

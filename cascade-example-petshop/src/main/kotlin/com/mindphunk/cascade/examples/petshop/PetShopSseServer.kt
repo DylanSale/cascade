@@ -72,6 +72,7 @@ class PetShopSseServer(
             limit = params["limit"]?.toIntOrNull() ?: 5,
             includeVetHistory = params["includeVetHistory"]?.toBooleanStrictOrNull() ?: false,
             includeTelemetry = params["includeTelemetry"]?.toBooleanStrictOrNull() ?: false,
+            includeAudit = params["includeAudit"]?.toBooleanStrictOrNull() ?: false,
         )
 
         exchange.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")

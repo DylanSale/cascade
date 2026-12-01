@@ -67,6 +67,8 @@ class PetShopExampleTest {
         assertEquals(1, backends.shelterBatchRpcCount.get(), "All shelter lookups must coalesce into 1 quiescent batch")
         assertEquals(1, backends.inventoryBatchRpcCount.get(), "All inventory lookups must coalesce into 1 quiescent batch")
         assertEquals(0, backends.vetBatchRpcCount.get(), "Vet history & PetHydrationOutputs.vetAuditSummary must be lazily pruned")
+        assertEquals(0, backends.vetFetchCount.get(), "loadVetRecord must never be called when includeVetHistory=false and includeAudit=false")
+        assertEquals(0, events.count { it.event == "audit" }, "Audit events must be omitted when includeAudit=false")
         assertEquals(0, backends.telemetryConfigRpcCount.get(), "tapWithLazy telemetryRegion must be lazily pruned when disabled")
 
         // Verify CascadeProfiler captured auto-inferred locations, critical path, and valid Perfetto JSON
@@ -154,5 +156,66 @@ class PetShopExampleTest {
             assertTrue(perfettoJson.contains("\"Critical Path\""))
             assertTrue(perfettoJson.contains("\"Batch Rounds\""))
         }
+    }
+
+    @Test
+    fun `enabling both includeAudit and includeVetHistory emits audit events and deduplicates loadVetRecord`() = runBlocking(Dispatchers.Default) {
+        val backends = PetShopBackends(catalogSize = 1_000, simulatedRpcDelayMs = 10L)
+        val service = PetShopDagService(backends)
+        val events = mutableListOf<SseEvent>()
+
+        val report = withTimeout(5_000L) {
+            service.streamCatalogSse(
+                request = PetCatalogRequest(
+                    userId = "auditor-1",
+                    currency = "AUD",
+                    offset = 100,
+                    limit = 5,
+                    includeVetHistory = true,
+                    includeTelemetry = false,
+                    includeAudit = true,
+                ),
+            ) { events.add(it) }
+        }
+
+        val petEvents = events.filter { it.event == "pet" }
+        val auditEvents = events.filter { it.event == "audit" }
+        assertEquals(5, petEvents.size)
+        assertEquals(5, auditEvents.size, "Expected 5 separate audit SSE events when includeAudit=true")
+        assertTrue(petEvents.all { it.data.contains("Vaccinated (checkup 2026-11-15)") })
+        assertTrue(auditEvents.first().data.contains("\"petId\":\"pet-100\""))
+        assertTrue(auditEvents.first().data.contains("\"lastCheckupDate\":\"2026-11-15\""))
+        assertTrue(auditEvents.last().data.contains("\"petId\":\"pet-104\""))
+
+        // 1. Deduplicates loadVetRecord across vetSummary + vetAuditSummary (5 fetches in 1 batch, NOT 10)
+        assertEquals(1, backends.vetBatchRpcCount.get(), "All vet lookups must coalesce into 1 batch RPC")
+        assertEquals(5, backends.vetFetchCount.get(), "@Memoize must deduplicate loadVetRecord to 1 fetch per pet (5, not 10)")
+        assertTrue(report.totalMemoHits >= 5, "Expected at least 5 @Memoize cache hits for deduplicated loadVetRecord calls, got ${report.totalMemoHits}")
+    }
+
+    @Test
+    fun `disabling both includeAudit and includeVetHistory never calls loadVetRecord`() = runBlocking(Dispatchers.Default) {
+        val backends = PetShopBackends(catalogSize = 500, simulatedRpcDelayMs = 10L)
+        val service = PetShopDagService(backends)
+        val events = mutableListOf<SseEvent>()
+
+        withTimeout(5_000L) {
+            service.streamCatalogSse(
+                request = PetCatalogRequest(
+                    userId = "guest-2",
+                    currency = "USD",
+                    offset = 20,
+                    limit = 4,
+                    includeVetHistory = false,
+                    includeTelemetry = false,
+                    includeAudit = false,
+                ),
+            ) { events.add(it) }
+        }
+
+        assertEquals(4, events.count { it.event == "pet" })
+        assertEquals(0, events.count { it.event == "audit" })
+        assertEquals(0, backends.vetBatchRpcCount.get(), "vetLoader batch must never fire when both flags are false")
+        assertEquals(0, backends.vetFetchCount.get(), "loadVetRecord must never be called when both flags are false")
     }
 }

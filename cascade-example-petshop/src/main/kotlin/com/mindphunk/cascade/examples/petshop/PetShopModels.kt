@@ -23,6 +23,7 @@ data class PetCatalogRequest(
     val limit: Int = 5,
     val includeVetHistory: Boolean = false,
     val includeTelemetry: Boolean = false,
+    val includeAudit: Boolean = false,
 )
 
 data class PetSummary(
@@ -101,6 +102,16 @@ data class StreamTelemetryEvent(
         "\"index\":$index," +
         "\"elapsedUs\":${elapsedNanos / 1_000L}," +
         "\"region\":\"${escapeJsonValue(regionTag)}\"" +
+        "}"
+}
+
+data class VetAuditEvent(
+    val petId: String,
+    val lastCheckupDate: String,
+) {
+    fun toJson(): String = "{" +
+        "\"petId\":\"${escapeJsonValue(petId)}\"," +
+        "\"lastCheckupDate\":\"${escapeJsonValue(lastCheckupDate)}\"" +
         "}"
 }
 
