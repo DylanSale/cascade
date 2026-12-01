@@ -73,7 +73,6 @@ class PetShopDagService(
         backends.inventoryLoader.load(petId)
     }
 
-    @Memoize
     private fun loadVetRecord(vetRecordId: String): VetRecord = cascadeLeaf {
         backends.vetLoader.load(vetRecordId)
     }
@@ -133,17 +132,17 @@ class PetShopDagService(
         prefs: UserPreferences,
         fxRate: Double,
         includeVetHistory: Boolean,
-        includeAudit: Boolean,
-    ): Pair<List<HydratedPetCard>, List<VetAuditEvent>> = if (includeAudit) {
-        val outputs = page.cascadeMap { summary ->
-            hydrateWithOutputs(summary, prefs, fxRate, includeVetHistory)
-        }
-        outputs.map { it.card } to outputs.map { VetAuditEvent(it.card.petId, it.vetAuditSummary) }
-    } else {
+    ): Pair<List<HydratedPetCard>, List<VetAuditEvent>> {
         val cards = page.cascadeMap { summary ->
             hydrateWithOutputs(summary, prefs, fxRate, includeVetHistory).card
         }
-        cards to emptyList()
+        val audits = page.cascadeMap { summary ->
+            VetAuditEvent(
+                petId = summary.petId,
+                lastCheckupDate = hydrateWithOutputs(summary, prefs, fxRate, includeVetHistory).vetAuditSummary,
+            )
+        }
+        return cards to audits
     }
 
     @Cascade
@@ -175,7 +174,7 @@ class PetShopDagService(
             emptyList<StreamTelemetryEvent>() to collectPets(resultsStream)
         }
 
-        val (cards, auditEvents) = hydratePage(page, prefs, fxRate, request.includeVetHistory, request.includeAudit)
+        val (cards, auditEvents) = hydratePage(page, prefs, fxRate, request.includeVetHistory)
         return Triple(cards, auditEvents, telemetryEvents)
     }
 
@@ -188,7 +187,12 @@ class PetShopDagService(
         onEvent: suspend (SseEvent) -> Unit,
     ): CascadeProfileReport {
         val profiled = cascadeProfiled {
-            runCatalogDag(request)
+            val (cards, audits, telemetry) = runCatalogDag(request)
+            Triple(
+                cards,
+                if (request.includeAudit) audits else emptyList(),
+                telemetry,
+            )
         }
 
         val (cards, auditEvents, telemetryEvents) = profiled.value

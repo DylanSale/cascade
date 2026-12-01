@@ -159,6 +159,12 @@ internal class CascadePureDagLowering(
         builtinsFinder.findFunctions(CallableId(ClassId.topLevel(FqName("kotlin.Int")), Name.identifier("xor")))
             .firstOrNull { it.owner.parameters.size == 2 }
     }
+    private val intTimesSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(ClassId.topLevel(FqName("kotlin.Int")), Name.identifier("times")))
+            .firstOrNull { fn ->
+                fn.owner.parameters.size == 2 && fn.owner.parameters[1].type == pluginContext.irBuiltIns.intType
+            }
+    }
     private val lazyAwaitSymbol by lazy {
         builtinsFinder.findFunctions(CallableId(lazyValueClassId, Name.identifier("await"))).firstOrNull()
     }
@@ -181,7 +187,8 @@ internal class CascadePureDagLowering(
             }
     }
 
-    private var nodeKeySeq: Int = 0x2000_0000
+    private var moduleKeySalt: Int = 0x2000_0000
+    private var nodeKeySeq: Int = 0
     private var projVarSeq: Int = 0
 
     private data class PureFnInfo(
@@ -192,6 +199,7 @@ internal class CascadePureDagLowering(
     private val pureFns = mutableMapOf<IrSimpleFunctionSymbol, PureFnInfo>()
 
     fun lower(moduleFragment: IrModuleFragment) {
+        moduleKeySalt = moduleFragment.name.asString().hashCode() * 0x45D9F3B
         val lazyCls = lazyValueClassSymbol ?: return
         val ctxCls = graphContextClassSymbol ?: return
 
@@ -377,6 +385,7 @@ internal class CascadePureDagLowering(
             lazyVars[param.symbol] = unwrapLazyType(origType)
         }
 
+        val isLeafFn = isImplicitCascadeLeafBody(declaration)
         val returnInnerType = unwrapLazyType(info.originalReturnType)
         lowerBlockStatements(
             statements = body.statements,
@@ -386,7 +395,7 @@ internal class CascadePureDagLowering(
             expectedReturnInnerType = returnInnerType,
         )
 
-        if (declaration.hasAnnotation(memoizeFqName)) {
+        if (declaration.hasAnnotation(memoizeFqName) || isLeafFn) {
             wrapReturnsWithPureMemoize(declaration, info, contextParam, returnInnerType)
         }
     }
@@ -1682,10 +1691,33 @@ internal class CascadePureDagLowering(
     }
 
     private fun buildNodeKeyExpr(enclosingFunction: IrFunction): IrExpression {
-        val localKey = IrConstImpl.int(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.intType, nextNodeKey())
+        val fnSalt = (enclosingFunction.fqNameWhenAvailable?.asString() ?: enclosingFunction.name.asString()).hashCode()
+        val localKey = IrConstImpl.int(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.intType, nextNodeKey(fnSalt))
         val keyParam = findKeyParam(enclosingFunction)
         val xorSym = intXorSymbol
+        val timesSym = intTimesSymbol
         return if (keyParam != null && xorSym != null) {
+            val keyGet = IrGetValueImpl(
+                UNDEFINED_OFFSET,
+                UNDEFINED_OFFSET,
+                keyParam.type,
+                keyParam.symbol,
+            )
+            // Non-commutative mix: (keyParam * 31) xor localKey so (K, A, B) never collides with (K, B, A)
+            val mixedParent: IrExpression = if (timesSym != null) {
+                IrCallImpl(
+                    UNDEFINED_OFFSET,
+                    UNDEFINED_OFFSET,
+                    pluginContext.irBuiltIns.intType,
+                    timesSym,
+                    typeArgumentsCount = 0,
+                ).apply {
+                    dispatchReceiver = keyGet
+                    arguments[1] = IrConstImpl.int(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.intType, 31)
+                }
+            } else {
+                keyGet
+            }
             IrCallImpl(
                 UNDEFINED_OFFSET,
                 UNDEFINED_OFFSET,
@@ -1693,12 +1725,7 @@ internal class CascadePureDagLowering(
                 xorSym,
                 typeArgumentsCount = 0,
             ).apply {
-                dispatchReceiver = IrGetValueImpl(
-                    UNDEFINED_OFFSET,
-                    UNDEFINED_OFFSET,
-                    keyParam.type,
-                    keyParam.symbol,
-                )
+                dispatchReceiver = mixedParent
                 arguments[1] = localKey
             }
         } else {
@@ -2178,7 +2205,7 @@ internal class CascadePureDagLowering(
         return null
     }
 
-    private fun nextNodeKey(): Int = (++nodeKeySeq) * 0x9E3779B9.toInt()
+    private fun nextNodeKey(fnSalt: Int): Int = (moduleKeySalt xor (fnSalt * 31) xor ((++nodeKeySeq) * 0x9E3779B9.toInt()))
 
     companion object {
         const val CONTEXT_PARAM_NAME = "\$context"

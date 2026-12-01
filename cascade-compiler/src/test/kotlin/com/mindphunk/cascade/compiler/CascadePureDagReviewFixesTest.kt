@@ -701,4 +701,49 @@ class CascadePureDagReviewFixesTest {
         assertEquals(listOf("entry-490", "entry-491", "entry-492", "entry-493"), page)
         assertEquals(1, batches, "Pure @Cascade randomAccessStream.skip().take() must coalesce into 1 batch RPC")
     }
+
+    @Test
+    fun `16 - every cascadeLeaf is automatically memoized per request context like Haxl DataCache`() = runBlocking {
+        val result = CascadeCompilerTestHarness.compile(
+            fileName = "AutoDataCacheLeafService.kt",
+            sourceCode = """
+                package test.review
+
+                import com.mindphunk.cascade.runtime.Cascade
+                import com.mindphunk.cascade.runtime.cascade
+                import com.mindphunk.cascade.runtime.cascadeLeaf
+                import java.util.concurrent.atomic.AtomicInteger
+
+                class AutoDataCacheLeafService(
+                    val fetchCalls: AtomicInteger = AtomicInteger(0),
+                ) {
+                    // No @Memoize annotation — automatic per-request DataCache!
+                    private fun fetchUser(id: String): String = cascadeLeaf {
+                        fetchCalls.incrementAndGet()
+                        "user-${'$'}id"
+                    }
+
+                    @Cascade
+                    fun loadBoth(id: String): Pair<String, String> {
+                        val a = fetchUser(id)
+                        val b = fetchUser(id)
+                        return a to b
+                    }
+
+                    suspend fun runOnce(id: String): Pair<String, String> = cascade { loadBoth(id) }
+                }
+            """.trimIndent(),
+        )
+        assertTrue(result.isSuccess, "Expected compilation to succeed, errors: ${result.errors}")
+        val cls = result.loadClass("test.review.AutoDataCacheLeafService")
+        val instance = cls.getDeclaredConstructor().newInstance()
+        assertEquals("user-42" to "user-42", invokeSuspendMethod(instance, "runOnce", String::class.java to "42"))
+        val callsAfterFirst = (cls.getMethod("getFetchCalls").invoke(instance) as AtomicInteger).get()
+        assertEquals(1, callsAfterFirst, "Duplicate cascadeLeaf calls with same args in one request must hit DataCache")
+
+        // Separate cascade { ... } request gets a fresh DataCache
+        assertEquals("user-42" to "user-42", invokeSuspendMethod(instance, "runOnce", String::class.java to "42"))
+        val callsAfterSecond = (cls.getMethod("getFetchCalls").invoke(instance) as AtomicInteger).get()
+        assertEquals(2, callsAfterSecond, "A new cascade { ... } request must use a fresh per-request DataCache")
+    }
 }
