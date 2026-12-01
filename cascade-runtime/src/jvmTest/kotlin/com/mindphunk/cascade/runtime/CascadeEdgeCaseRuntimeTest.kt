@@ -182,56 +182,58 @@ class CascadeEdgeCaseRuntimeTest {
     }
 
     @Test
-    fun `Property - uneven zip and take release tickets and keep single-consumer window bounded`() = runBlocking {
-        checkAll(
-            40,
-            Arb.int(0..30),
-            Arb.int(0..30),
-            Arb.int(0..15),
-        ) { lenA, lenB, takeN ->
-            // 1. Verify uneven zip + take produces exact expected prefix
-            cascadeWithContext { ctx ->
-                val sA = ctx.memoizeStream(1, "sA") {
-                    RandomAccessSource(lenA) { it }
+    fun `Property - uneven zip and take release tickets and keep single-consumer window bounded`() {
+        runBlocking {
+            checkAll(
+                40,
+                Arb.int(0..30),
+                Arb.int(0..30),
+                Arb.int(0..15),
+            ) { lenA, lenB, takeN ->
+                // 1. Verify uneven zip + take produces exact expected prefix
+                cascadeWithContext { ctx ->
+                    val sA = ctx.memoizeStream(1, "sA") {
+                        RandomAccessSource(lenA) { it }
+                    }
+                    val sB = ctx.memoizeStream(2, "sB") {
+                        RandomAccessSource(lenB) { it * 10 }
+                    }
+                    val actual = sA.zip(sB) { a, b -> a + b }.take(takeN).awaitCollectToList(ctx)
+                    val expectedLen = minOf(lenA, lenB, takeN)
+                    val expected = (0 until expectedLen).map { it + it * 10 }
+                    assertEquals(expected, actual)
                 }
-                val sB = ctx.memoizeStream(2, "sB") {
-                    RandomAccessSource(lenB) { it * 10 }
-                }
-                val actual = sA.zip(sB) { a, b -> a + b }.take(takeN).awaitCollectToList(ctx)
-                val expectedLen = minOf(lenA, lenB, takeN)
-                val expected = (0 until expectedLen).map { it + it * 10 }
-                assertEquals(expected, actual)
-            }
 
-            // 2. Verify single-consumer GatedEvictingLog keeps maxWindowSizeObserved <= 1
-            val log = GatedEvictingLog<Int>()
-            val tid = log.registerTicket(0)
-            val producer = launch(Dispatchers.Default) {
-                for (i in 0 until lenA) {
-                    log.append(i)
+                // 2. Verify single-consumer GatedEvictingLog keeps maxWindowSizeObserved <= 1
+                val log = GatedEvictingLog<Int>()
+                val tid = log.registerTicket(0)
+                val producer = launch(Dispatchers.Default) {
+                    for (i in 0 until lenA) {
+                        log.append(i)
+                    }
+                    log.markCompleted()
                 }
-                log.markCompleted()
-            }
-            val collected = mutableListOf<Int>()
-            var idx = 0
-            try {
-                while (idx < takeN) {
-                    val res = log.readAt(tid, idx)
-                    if (res.isDone) break
-                    collected.add(res.value)
-                    idx++
-                    log.advanceTicket(tid, idx)
+                val collected = mutableListOf<Int>()
+                var idx = 0
+                try {
+                    while (idx < takeN) {
+                        val res = log.readAt(tid, idx)
+                        if (res.isDone) break
+                        collected.add(res.value)
+                        idx++
+                        log.advanceTicket(tid, idx)
+                    }
+                } finally {
+                    log.releaseTicket(tid)
                 }
-            } finally {
-                log.releaseTicket(tid)
+                producer.join()
+                assertEquals((0 until minOf(lenA, takeN)).toList(), collected)
+                assertTrue(
+                    log.maxWindowSizeObserved <= 1,
+                    "Single-consumer window should stay <= 1, observed ${log.maxWindowSizeObserved}",
+                )
+                assertEquals(0, log.currentWindowSize)
             }
-            producer.join()
-            assertEquals((0 until minOf(lenA, takeN)).toList(), collected)
-            assertTrue(
-                log.maxWindowSizeObserved <= 1,
-                "Single-consumer window should stay <= 1, observed ${log.maxWindowSizeObserved}",
-            )
-            assertEquals(0, log.currentWindowSize)
         }
     }
 }

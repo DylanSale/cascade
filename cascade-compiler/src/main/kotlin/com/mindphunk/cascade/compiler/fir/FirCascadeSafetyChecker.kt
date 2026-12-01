@@ -24,7 +24,6 @@ import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
 import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirFileChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirNamedFunctionChecker
-import org.jetbrains.kotlin.fir.analysis.checkers.directOverriddenFunctionsSafe
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirCallableReferenceAccessChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
@@ -42,6 +41,7 @@ import org.jetbrains.kotlin.fir.expressions.FirThrowExpression
 import org.jetbrains.kotlin.fir.expressions.FirTryExpression
 import org.jetbrains.kotlin.fir.expressions.FirVariableAssignment
 import org.jetbrains.kotlin.fir.expressions.arguments
+import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
 import org.jetbrains.kotlin.fir.references.toResolvedCallableSymbol
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.symbols.impl.FirAnonymousFunctionSymbol
@@ -94,25 +94,37 @@ internal object FirCascadeSafetyChecker {
                     continue
                 }
                 if (caughtFqName in broadCatchFqNames && !handledCancellationBefore) {
-                    if (!containsRethrowOfCancellation(catchClause.block)) {
+                    if (!containsRethrowOfCancellation(catchClause.block, catchClause.parameter.symbol)) {
                         reporter.reportOn(catchClause.source, CascadeDiagnostics.CANCELLATION_SWALLOWED_IN_CASCADE)
                     }
                 }
             }
         }
 
-        private fun containsRethrowOfCancellation(element: FirElement): Boolean {
-            var hasThrow = false
+        private fun containsRethrowOfCancellation(
+            element: FirElement,
+            caughtParamSymbol: org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol,
+        ): Boolean {
+            var rethrowsCaughtParam = false
             element.accept(object : FirVisitorVoid() {
                 override fun visitElement(element: FirElement) {
-                    if (!hasThrow) element.acceptChildren(this)
+                    if (!rethrowsCaughtParam) element.acceptChildren(this)
                 }
 
                 override fun visitThrowExpression(throwExpression: FirThrowExpression) {
-                    hasThrow = true
+                    val thrown = throwExpression.exception
+                    val thrownRef = (thrown as? org.jetbrains.kotlin.fir.expressions.FirPropertyAccessExpression)
+                        ?.calleeReference
+                        ?.toResolvedCallableSymbol()
+                    if (thrownRef == caughtParamSymbol) {
+                        rethrowsCaughtParam = true
+                    }
+                    if (!rethrowsCaughtParam) {
+                        super.visitThrowExpression(throwExpression)
+                    }
                 }
             })
-            return hasThrow
+            return rethrowsCaughtParam
         }
     }
 
@@ -135,8 +147,15 @@ internal object FirCascadeSafetyChecker {
             }
 
             if (fq in CASCADE_ENTRY_FQ_NAMES || fq == CASCADE_MAP_FQ_NAME) {
-                val lastArg = expression.arguments.lastOrNull()
-                val unwrappedArg = (lastArg as? FirNamedArgumentExpression)?.expression ?: lastArg
+                val expectedParamName = if (fq == CASCADE_MAP_FQ_NAME) "transform" else "block"
+                val mappedTarget = expression.resolvedArgumentMapping?.entries?.firstOrNull { (_, param) ->
+                    param.name.asString() == expectedParamName
+                }?.key
+                val namedTarget = expression.argumentList.arguments.firstOrNull { arg ->
+                    (arg as? FirNamedArgumentExpression)?.name?.asString() == expectedParamName
+                }
+                val targetArg = mappedTarget ?: namedTarget ?: expression.arguments.lastOrNull()
+                val unwrappedArg = (targetArg as? FirNamedArgumentExpression)?.expression ?: targetArg
                 if (unwrappedArg !is FirAnonymousFunctionExpression) {
                     reporter.reportOn(expression.source, CascadeDiagnostics.CASCADE_LAMBDA_LITERAL_REQUIRED)
                 }
@@ -160,9 +179,7 @@ internal object FirCascadeSafetyChecker {
         context(context: CheckerContext, reporter: DiagnosticReporter)
         override fun check(declaration: FirNamedFunction) {
             val hasDirectCascade = declaration.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)
-            val overridesCascade = declaration.symbol.directOverriddenFunctionsSafe(context).any {
-                it.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)
-            }
+            val overridesCascade = declaration.symbol.hasTransitiveCascadeAnnotation(context)
 
             if ((hasDirectCascade || overridesCascade) && declaration.isSuspend) {
                 reporter.reportOn(declaration.source, CascadeDiagnostics.CASCADE_CANNOT_BE_SUSPEND)

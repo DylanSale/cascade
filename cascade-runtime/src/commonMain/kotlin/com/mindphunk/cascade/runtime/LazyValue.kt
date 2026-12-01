@@ -79,7 +79,9 @@ internal class LazyValueImpl<T>(
 ) : LazyValue<T> {
 
     private val lock = CascadeLock()
-    private var deferred: Deferred<T>? = null
+
+    @Volatile
+    private var deferred: CompletableDeferred<T>? = null
     private var reservedTickets: List<StreamTicket<*>>? = null
     private var completed: Boolean = false
     private val waiters = ArrayList<RoundWaitToken>()
@@ -103,7 +105,12 @@ internal class LazyValueImpl<T>(
         drained
     }
 
-    fun prefetchWithTrace(context: GraphContext, callerTrace: List<String>): Deferred<T> {
+    fun prefetchWithTrace(
+        context: GraphContext,
+        callerTrace: List<String>,
+        callerSpanId: Int? = null,
+    ): Deferred<T> {
+        deferred?.let { return it }
         val resultDeferred: CompletableDeferred<T>
         val childTrace: List<String>
         val depsToPrefetch: List<LazyValue<*>>
@@ -122,14 +129,14 @@ internal class LazyValueImpl<T>(
             depsToPrefetch = prefetchDeps()
             traceForJob = parentTracePrefix
             resultDeferred = CompletableDeferred()
-            deferred = resultDeferred
-            spanId = profiler?.startNodeSpan(location = location, parentSpanId = null)
+            spanId = profiler?.startNodeSpan(location = location, parentSpanId = callerSpanId)
             profileSpanId = spanId
+            deferred = resultDeferred
         }
         // Recurse into dependencies OUTSIDE withLock(lock) to prevent AB-BA monitor deadlocks
         for (dep in depsToPrefetch) {
             if (dep is LazyValueImpl<*>) {
-                dep.prefetchWithTrace(context, childTrace)
+                dep.prefetchWithTrace(context, childTrace, callerSpanId = spanId)
             } else {
                 dep.prefetch(context)
             }
@@ -170,6 +177,9 @@ internal class LazyValueImpl<T>(
             }
             job.invokeOnCompletion { cause ->
                 if (!resultDeferred.isCompleted) {
+                    if (profiler != null && spanId != null) {
+                        profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
+                    }
                     val cancelCause = cause as? CancellationException
                         ?: CancellationException("Cascade node cancelled", cause)
                     resultDeferred.cancel(cancelCause)
@@ -221,8 +231,16 @@ internal class LazyValueImpl<T>(
                 }
             }
         }
-        job.invokeOnCompletion {
+        job.invokeOnCompletion { cause ->
             drainWaitersOnCompletion().forEach { it.transferToActive() }
+            if (!resultDeferred.isCompleted) {
+                if (profiler != null && spanId != null) {
+                    profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
+                }
+                val cancelCause = cause as? CancellationException
+                    ?: CancellationException("Cascade node cancelled", cause)
+                resultDeferred.cancel(cancelCause)
+            }
             if (taskFinished.compareAndSet(false, true)) {
                 coordinator?.onTaskFinished()
             }
@@ -237,25 +255,30 @@ internal class LazyValueImpl<T>(
         return ValueGateImpl(this, context, tickets)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     override suspend fun await(): T {
-        val def = prefetch(context)
+        val def = deferred
         val defaultCtx = context as? DefaultGraphContext
-        // Preserve Kotlin suspend tail-call optimization (0 B allocation) on hot cache hits
-        if (defaultCtx?.profiler == null && def.isCompleted) {
-            return def.await()
+        // Preserve Kotlin suspend tail-call optimization (0 B allocation) on hot cache hits:
+        // getCompleted() is synchronous, leaving awaitSlowPath as the sole tail-position suspend call.
+        if (def != null && defaultCtx?.profiler == null && def.isCompleted) {
+            return def.getCompleted()
         }
         return awaitSlowPath(def, defaultCtx)
     }
 
-    private suspend fun awaitSlowPath(def: Deferred<T>, defaultCtx: DefaultGraphContext?): T {
+    private suspend fun awaitSlowPath(existingDef: CompletableDeferred<T>?, defaultCtx: DefaultGraphContext?): T {
         val profiler = defaultCtx?.profiler
+        val callerSpanId = if (profiler != null) {
+            coroutineContext[CascadeTraceElement.Key]?.currentSpanId
+        } else {
+            null
+        }
+        val def: Deferred<T> = existingDef ?: prefetchWithTrace(context, emptyList(), callerSpanId = callerSpanId)
         if (profiler != null) {
             val depSpanId = profileSpanId
-            if (depSpanId != null) {
-                val callerSpanId = coroutineContext[CascadeTraceElement.Key]?.currentSpanId
-                if (callerSpanId != null) {
-                    profiler.recordDependency(consumerSpanId = callerSpanId, dependencySpanId = depSpanId)
-                }
+            if (depSpanId != null && callerSpanId != null) {
+                profiler.recordDependency(consumerSpanId = callerSpanId, dependencySpanId = depSpanId)
             }
         }
         if (def.isCompleted) {

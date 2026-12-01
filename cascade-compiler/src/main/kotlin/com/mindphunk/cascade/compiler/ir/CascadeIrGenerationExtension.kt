@@ -20,6 +20,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
@@ -34,14 +35,16 @@ import org.jetbrains.kotlin.name.FqName
 
 /**
  * K2 IR lowering pipeline for pure non-suspending `@Cascade` DAGs:
- * 1. Module-wide acyclic call-graph check across all `@Cascade` and implicit `= cascadeLeaf { ... }` functions.
+ * 1. Module-wide acyclic call-graph check & pre-lowering IR snapshot across all `@Cascade`
+ *    (including transitive overrides) and implicit `= cascadeLeaf { ... }` functions.
  * 2. Optional [CascadeDagExporter]: when [dagOutputDir] is configured (automatically by the Gradle
  *    plugin), exports static DAG nodes, edges, and source file/line metadata to JSON for diagram generation.
  * 3. [CascadePureDagLowering]: rewrites pure `@Cascade` functions to implicit `LazyValue<T>`
  *    signatures with hidden `$context`/`$key`, lowers `cascadeLeaf`, `LazyProduct` (`Pair`/`Triple`/`data class`),
- *    `cascadeMap`, `tapWithLazy`, `@Memoize`, lazy `if`/`when`, and `cascade { ... }` / `cascadeProfiled { ... }` roots.
- * 4. Optional [CascadeIrVerifier]: when [verifyIr] is enabled, invokes Lean 4's `cascade_verify`
- *    tactic to machine-check the pure DAG lowering invariants at compile time.
+ *    `cascadeMap`, `tapWithLazy`, `@Memoize`, lazy `if`/`when`/`try`, and `cascade { ... }` / `cascadeProfiled { ... }` roots.
+ * 4. Optional [CascadeIrVerifier]: when [verifyIr] is enabled, extracts real lowered IR facts
+ *    (call graph, signatures, node prefetch/await dependencies, `LazyProduct` projections, `@Memoize`
+ *    key tuples) and invokes Lean 4's `pure_dag_verify` tactic to machine-check them.
  */
 internal class CascadeIrGenerationExtension(
     private val verifyIr: Boolean = false,
@@ -51,22 +54,38 @@ internal class CascadeIrGenerationExtension(
 ) : IrGenerationExtension {
 
     override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
-        checkAcyclicCascadeCallGraph(moduleFragment)
+        val snapshot = checkAcyclicCascadeCallGraphAndSnapshot(moduleFragment)
         if (!dagOutputDir.isNullOrBlank()) {
             CascadeDagExporter(dagOutputDir).export(moduleFragment)
         }
         CascadePureDagLowering(pluginContext).lower(moduleFragment)
 
         if (verifyIr) {
-            CascadeIrVerifier(leanBinary, leanProofDir).verifyModule(moduleFragment)
+            CascadeIrVerifier(leanBinary, leanProofDir).verifyModule(moduleFragment, snapshot)
         }
     }
 
     @OptIn(UnsafeDuringIrConstructionAPI::class)
-    private fun checkAcyclicCascadeCallGraph(moduleFragment: IrModuleFragment) {
+    private fun hasTransitiveCascadeAnnotation(
+        fn: IrSimpleFunction,
+        cascadeFq: FqName,
+        visited: MutableSet<IrSimpleFunctionSymbol> = mutableSetOf(),
+    ): Boolean {
+        if (!visited.add(fn.symbol)) return false
+        if (fn.hasAnnotation(cascadeFq)) return true
+        return fn.overriddenSymbols.any { superSym ->
+            superSym.isBound && hasTransitiveCascadeAnnotation(superSym.owner, cascadeFq, visited)
+        }
+    }
+
+    @OptIn(UnsafeDuringIrConstructionAPI::class)
+    private fun checkAcyclicCascadeCallGraphAndSnapshot(
+        moduleFragment: IrModuleFragment,
+    ): PreLoweringModuleSnapshot {
         val cascadeFq = FqName("com.mindphunk.cascade.runtime.Cascade")
         val cascadeLeafFq = FqName("com.mindphunk.cascade.runtime.cascadeLeaf")
-        val cascadeFns = mutableMapOf<IrSimpleFunctionSymbol, IrSimpleFunction>()
+        val memoizeFq = FqName("com.mindphunk.cascade.runtime.Memoize")
+        val cascadeFns = linkedMapOf<IrSimpleFunctionSymbol, IrSimpleFunction>()
 
         moduleFragment.acceptChildrenVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
@@ -77,17 +96,19 @@ internal class CascadeIrGenerationExtension(
                 val isLeaf = (declaration.body as? IrBlockBody)?.statements?.singleOrNull()
                     ?.let { (it as? IrReturn)?.value as? IrCall }
                     ?.symbol?.owner?.fqNameWhenAvailable == cascadeLeafFq
-                if (declaration.hasAnnotation(cascadeFq) || isLeaf) {
+                if (hasTransitiveCascadeAnnotation(declaration, cascadeFq) || isLeaf) {
                     cascadeFns[declaration.symbol] = declaration
                 }
                 super.visitSimpleFunction(declaration)
             }
         })
-        if (cascadeFns.isEmpty()) return
+        if (cascadeFns.isEmpty()) {
+            return PreLoweringModuleSnapshot(emptyList(), emptyList())
+        }
 
-        val edges = mutableMapOf<IrSimpleFunctionSymbol, MutableSet<IrSimpleFunctionSymbol>>()
+        val edges = linkedMapOf<IrSimpleFunctionSymbol, MutableSet<IrSimpleFunctionSymbol>>()
         for ((sym, fn) in cascadeFns) {
-            val callees = mutableSetOf<IrSimpleFunctionSymbol>()
+            val callees = linkedSetOf<IrSimpleFunctionSymbol>()
             fn.body?.acceptChildrenVoid(object : IrVisitorVoid() {
                 override fun visitElement(element: IrElement) {
                     element.acceptChildrenVoid(this)
@@ -137,5 +158,31 @@ internal class CascadeIrGenerationExtension(
                 dfs(sym)
             }
         }
+
+        val orderedSyms = cascadeFns.keys.toList()
+        val symToIdx = orderedSyms.withIndex().associate { (i, s) -> s to i }
+        val fnSnapshots = orderedSyms.map { sym ->
+            val fn = cascadeFns.getValue(sym)
+            val origParamCount = fn.parameters.count {
+                it.kind == IrParameterKind.Regular || it.kind == IrParameterKind.ExtensionReceiver
+            }
+            val hasDispatch = fn.parameters.any { it.kind == IrParameterKind.DispatchReceiver }
+            PreLoweringFnSnapshot(
+                symbol = sym,
+                name = fn.name.asString(),
+                origParamCount = origParamCount,
+                hasDispatchReceiver = hasDispatch,
+                isMemoized = fn.hasAnnotation(memoizeFq),
+            )
+        }
+        val indexedEdges = mutableListOf<Pair<Int, Int>>()
+        for ((caller, callees) in edges) {
+            val u = symToIdx.getValue(caller)
+            for (callee in callees) {
+                val v = symToIdx.getValue(callee)
+                indexedEdges.add(u to v)
+            }
+        }
+        return PreLoweringModuleSnapshot(fnSnapshots, indexedEdges)
     }
 }

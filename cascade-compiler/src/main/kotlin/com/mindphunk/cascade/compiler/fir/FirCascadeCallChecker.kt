@@ -20,6 +20,7 @@ import org.jetbrains.kotlin.diagnostics.DiagnosticReporter
 import org.jetbrains.kotlin.diagnostics.reportOn
 import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
 import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
+import org.jetbrains.kotlin.fir.analysis.checkers.directOverriddenFunctionsSafe
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
@@ -62,12 +63,28 @@ internal fun FirFunctionSymbol<*>.isImplicitCascadeLeaf(): Boolean {
     return fn.isCascadeLeafFunction()
 }
 
+@OptIn(SymbolInternals::class)
+internal fun FirFunctionSymbol<*>.hasTransitiveCascadeAnnotation(
+    context: CheckerContext,
+    visited: MutableSet<FirFunctionSymbol<*>> = mutableSetOf(),
+): Boolean {
+    if (!visited.add(this)) return false
+    if (hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)) return true
+    if (this is org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol) {
+        val overridden = with(context) { directOverriddenFunctionsSafe() }
+        if (overridden.any { it.hasTransitiveCascadeAnnotation(context, visited) }) return true
+    }
+    return false
+}
+
 /**
  * Returns true if the current FIR checker position is inside:
- * - a `@Cascade` function,
+ * - a `@Cascade` function (or transitive override / implicit `= cascadeLeaf { ... }` function),
  * - an anonymous lambda whose parameter/function type is annotated with `@Cascade`
- *   (including `cascade { ... }`, `cascadeProfiled { ... }`, and `cascadeMap { ... }`), or
- * - a `cascade { ... }` / `cascadeProfiled { ... }` call.
+ *   (including `cascade { ... }`, `cascadeProfiled { ... }`, and `cascadeMap { ... }`).
+ *
+ * Non-lambda arguments of `cascade(...)` (such as `stallThresholdMs = ...`) are NOT inside
+ * Cascade context.
  */
 @OptIn(SymbolInternals::class)
 internal fun isInsideCascadeContext(context: CheckerContext, currentCall: FirFunctionCall? = null): Boolean {
@@ -80,23 +97,37 @@ internal fun isInsideCascadeContext(context: CheckerContext, currentCall: FirFun
                     }
             }
 
-            is FirFunctionSymbol<*> -> decl.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session) || decl.isImplicitCascadeLeaf()
+            is FirFunctionSymbol<*> -> decl.hasTransitiveCascadeAnnotation(context) || decl.isImplicitCascadeLeaf()
 
             else -> false
         }
     }
     if (inAnnotatedDecl) return true
 
+    // Fallback: check whether an enclosing anonymous lambda is passed as a @Cascade-typed parameter
+    // (never treat non-lambda arguments like `stallThresholdMs = ...` as Cascade context).
+    val enclosingLambdas = context.containingDeclarations
+        .filterIsInstance<FirAnonymousFunctionSymbol>()
+        .map { it.fir }
+        .toSet()
+    if (enclosingLambdas.isEmpty()) return false
+
     return context.callsOrAssignments.any { call ->
         val fnCall = call as? FirFunctionCall ?: return@any false
         if (fnCall === currentCall) return@any false
         val callee = fnCall.calleeReference.toResolvedCallableSymbol() ?: return@any false
-        if (callee.callableId?.asSingleFqName() in CASCADE_ENTRY_FQ_NAMES) return@any true
-        (callee as? FirFunctionSymbol<*>)?.valueParameterSymbols?.any { param ->
+        val isEntry = callee.callableId?.asSingleFqName() in CASCADE_ENTRY_FQ_NAMES
+        val hasCascadeLambdaParam = isEntry || (callee as? FirFunctionSymbol<*>)?.valueParameterSymbols?.any { param ->
             param.resolvedReturnTypeRef.coneType.customAnnotations.any {
                 it.annotationTypeRef.coneType.classId == CASCADE_ANNOTATION_CLASS_ID
             }
         } == true
+        if (!hasCascadeLambdaParam) return@any false
+        fnCall.argumentList.arguments.any { arg ->
+            val unwrapped = (arg as? org.jetbrains.kotlin.fir.expressions.FirNamedArgumentExpression)?.expression ?: arg
+            val anon = (unwrapped as? org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression)?.anonymousFunction
+            anon != null && anon in enclosingLambdas
+        }
     }
 }
 
@@ -110,7 +141,7 @@ internal object FirCascadeCallChecker : FirFunctionCallChecker(MppCheckerKind.Co
     override fun check(expression: FirFunctionCall) {
         val calleeSymbol = expression.calleeReference.toResolvedCallableSymbol() ?: return
         val isCascadeTarget = calleeSymbol.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session) ||
-            (calleeSymbol is FirFunctionSymbol<*> && calleeSymbol.isImplicitCascadeLeaf())
+            (calleeSymbol is FirFunctionSymbol<*> && (calleeSymbol.hasTransitiveCascadeAnnotation(context) || calleeSymbol.isImplicitCascadeLeaf()))
         if (!isCascadeTarget) return
 
         if (!isInsideCascadeContext(context, expression)) {

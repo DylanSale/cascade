@@ -46,8 +46,6 @@ internal actual class CascadeAtomicInt actual constructor(initial: Int) {
 internal actual class CascadeAtomicBoolean actual constructor(initial: Boolean) {
     private var value: Boolean = initial
 
-    actual fun get(): Boolean = value
-
     actual fun compareAndSet(expected: Boolean, newValue: Boolean): Boolean {
         if (value == expected) {
             value = newValue

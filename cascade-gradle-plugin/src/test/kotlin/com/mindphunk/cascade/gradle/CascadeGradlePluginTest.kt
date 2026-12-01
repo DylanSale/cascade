@@ -118,4 +118,44 @@ class CascadeGradlePluginTest {
         assertTrue(mmd.contains("-. if/when .->"), "Expected dashed conditional edge in Mermaid")
         assertTrue(mmd.contains("-- fan-out -->"), "Expected fan-out edge label in Mermaid")
     }
+
+    @Test
+    fun `cascadeDagDiagram parses JSON nodes and edges whose paths or locations contain curly braces`() {
+        val tempDir = Files.createTempDirectory("cascade-gradle-braces-test").toFile()
+        val projectDir = File(tempDir, "svc").apply { mkdirs() }
+        val srcFile = File(projectDir, "src/{v1}/ShopDag.kt").apply {
+            parentFile.mkdirs()
+            writeText("// source in braced dir")
+        }
+        val metaDir = File(tempDir, "metadata").apply { mkdirs() }
+        val outDir = File(tempDir, "reports/cascade-dag")
+
+        val escapedPath = srcFile.absolutePath.replace("\\", "\\\\")
+        File(metaDir, "svc.cascade-dag.json").writeText(
+            """
+            {
+              "module": "svc",
+              "nodes": [
+                {"id": "shop.{run}", "name": "ShopDag.{run}", "fqName": "shop.{run}", "kind": "ROOT", "filePath": "$escapedPath", "line": 10, "column": 1, "location": "ShopDag.{run}"},
+                {"id": "shop.leaf", "name": "ShopDag.leaf", "fqName": "shop.leaf", "kind": "LEAF", "filePath": "$escapedPath", "line": 20, "column": 1, "location": "ShopDag.leaf"}
+              ],
+              "edges": [
+                {"from": "shop.{run}", "to": "shop.leaf", "callFilePath": "$escapedPath", "callLine": 12, "conditional": false, "fanOut": false}
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        val project = ProjectBuilder.builder().withName("svc").withProjectDir(projectDir).build()
+        project.pluginManager.apply(CascadeGradlePlugin::class.java)
+        val task = project.tasks.named(CascadeGradlePlugin.DAG_DIAGRAM_TASK_NAME, CascadeDagDiagramTask::class.java).get()
+        task.metadataDirs.from(metaDir)
+        task.outputDir.set(outDir)
+        task.generate()
+
+        val mmd = File(outDir, "cascade-dag.mmd").readText()
+        assertTrue(mmd.contains("ShopDag.{run}"), "Expected braced root node in Mermaid output, got:\n$mmd")
+        assertTrue(mmd.contains("ShopDag.leaf"), "Expected leaf node in Mermaid output, got:\n$mmd")
+        assertTrue(mmd.contains("-->"), "Expected edge from braced root to leaf in Mermaid output, got:\n$mmd")
+    }
 }

@@ -597,7 +597,6 @@ internal class CascadeProfileCollector {
         }
 
         // Backward pass: latest finish (LF), latest start (LS), and slack (LS - ES)
-        val lf = HashMap<Int, Long>(topoOrder.size)
         val ls = HashMap<Int, Long>(topoOrder.size)
         val slackById = HashMap<Int, Long>(topoOrder.size)
         for (id in topoOrder.asReversed()) {
@@ -608,7 +607,6 @@ internal class CascadeProfileCollector {
                 dependents.minOf { ls[it] ?: dagMakespan }
             }
             val latestStart = latestFinish - (durationById[id] ?: 0L)
-            lf[id] = latestFinish
             ls[id] = latestStart
             slackById[id] = maxOf(0L, latestStart - (es[id] ?: 0L))
         }

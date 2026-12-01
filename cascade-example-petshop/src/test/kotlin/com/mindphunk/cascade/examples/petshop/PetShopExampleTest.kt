@@ -250,4 +250,18 @@ class PetShopExampleTest {
             assertTrue(dagHtml.contains("id=\"dag-svg\""))
         }
     }
+
+    @Test
+    fun `PetShopSseServer close shuts down its backing ExecutorService`() {
+        val backends = PetShopBackends(catalogSize = 10, simulatedRpcDelayMs = 1L)
+        val service = PetShopDagService(backends)
+        val server = PetShopSseServer(service, port = 0)
+        server.start()
+        val serverField = PetShopSseServer::class.java.getDeclaredField("server").apply { isAccessible = true }
+        val httpServer = serverField.get(server) as com.sun.net.httpserver.HttpServer
+        val executor = httpServer.executor as java.util.concurrent.ExecutorService
+        assertFalse(executor.isShutdown, "Executor must be running before close()")
+        server.close()
+        assertTrue(executor.isShutdown, "ExecutorService must be shut down after PetShopSseServer.close()")
+    }
 }

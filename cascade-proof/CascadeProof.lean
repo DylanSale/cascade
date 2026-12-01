@@ -257,6 +257,23 @@ theorem skip_add {α : Type} (a b : Nat) (xs : List α) :
     List.drop b (List.drop a xs) = List.drop (a + b) xs := by
   simp [List.drop_drop]
 
+/-- **Theorem (TakeWarmStream Skip-Take Law)**:
+Skipping `s` elements from `take n xs` equals taking `n - s` elements after skipping `s` from `xs`
+(matches `TakeWarmStream.openCursor.skip(count)` clamping to `limit - taken`). -/
+theorem take_skip_comm {α : Type} (s n : Nat) (xs : List α) :
+    List.drop s (List.take n xs) = List.take (n - s) (List.drop s xs) := by
+  induction xs generalizing s n with
+  | nil => simp
+  | cons x xs ih =>
+    cases s with
+    | zero => simp
+    | succ s' =>
+      cases n with
+      | zero => simp
+      | succ n' =>
+        simp only [List.take_succ_cons, List.drop_succ_cons, Nat.succ_sub_succ_eq_sub]
+        exact ih s' n'
+
 /-! ## GatedEvictingLog Bounds Safety, Concurrent Step Invariance & Zero-Leak Flush -/
 
 structure EvictingLogState where
@@ -292,15 +309,33 @@ def releaseAllTickets (s : EvictingLogState) : EvictingLogState where
 theorem evicting_log_release_all_empty (s : EvictingLogState) :
     (releaseAllTickets s).bufLen = 0 := rfl
 
-/-- Atomic producer `append` step on `GatedEvictingLog`. -/
-def logAppend (s : EvictingLogState) : EvictingLogState where
-  baseOffset := s.baseOffset
-  totalEmitted := s.totalEmitted + 1
-  bufLen := s.bufLen + 1
-  tickets := s.tickets
-  invBuf := by have := s.invBuf; have := s.invBase; omega
-  invBase := by have := s.invBase; omega
-  invTickets := s.invTickets
+/-- Atomic producer `append` step on `GatedEvictingLog`.
+When no consumers hold tickets (`tickets = []`), items are discarded immediately (`bufLen = 0`),
+matching `GatedEvictingLog.append` in `WarmStream.kt`. -/
+def logAppend (s : EvictingLogState) : EvictingLogState :=
+  if s.tickets.isEmpty then
+    { baseOffset := s.totalEmitted + 1
+      totalEmitted := s.totalEmitted + 1
+      bufLen := 0
+      tickets := []
+      invBuf := by omega
+      invBase := Nat.le_refl _
+      invTickets := by intro _ h; cases h }
+  else
+    { baseOffset := s.baseOffset
+      totalEmitted := s.totalEmitted + 1
+      bufLen := s.bufLen + 1
+      tickets := s.tickets
+      invBuf := by have := s.invBuf; have := s.invBase; omega
+      invBase := by have := s.invBase; omega
+      invTickets := s.invTickets }
+
+/-- **Theorem (Zero-Consumer Discard Safety)**:
+Appending an item when no consumer holds an active ticket (`s.tickets = []`) discards it
+immediately and keeps `bufLen = 0` (preventing unbounded memory growth on untapped logs). -/
+theorem evicting_log_append_no_consumers_zero_buf (s : EvictingLogState) (hEmpty : s.tickets = []) :
+    (logAppend s).bufLen = 0 := by
+  simp [logAppend, hEmpty]
 
 /-- Atomic consumer `registerTicket` at the current `baseOffset`. -/
 def logRegisterTicket (s : EvictingLogState) : EvictingLogState where
@@ -789,5 +824,276 @@ theorem pure_dag_memo_deduplicates (s : PureMemoState) (k : Nat) :
   split
   · simp
   · simp
+
+/-! ## BatchGroup Nullable-Value Presence Soundness -/
+
+/-- Key-presence-aware lookup matching `BatchGroupScheduler.flushBatch` (`results.containsKey(key)`). -/
+def batchResolveKey {K V : Type} [DecidableEq K] (results : List (K × Option V)) (k : K) :
+    Except Err (Option V) :=
+  match results.lookup k with
+  | some v => .ok v
+  | none => .error 1
+
+/-- **Theorem (BatchGroup Nullable-Value Preservation)**:
+When a batch map contains key `k` mapped to `none` (Kotlin `null`), `batchResolveKey` returns
+`.ok none` rather than failing with a missing-key error. -/
+theorem batch_resolve_present_null {K V : Type} [DecidableEq K] (k : K) (rest : List (K × Option V)) :
+    batchResolveKey ((k, none) :: rest) k = .ok none := by
+  simp [batchResolveKey, List.lookup]
+
+theorem batch_resolve_absent_fails {K V : Type} [DecidableEq K] (k : K) :
+    batchResolveKey ([] : List (K × Option V)) k = .error 1 := rfl
+
+/-! ## Pure Non-Suspending DAG Translation Validation (Real IR Certificates) -/
+
+/-- Directed edge reachability of length ≥ 1 in a graph represented by an edge list. -/
+inductive Reachable (edges : List (Nat × Nat)) : Nat → Nat → Prop where
+  | edge {u v : Nat} : (u, v) ∈ edges → Reachable edges u v
+  | trans {u v w : Nat} : (u, v) ∈ edges → Reachable edges v w → Reachable edges u w
+
+/-- Rank lookup with default 0. -/
+def rankOf (ranks : List Nat) (u : Nat) : Nat :=
+  ranks.getD u 0
+
+/-- Every directed edge `(u, v)` stays in node bounds and strictly increases topological rank. -/
+def edgeStrictlyRanked (numNodes : Nat) (ranks : List Nat) (e : Nat × Nat) : Bool :=
+  (e.1 < numNodes) && (e.2 < numNodes) && (rankOf ranks e.1 < rankOf ranks e.2)
+
+/-- Decidable check certifying that `ranks` is a valid strict topological ordering of `edges`. -/
+def checkAcyclicGraph (numNodes : Nat) (edges : List (Nat × Nat)) (ranks : List Nat) : Bool :=
+  edges.all (edgeStrictlyRanked numNodes ranks)
+
+private theorem reachable_rank_lt {numNodes : Nat} {edges : List (Nat × Nat)} {ranks : List Nat}
+    (h : checkAcyclicGraph numNodes edges ranks = true) {u v : Nat}
+    (hreach : Reachable edges u v) :
+    rankOf ranks u < rankOf ranks v := by
+  have hall : ∀ e ∈ edges, edgeStrictlyRanked numNodes ranks e = true := by
+    simpa [checkAcyclicGraph, List.all_eq_true] using h
+  induction hreach with
+  | edge hmem =>
+    have he := hall _ hmem
+    simp [edgeStrictlyRanked, Bool.and_eq_true] at he
+    exact he.2
+  | trans hmem _ ih =>
+    have he := hall _ hmem
+    simp [edgeStrictlyRanked, Bool.and_eq_true] at he
+    exact Nat.lt_trans he.2 ih
+
+/-- **Theorem (Graph Acyclicity Soundness)**:
+If every directed edge `(u, v)` strictly increases its topological rank witness `ranks`,
+then no node can reach itself via any non-empty directed path (strictly acyclic DAG). -/
+theorem verifyAcyclicGraph_sound {numNodes : Nat} {edges : List (Nat × Nat)} {ranks : List Nat}
+    (h : checkAcyclicGraph numNodes edges ranks = true) :
+    ∀ u, ¬ Reachable edges u u := by
+  intro u hloop
+  exact Nat.lt_irrefl _ (reachable_rank_lt h hloop)
+
+/-- Projecting a list of field indices on an `n`-field `LazyProduct`. -/
+def LazyProductState.projectMany {n : Nat} (s : LazyProductState n) : List Nat → LazyProductState n
+  | [] => s
+  | idx :: rest =>
+    let s' := if h : idx < n then s.projectAndAwait ⟨idx, h⟩ else s
+    s'.projectMany rest
+
+/-- **Theorem (Multi-Projection Sibling Pruning)**:
+Projecting any list of field indices `projected` from a freshly constructed `n`-field
+`LazyProduct` leaves every unprojected sibling field `j ∉ projected` unevaluated (`false`). -/
+theorem lazy_product_multi_project_prunes_unprojected {n : Nat}
+    (projected : List Nat) (j : Fin n) (hnot : j.val ∉ projected) :
+    ((LazyProductState.initial n).projectMany projected).evaluated j = false := by
+  suffices ∀ s : LazyProductState n, s.evaluated j = false →
+      (s.projectMany projected).evaluated j = false by
+    exact this (LazyProductState.initial n) rfl
+  induction projected with
+  | nil => intro s hs; exact hs
+  | cons idx rest ih =>
+    intro s hs
+    simp only [List.mem_cons, not_or] at hnot
+    simp only [LazyProductState.projectMany]
+    apply ih hnot.2
+    split
+    · rename_i hlt
+      simp only [LazyProductState.projectAndAwait]
+      have hne : j ≠ ⟨idx, hlt⟩ := by
+        intro heq
+        apply hnot.1
+        exact congrArg Fin.val heq
+      simp [hne, hs]
+    · exact hs
+
+/-- Concrete per-`GraphContext.node(...)` obligation extracted directly from lowered Kotlin IR. -/
+structure PureDagNodeObl where
+  nodeId : Nat
+  prefetchDeps : List Nat
+  uncondAwaitedDeps : List Nat
+  condOnlyAwaitedDeps : List Nat
+  deriving Repr, DecidableEq
+
+/-- Check that a lowered `GraphContext.node` has no self-prefetch, prefetches all unconditionally
+awaited dependencies, and never speculatively prefetches conditional-only branch dependencies. -/
+def checkPureDagNode (n : PureDagNodeObl) : Bool :=
+  (!n.prefetchDeps.contains n.nodeId) &&
+  n.uncondAwaitedDeps.all (fun d => n.prefetchDeps.contains d) &&
+  n.condOnlyAwaitedDeps.all (fun d => !n.prefetchDeps.contains d)
+
+def PureDagNodeValid (n : PureDagNodeObl) : Prop :=
+  n.nodeId ∉ n.prefetchDeps ∧
+  (∀ d ∈ n.uncondAwaitedDeps, d ∈ n.prefetchDeps) ∧
+  (∀ d ∈ n.condOnlyAwaitedDeps, d ∉ n.prefetchDeps)
+
+theorem verifyPureDagNode_sound {n : PureDagNodeObl} (h : checkPureDagNode n = true) :
+    PureDagNodeValid n := by
+  simp only [checkPureDagNode, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true] at h
+  refine ⟨?_, ?_, ?_⟩
+  · intro hmem
+    have hc : n.prefetchDeps.contains n.nodeId = true := by simpa using hmem
+    rw [h.1.1] at hc
+    cases hc
+  · intro d hd
+    have hc := h.1.2 d hd
+    simpa using hc
+  · intro d hd hmem
+    have hnot : n.prefetchDeps.contains d = false := h.2 d hd
+    have hc : n.prefetchDeps.contains d = true := by simpa using hmem
+    rw [hnot] at hc
+    cases hc
+
+/-- Concrete `LazyProduct` + `projectLazyField` obligation extracted directly from lowered IR. -/
+structure LazyProductObl where
+  arity : Nat
+  projectedIndices : List Nat
+  deriving Repr, DecidableEq
+
+def checkLazyProductObl (lp : LazyProductObl) : Bool :=
+  (0 < lp.arity) && lp.projectedIndices.all (fun idx => idx < lp.arity)
+
+def LazyProductOblValid (lp : LazyProductObl) : Prop :=
+  0 < lp.arity ∧
+  (∀ idx ∈ lp.projectedIndices, idx < lp.arity) ∧
+  (∀ j : Fin lp.arity, j.val ∉ lp.projectedIndices →
+    ((LazyProductState.initial lp.arity).projectMany lp.projectedIndices).evaluated j = false)
+
+theorem verifyLazyProductObl_sound {lp : LazyProductObl} (h : checkLazyProductObl lp = true) :
+    LazyProductOblValid lp := by
+  simp only [checkLazyProductObl, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  refine ⟨h.1, h.2, ?_⟩
+  intro j hnot
+  exact lazy_product_multi_project_prunes_unprojected lp.projectedIndices j hnot
+
+/-- Concrete `@Memoize` / `memoizeLazyValue` obligation extracted directly from lowered IR. -/
+structure MemoObl where
+  expectedArgCount : Nat
+  allReturnsWrapped : Bool
+  actualArgCounts : List Nat
+  deriving Repr, DecidableEq
+
+def checkMemoObl (m : MemoObl) : Bool :=
+  m.allReturnsWrapped &&
+  (!m.actualArgCounts.isEmpty) &&
+  m.actualArgCounts.all (fun c => c == m.expectedArgCount)
+
+def MemoOblValid (m : MemoObl) : Prop :=
+  m.allReturnsWrapped = true ∧
+  m.actualArgCounts ≠ [] ∧
+  (∀ c ∈ m.actualArgCounts, c = m.expectedArgCount)
+
+theorem verifyMemoObl_sound {m : MemoObl} (h : checkMemoObl m = true) :
+    MemoOblValid m := by
+  simp only [checkMemoObl, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
+    beq_iff_eq] at h
+  refine ⟨h.1.1, ?_, h.2⟩
+  intro hempty
+  rw [hempty] at h
+  simp at h
+
+/-- Concrete per-function Pure DAG IR certificate extracted from before/after IR of a `@Cascade` function. -/
+structure PureDagFnObl where
+  isNonSuspend : Bool
+  returnsLazyValue : Bool
+  hasContextParam : Bool
+  hasKeyParam : Bool
+  origParamCount : Nat
+  liftedLazyParamCount : Nat
+  numVars : Nat
+  varRanks : List Nat
+  nodes : List PureDagNodeObl
+  lazyProducts : List LazyProductObl
+  memo : Option MemoObl
+  deriving Repr, DecidableEq
+
+/-- Directed intra-function dependency edges `(depVar, nodeId)` across all nodes in a function. -/
+def fnNodeEdges (nodes : List PureDagNodeObl) : List (Nat × Nat) :=
+  nodes.flatMap (fun n => n.prefetchDeps.map (fun d => (d, n.nodeId)))
+
+def checkPureDagFn (f : PureDagFnObl) : Bool :=
+  f.isNonSuspend &&
+  f.returnsLazyValue &&
+  f.hasContextParam &&
+  f.hasKeyParam &&
+  (f.origParamCount == f.liftedLazyParamCount) &&
+  checkAcyclicGraph f.numVars (fnNodeEdges f.nodes) f.varRanks &&
+  f.nodes.all checkPureDagNode &&
+  f.lazyProducts.all checkLazyProductObl &&
+  match f.memo with
+  | none => true
+  | some m => checkMemoObl m
+
+def PureDagFnValid (f : PureDagFnObl) : Prop :=
+  f.isNonSuspend = true ∧
+  f.returnsLazyValue = true ∧
+  f.hasContextParam = true ∧
+  f.hasKeyParam = true ∧
+  f.origParamCount = f.liftedLazyParamCount ∧
+  (∀ u, ¬ Reachable (fnNodeEdges f.nodes) u u) ∧
+  (∀ n ∈ f.nodes, PureDagNodeValid n) ∧
+  (∀ lp ∈ f.lazyProducts, LazyProductOblValid lp) ∧
+  (∀ m, f.memo = some m → MemoOblValid m)
+
+theorem verifyPureDagFn_sound {f : PureDagFnObl} (h : checkPureDagFn f = true) :
+    PureDagFnValid f := by
+  simp only [checkPureDagFn, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at h
+  refine ⟨h.1.1.1.1.1.1.1.1, h.1.1.1.1.1.1.1.2, h.1.1.1.1.1.1.2, h.1.1.1.1.1.2,
+    h.1.1.1.1.2, verifyAcyclicGraph_sound h.1.1.1.2, ?_, ?_, ?_⟩
+  · intro n hn
+    exact verifyPureDagNode_sound (h.1.1.2 n hn)
+  · intro lp hlp
+    exact verifyLazyProductObl_sound (h.1.2 lp hlp)
+  · intro m hm
+    have hmCheck := h.2
+    rw [hm] at hmCheck
+    exact verifyMemoObl_sound hmCheck
+
+/-- Module-wide Pure DAG certificate: real call-graph acyclicity + every `@Cascade` function certificate. -/
+structure PureDagModuleObl where
+  numFuncs : Nat
+  callEdges : List (Nat × Nat)
+  funcRanks : List Nat
+  functions : List PureDagFnObl
+  deriving Repr, DecidableEq
+
+def checkPureDagModule (m : PureDagModuleObl) : Bool :=
+  checkAcyclicGraph m.numFuncs m.callEdges m.funcRanks &&
+  m.functions.all checkPureDagFn
+
+def PureDagModuleValid (m : PureDagModuleObl) : Prop :=
+  (∀ u, ¬ Reachable m.callEdges u u) ∧
+  (∀ f ∈ m.functions, PureDagFnValid f)
+
+/-- **Pure DAG Translation-Validation Soundness Theorem**:
+If `checkPureDagModule m = true` (decided inside Lean's kernel on the real extracted IR certificate),
+then the module's `@Cascade` call graph is strictly acyclic, every `@Cascade` function preserves its
+non-suspending `LazyValue<T>` signature, every intra-function DAG is acyclic with complete non-speculative
+parallel prefetching, every `LazyProduct` projection stays in bounds while pruning unread siblings,
+and every `@Memoize` function wraps all return paths with the exact expected key-tuple arity. -/
+theorem verifyPureDagModule_sound {m : PureDagModuleObl} (h : checkPureDagModule m = true) :
+    PureDagModuleValid m := by
+  simp only [checkPureDagModule, Bool.and_eq_true, List.all_eq_true] at h
+  refine ⟨verifyAcyclicGraph_sound h.1, ?_⟩
+  intro f hf
+  exact verifyPureDagFn_sound (h.2 f hf)
+
+/-- Custom Lean 4 tactic used by `-Pcascade:verifyIr=true` to check real extracted Pure DAG IR. -/
+macro "pure_dag_verify" : tactic =>
+  `(tactic| exact CascadeProof.verifyPureDagModule_sound (by decide))
 
 end CascadeProof

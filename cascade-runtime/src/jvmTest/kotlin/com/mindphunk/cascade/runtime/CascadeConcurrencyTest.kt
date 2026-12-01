@@ -35,7 +35,7 @@ import kotlin.concurrent.thread
 class CascadeConcurrencyTest {
 
     @Test
-    fun `Lincheck verifies ValueGate mutual exclusion between triggerEarlyPrefetch and releaseUnused`() = Lincheck.runConcurrentTest {
+    fun `Lincheck verifies ValueGate mutual exclusion between triggerEarlyPrefetch and releaseUnused`() = Lincheck.runConcurrentTest(invocations = 100) {
         val prefetchCount = AtomicInteger(0)
         val releasedCount = AtomicInteger(0)
         val ticket = object : StreamTicket<Int> {
@@ -45,60 +45,58 @@ class CascadeConcurrencyTest {
             }
         }
 
-        runBlocking {
-            val ctx = DefaultGraphContext(this)
-            val node = LazyValueImpl(
-                context = ctx,
-                location = "gate-test",
-                onReserveTickets = { listOf(ticket) },
-                compute = {
-                    prefetchCount.incrementAndGet()
-                    42
-                },
-            )
-            val gate = node.reserveGate(ctx)
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Unconfined)
+        val ctx = DefaultGraphContext(scope)
+        val node = LazyValueImpl(
+            context = ctx,
+            location = "gate-test",
+            onReserveTickets = { listOf(ticket) },
+            compute = {
+                prefetchCount.incrementAndGet()
+                42
+            },
+        )
+        val gate = node.reserveGate(ctx)
 
-            val t1 = thread { gate.triggerEarlyPrefetch() }
-            val t2 = thread { runBlocking { gate.releaseUnused() } }
-            t1.join()
-            t2.join()
+        val t1 = thread { gate.triggerEarlyPrefetch() }
+        val t2 = thread { runBlocking(Dispatchers.Unconfined) { gate.releaseUnused() } }
+        t1.join()
+        t2.join()
 
-            // Mutual exclusion invariant (matches `gate_mutual_exclusion` in CascadeProof.lean):
-            // Either early prefetch won (prefetchCount == 1, releasedCount == 0)
-            // OR releaseUnused won (prefetchCount == 0, releasedCount == 1). Never both!
-            val prefetched = prefetchCount.get()
-            val released = releasedCount.get()
-            assertFalse(
-                prefetched > 0 && released > 0,
-                "TOCTOU violation: both triggerEarlyPrefetch ($prefetched) and releaseUnused ($released) succeeded",
-            )
-            assertTrue(
-                prefetched == 1 || released == 1,
-                "Progress violation: neither transition succeeded (prefetched=$prefetched, released=$released)",
-            )
-        }
+        // Mutual exclusion invariant (matches `gate_mutual_exclusion` in CascadeProof.lean):
+        // Either early prefetch won (prefetchCount == 1, releasedCount == 0)
+        // OR releaseUnused won (prefetchCount == 0, releasedCount == 1). Never both!
+        val prefetched = prefetchCount.get()
+        val released = releasedCount.get()
+        assertFalse(
+            prefetched > 0 && released > 0,
+            "TOCTOU violation: both triggerEarlyPrefetch ($prefetched) and releaseUnused ($released) succeeded",
+        )
+        assertTrue(
+            prefetched == 1 || released == 1,
+            "Progress violation: neither transition succeeded (prefetched=$prefetched, released=$released)",
+        )
     }
 
     @Test
-    fun `Lincheck verifies LazyValue executes compute at most once under concurrent prefetch and await`() = Lincheck.runConcurrentTest {
+    fun `Lincheck verifies LazyValue executes compute at most once under concurrent prefetch and await`() = Lincheck.runConcurrentTest(invocations = 100) {
         val invocations = AtomicInteger(0)
-        runBlocking {
-            val ctx = DefaultGraphContext(this)
-            val lazy = ctx.lazyValue(key = 1, location = "lincheck-lazy") {
-                invocations.incrementAndGet()
-                99
-            }
-            val r1 = AtomicInteger(-1)
-            val r2 = AtomicInteger(-1)
-            val t1 = thread { r1.set(runBlocking { lazy.await() }) }
-            val t2 = thread { r2.set(runBlocking { lazy.prefetch(ctx).await() }) }
-            t1.join()
-            t2.join()
-
-            assertEquals(1, invocations.get(), "LazyValue compute must run exactly once")
-            assertEquals(99, r1.get())
-            assertEquals(99, r2.get())
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Unconfined)
+        val ctx = DefaultGraphContext(scope)
+        val lazy = ctx.lazyValue(key = 1, location = "lincheck-lazy") {
+            invocations.incrementAndGet()
+            99
         }
+        val r1 = AtomicInteger(-1)
+        val r2 = AtomicInteger(-1)
+        val t1 = thread { r1.set(runBlocking(Dispatchers.Unconfined) { lazy.await() }) }
+        val t2 = thread { r2.set(runBlocking(Dispatchers.Unconfined) { lazy.prefetch(ctx).await() }) }
+        t1.join()
+        t2.join()
+
+        assertEquals(1, invocations.get(), "LazyValue compute must run exactly once")
+        assertEquals(99, r1.get())
+        assertEquals(99, r2.get())
     }
 
     @Test
@@ -211,43 +209,42 @@ class CascadeConcurrencyTest {
     }
 
     @Test
-    fun `Lincheck verifies MemoSlot prevents thundering herd across concurrent callers`() = Lincheck.runConcurrentTest {
+    fun `Lincheck verifies MemoSlot prevents thundering herd across concurrent callers`() = Lincheck.runConcurrentTest(invocations = 100) {
         val owners = AtomicInteger(0)
-        runBlocking {
-            val ctx = DefaultGraphContext(this)
-            val key = MemoizeKey("fn", listOf("k"))
-            val r1 = AtomicInteger(-1)
-            val r2 = AtomicInteger(-1)
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Unconfined)
+        val ctx = DefaultGraphContext(scope)
+        val key = MemoizeKey("fn", listOf("k"))
+        val r1 = AtomicInteger(-1)
+        val r2 = AtomicInteger(-1)
 
-            val t1 = thread {
-                runBlocking {
-                    val slot = ctx.acquireMemoSlot(key)
-                    if (slot.isOwner) {
-                        owners.incrementAndGet()
-                        r1.set(ctx.completeMemoSlot(slot, 77))
-                    } else {
-                        r1.set(slot.awaitValue() as Int)
-                    }
+        val t1 = thread {
+            runBlocking(Dispatchers.Unconfined) {
+                val slot = ctx.acquireMemoSlot(key)
+                if (slot.isOwner) {
+                    owners.incrementAndGet()
+                    r1.set(ctx.completeMemoSlot(slot, 77))
+                } else {
+                    r1.set(slot.awaitValue() as Int)
                 }
             }
-            val t2 = thread {
-                runBlocking {
-                    val slot = ctx.acquireMemoSlot(key)
-                    if (slot.isOwner) {
-                        owners.incrementAndGet()
-                        r2.set(ctx.completeMemoSlot(slot, 77))
-                    } else {
-                        r2.set(slot.awaitValue() as Int)
-                    }
-                }
-            }
-            t1.join()
-            t2.join()
-
-            assertEquals(1, owners.get(), "Exactly one thread must own the MemoSlot")
-            assertEquals(77, r1.get())
-            assertEquals(77, r2.get())
         }
+        val t2 = thread {
+            runBlocking(Dispatchers.Unconfined) {
+                val slot = ctx.acquireMemoSlot(key)
+                if (slot.isOwner) {
+                    owners.incrementAndGet()
+                    r2.set(ctx.completeMemoSlot(slot, 77))
+                } else {
+                    r2.set(slot.awaitValue() as Int)
+                }
+            }
+        }
+        t1.join()
+        t2.join()
+
+        assertEquals(1, owners.get(), "Exactly one thread must own the MemoSlot")
+        assertEquals(77, r1.get())
+        assertEquals(77, r2.get())
     }
 
     @Test

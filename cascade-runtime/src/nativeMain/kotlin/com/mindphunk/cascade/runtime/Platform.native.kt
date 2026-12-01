@@ -78,8 +78,6 @@ internal actual class CascadeAtomicInt actual constructor(initial: Int) {
 internal actual class CascadeAtomicBoolean actual constructor(initial: Boolean) {
     private val delegate = AtomicBoolean(initial)
 
-    actual fun get(): Boolean = delegate.load()
-
     actual fun compareAndSet(expected: Boolean, newValue: Boolean): Boolean = delegate.compareAndSet(expected, newValue)
 }
 

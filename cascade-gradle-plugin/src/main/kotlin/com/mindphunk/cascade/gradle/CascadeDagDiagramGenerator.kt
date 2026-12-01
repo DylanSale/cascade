@@ -17,8 +17,6 @@
 package com.mindphunk.cascade.gradle
 
 import java.io.File
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 
 public data class DagNodeModel(
     public val id: String,
@@ -496,10 +494,8 @@ public object CascadeDagDiagramGenerator {
         // Longest-path topological layering so roots sit at layer 0 and leaves sit at the bottom.
         val layer = nodeIds.associateWith { 0 }.toMutableMap()
         val queue = ArrayDeque(nodeIds.filter { inDegree.getValue(it) == 0 })
-        val visited = mutableSetOf<String>()
         while (queue.isNotEmpty()) {
             val u = queue.removeFirst()
-            visited.add(u)
             val nextLayer = layer.getValue(u) + 1
             for (v in outgoing.getValue(u)) {
                 if (nextLayer > layer.getValue(v)) {
@@ -592,16 +588,50 @@ public object CascadeDagDiagramGenerator {
         }
     }
 
-    // Minimal zero-dependency parser for our compiler-emitted JSON objects (one object per line).
-    private val objectRegex = Regex("\\{[^{}]+\\}")
+    // Zero-dependency string-aware parser for compiler-emitted JSON objects.
     private val stringFieldRegex = Regex("\"([A-Za-z0-9_]+)\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
     private val numberFieldRegex = Regex("\"([A-Za-z0-9_]+)\"\\s*:\\s*(-?\\d+)")
     private val boolFieldRegex = Regex("\"([A-Za-z0-9_]+)\"\\s*:\\s*(true|false)")
 
+    private fun extractJsonObjects(section: String): List<String> {
+        val objects = mutableListOf<String>()
+        var depth = 0
+        var objStart = -1
+        var inString = false
+        var escaped = false
+        for (i in section.indices) {
+            val ch = section[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && inString) {
+                escaped = true
+                continue
+            }
+            if (ch == '"') {
+                inString = !inString
+                continue
+            }
+            if (!inString) {
+                if (ch == '{') {
+                    if (depth == 0) objStart = i
+                    depth++
+                } else if (ch == '}') {
+                    depth--
+                    if (depth == 0 && objStart >= 0) {
+                        objects.add(section.substring(objStart, i + 1))
+                        objStart = -1
+                    }
+                }
+            }
+        }
+        return objects
+    }
+
     private fun parseNodes(json: String): List<DagNodeModel> {
         val section = extractArraySection(json, "nodes") ?: return emptyList()
-        return objectRegex.findAll(section).mapNotNull { match ->
-            val obj = match.value
+        return extractJsonObjects(section).mapNotNull { obj ->
             val strings = extractStrings(obj)
             val nums = extractNumbers(obj)
             val id = strings["id"] ?: return@mapNotNull null
@@ -615,13 +645,12 @@ public object CascadeDagDiagramGenerator {
                 column = nums["column"] ?: 1,
                 location = strings["location"] ?: strings["name"] ?: id,
             )
-        }.toList()
+        }
     }
 
     private fun parseEdges(json: String): List<DagEdgeModel> {
         val section = extractArraySection(json, "edges") ?: return emptyList()
-        return objectRegex.findAll(section).mapNotNull { match ->
-            val obj = match.value
+        return extractJsonObjects(section).mapNotNull { obj ->
             val strings = extractStrings(obj)
             val nums = extractNumbers(obj)
             val bools = extractBooleans(obj)
@@ -635,7 +664,7 @@ public object CascadeDagDiagramGenerator {
                 conditional = bools["conditional"] ?: false,
                 fanOut = bools["fanOut"] ?: false,
             )
-        }.toList()
+        }
     }
 
     private fun extractArraySection(json: String, key: String): String? {
@@ -698,7 +727,4 @@ public object CascadeDagDiagramGenerator {
             }
         }
     }
-
-    @Suppress("unused")
-    private fun urlEncode(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8.name())
 }

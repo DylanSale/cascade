@@ -24,6 +24,7 @@ import kotlinx.coroutines.runBlocking
 import java.net.InetSocketAddress
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 
@@ -40,13 +41,14 @@ class PetShopSseServer(
     port: Int = 8080,
 ) : AutoCloseable {
     private val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
+    private val executor: ExecutorService = Executors.newCachedThreadPool()
     private val lastProfile = AtomicReference<CascadeProfileReport?>(null)
 
     val actualPort: Int
         get() = server.address.port
 
     init {
-        server.executor = Executors.newCachedThreadPool()
+        server.executor = executor
         server.createContext("/pets/stream") { exchange ->
             handleStream(exchange)
         }
@@ -67,6 +69,7 @@ class PetShopSseServer(
 
     override fun close() {
         server.stop(0)
+        executor.shutdown()
     }
 
     private fun handleStream(exchange: HttpExchange) {

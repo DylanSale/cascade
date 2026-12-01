@@ -473,9 +473,9 @@ public class BatchGroupScheduler<K, V>(
             try {
                 waitersToResume.forEach { it.transferToActive() }
                 for ((key, deferred) in batchToExecute) {
-                    val value = results[key]
-                    if (value != null) {
-                        deferred.complete(value)
+                    if (results.containsKey(key)) {
+                        @Suppress("UNCHECKED_CAST")
+                        deferred.complete(results[key] as V)
                     } else {
                         deferred.completeExceptionally(NoSuchElementException("Batch result missing for key: $key"))
                     }

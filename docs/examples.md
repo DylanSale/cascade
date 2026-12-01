@@ -1,89 +1,79 @@
 # Cascade Examples
 
-These examples illustrate how sequential Kotlin `@Cascade` code is lowered by the K2 compiler plugin and executed by `:cascade-runtime`.
+These examples illustrate how idiomatic, non-suspending Kotlin `@Cascade` DAG functions and `cascadeLeaf` I/O leaves are lowered by the K2 compiler plugin and executed by `:cascade-runtime`.
 
-## 1. Tier-1 Parallel Demand Hoisting
+## 1. Pure Non-Suspending `@Cascade` Functions & Parallel Leaves
 
-**What you write:**
 ```kotlin
-@Cascade
-suspend fun loadDashboard(user: LazyValue<User>, feed: LazyValue<Feed>): Dashboard {
-    val u = user.await()
-    val f = feed.await()
-    return Dashboard(u, f)
+class DashboardService(private val userApi: UserApi, private val feedApi: FeedApi) {
+    private fun loadUser(id: String): User = cascadeLeaf { userApi.fetch(id) }
+    private fun loadFeed(id: String): Feed = cascadeLeaf { feedApi.fetch(id) }
+
+    @Cascade
+    fun loadDashboard(id: String): Dashboard {
+        val user = loadUser(id)
+        val feed = loadFeed(id)
+        return Dashboard(user, feed)
+    }
+
+    suspend fun execute(id: String): Dashboard = cascade { loadDashboard(id) }
 }
 ```
 
-**What Cascade lowers it to (conceptually):**
+Both `loadUser` and `loadFeed` run concurrently in parallel while preserving exact sequential return and exception ordering (`user`'s failure is always thrown before `feed`'s if both fail).
+
+## 2. Lazy `Pair` / `Triple` / `data class` Pruning (`LazyProduct`)
+
 ```kotlin
-suspend fun loadDashboard(
-    user: LazyValue<User>,
-    feed: LazyValue<Feed>,
-    $context: GraphContext,
-    $key: Int
-): Dashboard {
-    // Phase 1: Demand Header (parallel prefetch)
-    user.prefetch($context)
-    feed.prefetch($context)
-    $context.sealBlueprints()
+data class UserBundle(val profile: Profile, val auditLog: AuditLog)
 
-    // Phase 2: Sequential await & exception order
-    val u = user.await()
-    val f = feed.await()
-    return Dashboard(u, f)
-}
-```
-Both RPCs run concurrently while preserving exact sequential return and exception ordering (`user`'s failure is always thrown before `feed`'s if both fail).
+class ProfileService {
+    private fun loadProfile(id: String): Profile = cascadeLeaf { fetchProfile(id) }
+    private fun loadAuditLog(id: String): AuditLog = cascadeLeaf { fetchExpensiveAudit(id) }
 
-## 2. Tier-2 Loop-Invariant Conditional Hoisting
+    @Cascade
+    fun loadBundle(id: String): UserBundle =
+        UserBundle(loadProfile(id), loadAuditLog(id))
 
-**What you write:**
-```kotlin
-@Cascade
-suspend fun loadProfile(
-    includeBilling: Boolean,
-    billing: LazyValue<Billing>,
-    summary: LazyValue<Summary>
-): ProfileView {
-    return if (includeBilling) {
-        ProfileView(billing = billing.await())
-    } else {
-        ProfileView(summary = summary.await())
+    @Cascade
+    fun loadDisplayName(id: String, includeAudit: Boolean): String {
+        val bundle = loadBundle(id)
+        // `bundle.auditLog` is never prefetched or evaluated when `includeAudit == false`!
+        return if (includeAudit) {
+            "${bundle.profile.name} (${bundle.auditLog.entries.size})"
+        } else {
+            bundle.profile.name
+        }
     }
 }
 ```
 
-**What Cascade lowers it to:**
-- Evaluates `includeBilling` once into `val _cascadeCond_0 = includeBilling`.
-- Emits `if (_cascadeCond_0) billing.prefetch($context)` and `if (!_cascadeCond_0) summary.prefetch($context)` in Phase 1.
-- Never speculatively prefetches the untaken branch.
+## 3. Parallel Fan-Out (`cascadeMap`) & Request-Scoped `@Memoize`
 
-## 3. Tier-3 Data-Dependent `ValueGate` & Monotonic Latch
-
-**What you write:**
 ```kotlin
-@Cascade
-suspend fun conditionalEnrich(
-    events: WarmStream<Event>,
-    enrichment: LazyValue<Details>
-): Details? {
-    var hasVip = false
-    events.collect { e ->
-        if (e.isVip) hasVip = true
+class PricingService {
+    @Cascade
+    @Memoize
+    fun loadFxRate(currency: String): Double = cascadeLeaf {
+        fetchExchangeRateRpc(currency)
     }
-    return if (hasVip) enrichment.await() else null
+
+    @Cascade
+    fun priceItems(itemIds: List<String>, currency: String): List<PricedItem> {
+        // Fan-out runs concurrently across all items; loadFxRate(currency) executes once per request.
+        return itemIds.cascadeMap { id ->
+            val rate = loadFxRate(currency)
+            val basePrice = loadBasePrice(id)
+            PricedItem(id, basePrice * rate)
+        }
+    }
 }
 ```
 
-**What Cascade lowers it to:**
-1. Reserves `val _cascadeGate_0 = enrichment.reserveGate($context)` and `val _cascadeCursor_0 = events.openCursor($context)` in Phase 1 (pinning stream tickets without firing `enrichment` yet).
-2. Injects `_cascadeGate_0.triggerEarlyPrefetch()` immediately when the monotonic latch `hasVip = true` fires during stream collection.
-3. Rewrites `enrichment.await()` to `_cascadeGate_0.openAndAwait()` and wraps Phase 2 in `try { ... } finally { _cascadeGate_0.releaseUnused() }` so pinned tickets always flush on untaken or exception paths.
-
-## 4. `WarmStream` Composition & O(1) `skip`
+## 4. `WarmStream` Composition, O(1) `skip`, & `tapWithLazy`
 
 ```kotlin
-suspend fun fetchPage(): List<String> = cascade {
+suspend fun fetchPage(includeTelemetry: Boolean): List<String> = cascade {
     val ids = cascadeRandomAccessStream(size = 100_000, key = "ids") { idx -> "item-$idx" }
     val scores = cascadeRandomAccessStream(size = 100_000, key = "scores") { idx -> idx * 10 }
 
@@ -95,46 +85,37 @@ suspend fun fetchPage(): List<String> = cascade {
 }
 ```
 
-## 5. Request-Scoped `@Memoize` & `@BatchGroup`
+## 5. Quiescent Batch Coalescing (`BatchLoader`)
 
 ```kotlin
-object UserService {
-    @Cascade
-    @Memoize
-    suspend fun resolvePermissions(userId: String): Permissions? {
-        // Concurrent callers with the same userId coalesce onto a single MemoSlot;
-        // null results are cached, and cancelled owners evict cleanly for recovery.
-        return fetchPermissionsFromStore(userId)
+class CatalogService(private val repo: CatalogRepo) {
+    private val itemLoader = BatchLoader<String, Item?>("catalog-items") { ids ->
+        repo.batchFetchItems(ids) // explicit null values are preserved via containsKey
     }
 
     @Cascade
-    @BatchGroup(groupName = "user-profiles", windowMs = 5L)
-    suspend fun loadUsers(ids: List<String>): Map<String, User> {
-        return fetchUsersBatchRpc(ids)
+    fun loadItem(id: String): Item? = cascadeLeaf {
+        itemLoader.load(id)
     }
 }
 ```
 
 ## 6. In-Graph Error Recovery
 
-Because `FirCascadeSafetyChecker` bans catching broad supertypes of `CancellationException`, recover from node failures by catching `CascadeExecutionException` (or a specific non-cancellation domain exception):
+Because `FirCascadeSafetyChecker` bans catching broad supertypes of `CancellationException` without rethrowing the caught parameter, recover from node failures by catching `CascadeExecutionException` (or a specific non-cancellation domain exception):
 
 ```kotlin
 @Cascade
-suspend fun loadWithFallback(
-    primary: LazyValue<Config>,
-    fallback: LazyValue<Config>
-): Config {
-    return try {
-        primary.await()
+fun loadWithFallback(id: String): Config =
+    try {
+        loadPrimaryConfig(id)
     } catch (e: CascadeExecutionException) {
         if (e.cause !is IllegalArgumentException) throw e
-        fallback.await()
+        loadFallbackConfig(id)
     }
-}
 ```
 
-## 7. Enabling Lean 4 `verifyIr` in Gradle
+## 7. Enabling Lean 4 `verifyIr` & DAG Diagrams in Gradle
 
 ```kotlin
 plugins {
@@ -142,9 +123,13 @@ plugins {
 }
 
 cascade {
-    verifyIr.set(true)
-    leanProofDir.set(file("cascade-proof").absolutePath)
+    verifyIr = true
+    leanProofDir = file("cascade-proof").absolutePath
     // Optional: override if `lean` is not on PATH
-    // leanBinary.set("/path/to/lean")
+    // leanBinary = "/path/to/lean"
+
+    // Static HTML/SVG/Mermaid DAG diagrams (`./gradlew cascadeDagDiagram`)
+    dagDiagramEnabled = true
+    sourceLinkTemplate = "https://github.com/org/repo/blob/main/{path}#L{line}"
 }
 ```

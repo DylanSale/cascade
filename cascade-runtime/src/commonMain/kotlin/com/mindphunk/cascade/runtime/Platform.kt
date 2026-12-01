@@ -41,7 +41,6 @@ internal expect class CascadeAtomicInt(initial: Int) {
 }
 
 internal expect class CascadeAtomicBoolean(initial: Boolean) {
-    fun get(): Boolean
     fun compareAndSet(expected: Boolean, newValue: Boolean): Boolean
 }
 

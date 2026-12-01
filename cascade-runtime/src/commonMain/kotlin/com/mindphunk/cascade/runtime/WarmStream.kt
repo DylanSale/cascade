@@ -16,15 +16,15 @@
 
 package com.mindphunk.cascade.runtime
 
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.concurrent.Volatile
+import kotlin.coroutines.resume
 
 /**
  * Result of pulling the next element from a [StreamCursor].
@@ -41,10 +41,6 @@ public sealed class CursorResult<out T> {
             is Item -> value
             is Done -> throw NoSuchElementException("Cursor is Done")
         }
-
-    public companion object {
-        public fun <T> item(value: T): CursorResult<T> = Item(value)
-    }
 }
 
 /**
@@ -54,18 +50,6 @@ public sealed class CursorResult<out T> {
 public interface StreamCursor<out T> : AutoCloseable {
     public suspend fun skip(count: Int)
     public suspend fun next(): CursorResult<T>
-
-    public suspend fun collectWith(collector: FlowCollector<T>) {
-        try {
-            while (true) {
-                val res = next()
-                if (res.isDone) break
-                collector.emit(res.value)
-            }
-        } finally {
-            close()
-        }
-    }
 
     public suspend fun collectInto(action: suspend (T) -> Unit) {
         try {
@@ -136,6 +120,7 @@ public sealed interface WarmStream<out T> : Flow<T> {
         val activeCtx = kotlinx.coroutines.currentCoroutineContext()[CascadeContextElement]?.graphContext
             ?: DefaultGraphContext(kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()))
         val cursor = openCursor(activeCtx)
+        activeCtx.sealBlueprints()
         try {
             while (true) {
                 val res = cursor.next()
@@ -151,6 +136,7 @@ public sealed interface WarmStream<out T> : Flow<T> {
 @OptIn(InternalCascadeApi::class)
 public suspend fun <T> WarmStream<T>.awaitCollectToList(context: GraphContext): List<T> {
     val cursor = openCursor(context)
+    context.sealBlueprints()
     return try {
         cursor.collectToList()
     } finally {
@@ -162,6 +148,7 @@ public suspend fun <T> WarmStream<T>.awaitCollectToList(context: GraphContext): 
  * Sliding-window append log backed by reference-counted consumer offsets.
  * Evicts items immediately behind the slowest active consumer/ticket.
  */
+@OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
 @InternalCascadeApi
 public class GatedEvictingLog<T> {
     private val lock = CascadeLock()
@@ -170,10 +157,17 @@ public class GatedEvictingLog<T> {
     private var totalEmitted: Int = 0
     private var completed: Boolean = false
     private var failure: Throwable? = null
-    private val consumerOffsets = mutableMapOf<Int, Int>()
+    private var singleTicketId: Int = -1
+    private var singleTicketOffset: Int = 0
+    private var multiOffsets: MutableMap<Int, Int>? = null
     private val nextTicketId = CascadeAtomicInt(0)
-    private val waiters = mutableListOf<CompletableDeferred<Unit>>()
-    private val spaceWaiters = mutableListOf<CompletableDeferred<Unit>>()
+    private var directReader: CancellableContinuation<CursorResult<T>>? = null
+    private var directReaderTicketId: Int = -1
+    private var directReaderIndex: Int = -1
+    private var singleWaiter: CancellableContinuation<Unit>? = null
+    private var extraWaiters: MutableList<CancellableContinuation<Unit>>? = null
+    private var singleSpaceWaiter: CancellableContinuation<Unit>? = null
+    private var extraSpaceWaiters: MutableList<CancellableContinuation<Unit>>? = null
 
     @Volatile
     public var maxWindowSizeObserved: Int = 0
@@ -182,140 +176,506 @@ public class GatedEvictingLog<T> {
     public val currentWindowSize: Int
         get() = withLock(lock) { buffer.size }
 
-    public fun registerTicket(initialOffset: Int = 0): Int = withLock(lock) {
-        val id = nextTicketId.incrementAndGet()
-        consumerOffsets[id] = initialOffset
-        id
+    private fun activeConsumerCountLocked(): Int {
+        val m = multiOffsets
+        return when {
+            m != null -> m.size
+            singleTicketId != -1 -> 1
+            else -> 0
+        }
     }
 
-    public fun advanceTicket(ticketId: Int, newOffset: Int) {
-        withLock(lock) {
-            if (consumerOffsets.containsKey(ticketId)) {
-                consumerOffsets[ticketId] = newOffset
-                evictLocked()
+    private fun minConsumerOffsetLocked(): Int {
+        val m = multiOffsets
+        if (m != null) {
+            if (m.isEmpty()) return totalEmitted
+            var minVal = Int.MAX_VALUE
+            for (v in m.values) {
+                if (v < minVal) minVal = v
+            }
+            return minVal
+        }
+        return if (singleTicketId != -1) singleTicketOffset else totalEmitted
+    }
+
+    private fun addWaiterLocked(cont: CancellableContinuation<Unit>) {
+        if (singleWaiter == null) {
+            singleWaiter = cont
+        } else {
+            val extras = extraWaiters ?: ArrayList<CancellableContinuation<Unit>>(2).also { extraWaiters = it }
+            extras.add(cont)
+        }
+    }
+
+    private fun removeWaiterLocked(cont: CancellableContinuation<Unit>) {
+        if (singleWaiter === cont) {
+            singleWaiter = null
+        } else {
+            extraWaiters?.remove(cont)
+        }
+    }
+
+    private fun addSpaceWaiterLocked(cont: CancellableContinuation<Unit>) {
+        if (singleSpaceWaiter == null) {
+            singleSpaceWaiter = cont
+        } else {
+            val extras = extraSpaceWaiters ?: ArrayList<CancellableContinuation<Unit>>(2).also { extraSpaceWaiters = it }
+            extras.add(cont)
+        }
+    }
+
+    private fun removeSpaceWaiterLocked(cont: CancellableContinuation<Unit>) {
+        if (singleSpaceWaiter === cont) {
+            singleSpaceWaiter = null
+        } else {
+            extraSpaceWaiters?.remove(cont)
+        }
+    }
+
+    private fun resumeContinuations(
+        first: CancellableContinuation<Unit>?,
+        rest: List<CancellableContinuation<Unit>>?,
+    ) {
+        if (first != null && first.isActive) {
+            first.resume(Unit)
+        }
+        if (rest != null) {
+            for (c in rest) {
+                if (c.isActive) c.resume(Unit)
             }
         }
     }
 
-    public fun releaseTicket(ticketId: Int) {
-        withLock(lock) {
-            consumerOffsets.remove(ticketId)
-            evictLocked()
+    public fun registerTicket(initialOffset: Int = 0): Int = withLock(lock) {
+        val id = nextTicketId.incrementAndGet()
+        val m = multiOffsets
+        if (m != null) {
+            m[id] = initialOffset
+        } else if (singleTicketId == -1) {
+            singleTicketId = id
+            singleTicketOffset = initialOffset
+        } else {
+            val map = HashMap<Int, Int>(4)
+            map[singleTicketId] = singleTicketOffset
+            map[id] = initialOffset
+            singleTicketId = -1
+            multiOffsets = map
         }
+        id
+    }
+
+    public fun advanceTicket(ticketId: Int, newOffset: Int) {
+        var firstSpace: CancellableContinuation<Unit>? = null
+        var restSpace: List<CancellableContinuation<Unit>>? = null
+        withLock(lock) {
+            val m = multiOffsets
+            if (m != null) {
+                val cur = m[ticketId] ?: return@withLock
+                if (newOffset <= cur) return@withLock
+                m[ticketId] = newOffset
+            } else if (singleTicketId == ticketId) {
+                if (newOffset <= singleTicketOffset) return@withLock
+                singleTicketOffset = newOffset
+            } else {
+                return@withLock
+            }
+            evictLocked()
+            if (buffer.isEmpty()) {
+                firstSpace = singleSpaceWaiter
+                singleSpaceWaiter = null
+                val ex = extraSpaceWaiters
+                if (ex != null && ex.isNotEmpty()) {
+                    restSpace = ex.toList()
+                    ex.clear()
+                }
+            }
+        }
+        resumeContinuations(firstSpace, restSpace)
+    }
+
+    public fun releaseTicket(ticketId: Int) {
+        var firstSpace: CancellableContinuation<Unit>? = null
+        var restSpace: List<CancellableContinuation<Unit>>? = null
+        withLock(lock) {
+            val m = multiOffsets
+            if (m != null) {
+                m.remove(ticketId)
+            } else if (singleTicketId == ticketId) {
+                singleTicketId = -1
+            }
+            evictLocked()
+            if (buffer.isEmpty()) {
+                firstSpace = singleSpaceWaiter
+                singleSpaceWaiter = null
+                val ex = extraSpaceWaiters
+                if (ex != null && ex.isNotEmpty()) {
+                    restSpace = ex.toList()
+                    ex.clear()
+                }
+            }
+        }
+        resumeContinuations(firstSpace, restSpace)
     }
 
     public suspend fun append(item: T) {
         while (true) {
-            val spaceWaiter: CompletableDeferred<Unit>?
-            val toNotify: List<CompletableDeferred<Unit>>?
+            var shouldWait = false
+            var firstWaiter: CancellableContinuation<Unit>? = null
+            var restWaiters: List<CancellableContinuation<Unit>>? = null
+            var handedOffReader: CancellableContinuation<CursorResult<T>>? = null
+            var handedOffToken: Any? = null
             withLock(lock) {
-                val minOffset = consumerOffsets.values.minOrNull() ?: totalEmitted
-                if (consumerOffsets.isNotEmpty() && totalEmitted < minOffset) {
+                val count = activeConsumerCountLocked()
+                val minOffset = minConsumerOffsetLocked()
+                if (count == 0 || totalEmitted < minOffset) {
+                    // No active consumers or all active consumers have already skipped past totalEmitted:
+                    // discard immediately without buffering to prevent unbounded retention.
                     totalEmitted++
                     baseOffset = totalEmitted
-                    toNotify = waiters.toList()
-                    waiters.clear()
-                    spaceWaiter = null
-                } else if (consumerOffsets.size == 1 && buffer.isNotEmpty()) {
-                    spaceWaiter = CompletableDeferred()
-                    spaceWaiters.add(spaceWaiter)
-                    toNotify = null
+                    firstWaiter = singleWaiter
+                    singleWaiter = null
+                    val ex = extraWaiters
+                    if (ex != null && ex.isNotEmpty()) {
+                        restWaiters = ex.toList()
+                        ex.clear()
+                    }
+                } else if (count == 1 && buffer.isEmpty() && directReader != null && directReaderIndex == totalEmitted) {
+                    // Direct zero-buffer handoff to the sole waiting reader
+                    val reader = directReader!!
+                    val token = reader.tryResume(CursorResult.Item(item), idempotent = null)
+                    if (token != null) {
+                        directReader = null
+                        val ticketId = directReaderTicketId
+                        directReaderTicketId = -1
+                        directReaderIndex = -1
+                        totalEmitted++
+                        baseOffset = totalEmitted
+                        val m = multiOffsets
+                        if (m != null) {
+                            m[ticketId] = totalEmitted
+                        } else if (singleTicketId == ticketId) {
+                            singleTicketOffset = totalEmitted
+                        }
+                        handedOffReader = reader
+                        handedOffToken = token
+                    } else {
+                        directReader = null
+                        directReaderTicketId = -1
+                        directReaderIndex = -1
+                        buffer.addLast(item)
+                        totalEmitted++
+                        if (buffer.size > maxWindowSizeObserved) {
+                            maxWindowSizeObserved = buffer.size
+                        }
+                    }
+                } else if (count == 1 && buffer.isNotEmpty()) {
+                    shouldWait = true
                 } else {
                     buffer.addLast(item)
                     totalEmitted++
                     if (buffer.size > maxWindowSizeObserved) {
                         maxWindowSizeObserved = buffer.size
                     }
-                    toNotify = waiters.toList()
-                    waiters.clear()
-                    spaceWaiter = null
+                    val reader = directReader
+                    if (reader != null && directReaderIndex == totalEmitted - 1) {
+                        val token = reader.tryResume(CursorResult.Item(item), idempotent = null)
+                        if (token != null) {
+                            val ticketId = directReaderTicketId
+                            directReader = null
+                            directReaderTicketId = -1
+                            directReaderIndex = -1
+                            val m = multiOffsets
+                            if (m != null) {
+                                m[ticketId] = totalEmitted
+                            } else if (singleTicketId == ticketId) {
+                                singleTicketOffset = totalEmitted
+                            }
+                            evictLocked()
+                            handedOffReader = reader
+                            handedOffToken = token
+                        } else {
+                            directReader = null
+                            directReaderTicketId = -1
+                            directReaderIndex = -1
+                        }
+                    }
+                    firstWaiter = singleWaiter
+                    singleWaiter = null
+                    val ex = extraWaiters
+                    if (ex != null && ex.isNotEmpty()) {
+                        restWaiters = ex.toList()
+                        ex.clear()
+                    }
                 }
             }
-            if (spaceWaiter != null) {
-                spaceWaiter.await()
-            } else {
-                toNotify?.forEach { it.complete(Unit) }
+            if (!shouldWait) {
+                val reader = handedOffReader
+                val token = handedOffToken
+                if (reader != null && token != null) {
+                    reader.completeResume(token)
+                }
+                resumeContinuations(firstWaiter, restWaiters)
                 return
+            }
+            suspendCancellableCoroutine<Unit> { cont ->
+                var resumeNow = false
+                withLock(lock) {
+                    if (activeConsumerCountLocked() != 1 || buffer.isEmpty() || failure != null) {
+                        resumeNow = true
+                    } else {
+                        addSpaceWaiterLocked(cont)
+                    }
+                }
+                if (resumeNow) {
+                    cont.resume(Unit)
+                } else {
+                    cont.invokeOnCancellation {
+                        withLock(lock) { removeSpaceWaiterLocked(cont) }
+                    }
+                }
             }
         }
     }
 
     public fun markCompleted() {
-        val toNotify: List<CompletableDeferred<Unit>>
+        var firstWaiter: CancellableContinuation<Unit>? = null
+        var restWaiters: List<CancellableContinuation<Unit>>? = null
+        var doneReader: CancellableContinuation<CursorResult<T>>? = null
+        var doneToken: Any? = null
         withLock(lock) {
             completed = true
-            toNotify = waiters.toList()
-            waiters.clear()
+            val reader = directReader
+            if (reader != null) {
+                directReader = null
+                directReaderTicketId = -1
+                directReaderIndex = -1
+                doneToken = reader.tryResume(CursorResult.Done, idempotent = null)
+                if (doneToken != null) {
+                    doneReader = reader
+                }
+            }
+            firstWaiter = singleWaiter
+            singleWaiter = null
+            val ex = extraWaiters
+            if (ex != null && ex.isNotEmpty()) {
+                restWaiters = ex.toList()
+                ex.clear()
+            }
         }
-        toNotify.forEach { it.complete(Unit) }
+        val r = doneReader
+        val tok = doneToken
+        if (r != null && tok != null) {
+            r.completeResume(tok)
+        }
+        resumeContinuations(firstWaiter, restWaiters)
     }
 
     public fun markFailed(t: Throwable) {
-        val toNotify: List<CompletableDeferred<Unit>>
-        val spaceToNotify: List<CompletableDeferred<Unit>>
+        var firstWaiter: CancellableContinuation<Unit>? = null
+        var restWaiters: List<CancellableContinuation<Unit>>? = null
+        var firstSpace: CancellableContinuation<Unit>? = null
+        var restSpace: List<CancellableContinuation<Unit>>? = null
+        var failReader: CancellableContinuation<CursorResult<T>>? = null
+        var failToken: Any? = null
         withLock(lock) {
             failure = t
             completed = true
-            toNotify = waiters.toList()
-            waiters.clear()
-            spaceToNotify = spaceWaiters.toList()
-            spaceWaiters.clear()
+            val reader = directReader
+            if (reader != null) {
+                directReader = null
+                directReaderTicketId = -1
+                directReaderIndex = -1
+                failToken = reader.tryResumeWithException(t)
+                if (failToken != null) {
+                    failReader = reader
+                }
+            }
+            firstWaiter = singleWaiter
+            singleWaiter = null
+            val ex = extraWaiters
+            if (ex != null && ex.isNotEmpty()) {
+                restWaiters = ex.toList()
+                ex.clear()
+            }
+            firstSpace = singleSpaceWaiter
+            singleSpaceWaiter = null
+            val exs = extraSpaceWaiters
+            if (exs != null && exs.isNotEmpty()) {
+                restSpace = exs.toList()
+                exs.clear()
+            }
         }
-        toNotify.forEach { it.complete(Unit) }
-        spaceToNotify.forEach { it.complete(Unit) }
+        val r = failReader
+        val tok = failToken
+        if (r != null && tok != null) {
+            r.completeResume(tok)
+        }
+        resumeContinuations(firstWaiter, restWaiters)
+        resumeContinuations(firstSpace, restSpace)
     }
 
     public suspend fun readAt(ticketId: Int, index: Int): CursorResult<T> {
         while (true) {
-            val waiter: CompletableDeferred<Unit>
+            var itemResult: CursorResult<T>? = null
+            var failToThrow: Throwable? = null
+            var firstSpace: CancellableContinuation<Unit>? = null
+            var restSpace: List<CancellableContinuation<Unit>>? = null
             withLock(lock) {
                 if (index < totalEmitted) {
                     val bufIdx = index - baseOffset
                     val item = buffer[bufIdx]
-                    consumerOffsets[ticketId] = index + 1
+                    val m = multiOffsets
+                    if (m != null) {
+                        m[ticketId] = index + 1
+                    } else if (singleTicketId == ticketId) {
+                        singleTicketOffset = index + 1
+                    }
                     evictLocked()
-                    return CursorResult.Item(item)
+                    if (buffer.isEmpty()) {
+                        firstSpace = singleSpaceWaiter
+                        singleSpaceWaiter = null
+                        val ex = extraSpaceWaiters
+                        if (ex != null && ex.isNotEmpty()) {
+                            restSpace = ex.toList()
+                            ex.clear()
+                        }
+                    }
+                    itemResult = CursorResult.Item(item)
+                } else {
+                    val f = failure
+                    if (f != null) {
+                        failToThrow = f
+                    } else if (completed) {
+                        itemResult = CursorResult.Done
+                    }
                 }
-                failure?.let { throw it }
-                if (completed) {
-                    return CursorResult.Done
-                }
-                waiter = CompletableDeferred()
-                waiters.add(waiter)
             }
-            val ctx = kotlinx.coroutines.currentCoroutineContext()
+            if (firstSpace != null || restSpace != null) {
+                resumeContinuations(firstSpace, restSpace)
+            }
+            failToThrow?.let { throw it }
+            itemResult?.let { return it }
+
+            val ctx = kotlin.coroutines.coroutineContext
             val defaultCtx = ctx[CascadeContextElement]?.graphContext as? DefaultGraphContext
             val coordinator = defaultCtx?.roundCoordinator
-            if (coordinator != null && defaultCtx.roundDispatcher == null && isCurrentCoroutineTracked(ctx)) {
+            val tracked = coordinator != null && defaultCtx.roundDispatcher == null && isCurrentCoroutineTracked(ctx)
+            if (!tracked) {
+                // Fast direct-handoff path for single-consumer / non-tracked readers
+                val handed = parkDirectOrFallback(ticketId, index)
+                if (handed != null) return handed
+            } else {
                 val token = RoundWaitToken(coordinator, isTracked = true)
                 coordinator.decrementActiveOnly()
                 coordinator.checkQuiescence()
                 try {
-                    waiter.await()
+                    parkUnitReader(index)
                 } finally {
                     token.ensureResumed()
                 }
+            }
+        }
+    }
+
+    private suspend fun parkDirectOrFallback(ticketId: Int, index: Int): CursorResult<T>? {
+        var useDirect = false
+        var immediate: CursorResult<T>? = null
+        var immediateFail: Throwable? = null
+        var firstSpace: CancellableContinuation<Unit>? = null
+        var restSpace: List<CancellableContinuation<Unit>>? = null
+        val result = suspendCancellableCoroutine<CursorResult<T>?> { cont ->
+            withLock(lock) {
+                if (index < totalEmitted) {
+                    val bufIdx = index - baseOffset
+                    val item = buffer[bufIdx]
+                    val m = multiOffsets
+                    if (m != null) {
+                        m[ticketId] = index + 1
+                    } else if (singleTicketId == ticketId) {
+                        singleTicketOffset = index + 1
+                    }
+                    evictLocked()
+                    if (buffer.isEmpty()) {
+                        firstSpace = singleSpaceWaiter
+                        singleSpaceWaiter = null
+                        val ex = extraSpaceWaiters
+                        if (ex != null && ex.isNotEmpty()) {
+                            restSpace = ex.toList()
+                            ex.clear()
+                        }
+                    }
+                    immediate = CursorResult.Item(item)
+                } else if (failure != null) {
+                    immediateFail = failure
+                } else if (completed) {
+                    immediate = CursorResult.Done
+                } else if (directReader == null && index == totalEmitted) {
+                    @Suppress("UNCHECKED_CAST")
+                    directReader = cont as CancellableContinuation<CursorResult<T>>
+                    directReaderTicketId = ticketId
+                    directReaderIndex = index
+                    useDirect = true
+                }
+            }
+            if (firstSpace != null || restSpace != null) {
+                resumeContinuations(firstSpace, restSpace)
+            }
+            val fail = immediateFail
+            val imm = immediate
+            if (fail != null) {
+                cont.resumeWith(Result.failure(fail))
+            } else if (imm != null) {
+                cont.resume(imm)
+            } else if (useDirect) {
+                cont.invokeOnCancellation {
+                    withLock(lock) {
+                        if (directReader === cont) {
+                            directReader = null
+                            directReaderTicketId = -1
+                            directReaderIndex = -1
+                        }
+                    }
+                }
             } else {
-                waiter.await()
+                cont.resume(null)
+            }
+        }
+        if (result != null) return result
+        parkUnitReader(index)
+        return null
+    }
+
+    private suspend fun parkUnitReader(index: Int) {
+        suspendCancellableCoroutine<Unit> { cont ->
+            var resumeNow = false
+            withLock(lock) {
+                if (index < totalEmitted || failure != null || completed) {
+                    resumeNow = true
+                } else {
+                    addWaiterLocked(cont)
+                }
+            }
+            if (resumeNow) {
+                cont.resume(Unit)
+            } else {
+                cont.invokeOnCancellation {
+                    withLock(lock) { removeWaiterLocked(cont) }
+                }
             }
         }
     }
 
     private fun evictLocked() {
-        if (consumerOffsets.isEmpty()) {
+        val count = activeConsumerCountLocked()
+        if (count == 0) {
             buffer.clear()
             baseOffset = totalEmitted
         } else {
-            val minOffset = consumerOffsets.values.minOrNull() ?: totalEmitted
+            val minOffset = minConsumerOffsetLocked()
             while (baseOffset < minOffset && buffer.isNotEmpty()) {
                 buffer.removeFirst()
                 baseOffset++
             }
-        }
-        if (buffer.isEmpty() && spaceWaiters.isNotEmpty()) {
-            val toNotify = spaceWaiters.toList()
-            spaceWaiters.clear()
-            toNotify.forEach { it.complete(Unit) }
         }
     }
 }
@@ -326,7 +686,7 @@ public class GatedEvictingLog<T> {
 @InternalCascadeApi
 public class WarmStreamBlueprint<T>(
     private val context: GraphContext,
-    private val location: String,
+    public val location: String,
     private val factory: () -> WarmStream<T>,
 ) : WarmStream<T> {
 
@@ -385,7 +745,7 @@ public class WarmStreamBlueprint<T>(
     private fun startProducerLocked() {
         if (producerJob != null) return
         val upstream = factory()
-        producerJob = context.coroutineScope.launch {
+        val job = context.coroutineScope.launch {
             val upCursor = upstream.openCursor(context)
             try {
                 while (true) {
@@ -403,6 +763,12 @@ public class WarmStreamBlueprint<T>(
                 upCursor.close()
             }
         }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                log.markFailed(cause)
+            }
+        }
+        producerJob = job
     }
 
     private inner class BlueprintCursor(private val ticketId: Int) : StreamCursor<T> {
@@ -447,9 +813,15 @@ internal class ProducerWarmStream<T>(
                 producer { item -> log.append(item) }
                 log.markCompleted()
             } catch (e: CancellationException) {
+                log.markFailed(e)
                 throw e
             } catch (t: Throwable) {
                 log.markFailed(t)
+            }
+        }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                log.markFailed(cause)
             }
         }
         return object : StreamCursor<T> {
@@ -705,7 +1077,12 @@ internal class TakeWarmStream<T>(
             private var taken = 0
 
             override suspend fun skip(count: Int) {
-                upCursor.skip(count)
+                if (count <= 0) return
+                val remaining = limit - taken
+                if (remaining <= 0) return
+                val toSkip = minOf(count, remaining)
+                taken += toSkip
+                upCursor.skip(toSkip)
             }
 
             override suspend fun next(): CursorResult<T> {
@@ -741,11 +1118,14 @@ internal class InstrumentedStreamPairImpl<T, M, D>(
                 }
 
                 override suspend fun next(): CursorResult<T> {
-                    val res = upCursor.next()
+                    val res = try {
+                        upCursor.next()
+                    } catch (t: Throwable) {
+                        metricLog.markFailed(t)
+                        throw t
+                    }
                     if (res.isDone) {
-                        if (tapOpened.get() > 0) {
-                            metricLog.markCompleted()
-                        }
+                        metricLog.markCompleted()
                         return CursorResult.Done
                     }
                     if (tapOpened.get() > 0) {
@@ -756,9 +1136,7 @@ internal class InstrumentedStreamPairImpl<T, M, D>(
                 }
 
                 override fun close() {
-                    if (tapOpened.get() > 0) {
-                        metricLog.markCompleted()
-                    }
+                    metricLog.markCompleted()
                     upCursor.close()
                 }
             }
