@@ -38,7 +38,7 @@ public annotation class InternalCascadeApi
  * Marks a non-suspending function or lambda type as a pure Cascade DAG constructor.
  * The Cascade K2 compiler plugin automatically transforms `@Cascade` functions to:
  * - Lift parameters and return types into implicit [LazyValue]s.
- * - Thread hidden `$context: GraphContext` and `$key: Int` parameters.
+ * - Thread a hidden `$context: GraphContext` parameter.
  * - Keep `Pair`, `Triple`, and `data class` fields lazy per-field via [LazyProduct].
  * - Enforce an acyclic call graph and non-suspending DAG construction in FIR/IR.
  */

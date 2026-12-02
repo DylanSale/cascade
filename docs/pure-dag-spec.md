@@ -10,7 +10,7 @@ In the pure non-suspending model:
 2. **Pulling is `suspend`, wiring is not.** Execution happens exclusively at the root entry point (`cascade { ... }` / `cascadeProfiled { ... }`) and inside expression-body leaf definitions (`fun loadX(...) = cascadeLeaf { ... }`).
 3. **Every parameter and return value is implicitly `LazyValue<T>`.** Developers write ordinary Kotlin without manual `cascadeValue { ... }` wrappers or `.await()` calls.
 4. **`Pair`, `Triple`, and `data class` values stay lazy per-field** via `LazyProduct<T>` and `projectLazyField(...)`, so reading one field never prefetches or evaluates unused sibling fields.
-5. **Graph context is a hidden IR parameter (`$context: GraphContext`, `$key: Int`)**, not a `CoroutineContext` lookup during graph construction.
+5. **Graph context is a hidden IR parameter (`$context: GraphContext`)**, not a `CoroutineContext` lookup during graph construction.
 
 ## 2. User-Facing API
 
@@ -64,8 +64,8 @@ val card: HydratedPetCard = cascade {
 | `cascadeLeaf` | `@Cascade fun <T> cascadeLeaf(location: String = "", block: suspend () -> T): T` | Top-level expression-body leaf I/O bridge (`= cascadeLeaf { ... }`); auto-fills `location` from enclosing `ClassName.funName`. |
 | `cascade` | `suspend fun <T> cascade(..., block: @Cascade () -> T): T` | Root suspending entry point; builds the DAG synchronously and pulls the root `LazyValue<T>`. |
 | `cascadeProfiled` | `suspend fun <T> cascadeProfiled(..., block: @Cascade () -> T): CascadeProfiledResult<T>` | Same as `cascade`, returning both the value and a `CascadeProfileReport` (with critical-path slack/drag and Perfetto JSON). |
-| `LazyProduct` / `lazyProduct` | `@InternalCascadeApi fun <T> lazyProduct(context, key, location, fields, materialize): LazyValue<T>` | Struct-of-lazies carrier for `Pair`, `Triple`, and `data class` values; implements `LazyValue<T>` with zero ABI change. |
-| `projectLazyField` | `@InternalCascadeApi fun <S, F> projectLazyField(source, fieldIndex, context, key, location, fallbackExtract): LazyValue<F>` | Projects `source.field(fieldIndex)` directly on `LazyProduct` without touching sibling fields, with fallback for opaque `LazyValue`s. |
+| `LazyProduct` / `lazyProduct` | `@InternalCascadeApi fun <T> lazyProduct(context, location, fields, materialize): LazyValue<T>` | Struct-of-lazies carrier for `Pair`, `Triple`, and `data class` values; implements `LazyValue<T>` with zero ABI change. |
+| `projectLazyField` | `@InternalCascadeApi fun <S, F> projectLazyField(source, fieldIndex, context, location, fallbackExtract): LazyValue<F>` | Projects `source.field(fieldIndex)` directly on `LazyProduct` without touching sibling fields, with fallback for opaque `LazyValue`s. |
 | `pureLazyValue` | `@InternalCascadeApi fun <T> pureLazyValue(value: T): LazyValue<T>` | Zero-coroutine-overhead constant `LazyValue<T>` (`PureLazyValue`) for literals and eager arguments. |
 
 ## 3. K2 FIR & IR Lowering Rules
@@ -82,15 +82,15 @@ For every non-suspending `@Cascade` function and implicit non-public `= cascadeL
 @Cascade fun f(a: A, b: B): R
 
 // Lowered IR:
-fun f(a: LazyValue<A>, b: LazyValue<B>, $context: GraphContext, $key: Int): LazyValue<R>
+fun f(a: LazyValue<A>, b: LazyValue<B>, $context: GraphContext): LazyValue<R>
 ```
 
 ### 3.3 IR Pass 2 — Body, Leaf, Struct & Expression Lowering
-1. **Auto-location & call-site keys**:
+1. **Auto-location, node identity & memoization**:
    - Blank/omitted `location` in `cascadeLeaf { ... }` defaults to `"ClassName.funName"` (or `"funName"` for top-level functions).
    - Every `= cascadeLeaf { ... }` function is automatically memoized per request context via `memoizeLazyValue` (Haxl-style `DataCache`, keyed by `(uniqueSignatureId, receiver, resolvedArgs)`) — `@Memoize` is **not** needed on `cascadeLeaf` functions and is only needed on composite (non-leaf) `@Cascade` functions.
    - Because `memoizeLazyValue` builds its cache key from all resolved arguments, **every parameter of a `cascadeLeaf` (or `@Memoize`) function is prefetched in parallel and awaited whenever the returned `LazyValue` is pulled**, regardless of whether the parameter is actually read in the function body. If the returned `LazyValue` itself is pruned (never pulled), none of its parameters are evaluated.
-   - Every `$context.node(...)` key is computed as `$key xor ((++seq) * 0x9E3779B9)` so multiple calls to the same `@Cascade` function never collide.
+   - Every `$context.node(...)` allocates a fresh, reference-identity `LazyValue` with no shared integer-key table, so repeated or dynamic calls to the same `@Cascade` function can never collide. Request-scoped deduplication is handled exclusively by `memoizeLazyValue` (for `cascadeLeaf` and `@Memoize`).
 2. **Per-field lazy `Pair`, `Triple`, and `data class` (`LazyProduct` + `projectLazyField`)**:
    - `Pair(a, b)`, `a to b`, `Triple(a, b, c)`, and primary constructors of any `data class` lower to `lazyProduct(...)` holding each field as an independent `LazyValue<F_i>`.
    - Property getters (`p.second`, `out.response`) and destructuring (`val (_, _, third) = makeTriple()`, i.e. `componentN()`) lower to `projectLazyField(...)`.
@@ -118,6 +118,6 @@ Covered by `CascadePureDagIrTest` and `PetShopExampleTest`:
 
 ## 6. Pure Stream & Parallel Collection Combinators (`cascadeMap`, `tapWithLazy`)
 
-- **`List<T>.cascadeMap { item -> ... }`**: Lowers to `cascadeMapInternal` with a distinct per-element `$key` (`key xor ((idx + 1) * 0x9E3779B9)`) and parallel prefetch across all items, enabling quiescent `BatchLoader` coalescing over dynamic lists without `cascadeValue` or `.awaitAll()`.
+- **`List<T>.cascadeMap { item -> ... }`**: Lowers to `cascadeMapInternal`, allocating a fresh `LazyValue` per element and prefetching all items in parallel, enabling quiescent `BatchLoader` coalescing over dynamic lists without `cascadeValue` or `.awaitAll()`.
 - **`WarmStream<T>.tapWithLazy(dependency) { ... }`**: Lowers to `tapWithLazyInternal` returning a `LazyProduct<Pair<WarmStream<T>, WarmStream<M>>>` so `dependency` is never evaluated unless the telemetry stream (`second`) is collected.
 - **Full Pet Shop Migration**: `:cascade-example-petshop` (`PetShopDagService`, `PetShopSseServer`, `PetShopExampleTest`) now runs 100% on the pure non-suspending `@Cascade` DAG with zero `suspend` on `@Cascade` functions, zero `cascadeValue`, and zero `.await()`.

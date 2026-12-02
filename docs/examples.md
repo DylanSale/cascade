@@ -2,6 +2,8 @@
 
 These examples illustrate how idiomatic, non-suspending Kotlin `@Cascade` DAG functions and `cascadeLeaf` I/O leaves are lowered by the K2 compiler plugin and executed by `:cascade-runtime`.
 
+To build intuition for what the plugin generates, each core example includes an **equivalent hand-written `suspend` coroutine version** that produces the same concurrency, laziness, memoization, and exception-ordering behavior.
+
 ## 1. Pure Non-Suspending `@Cascade` Functions & Parallel Leaves
 
 ```kotlin
@@ -22,7 +24,73 @@ class DashboardService(private val userApi: UserApi, private val feedApi: FeedAp
 
 Both `loadUser` and `loadFeed` run concurrently in parallel while preserving exact sequential return and exception ordering (`user`'s failure is always thrown before `feed`'s if both fail).
 
-## 2. Lazy `Pair` / `Triple` / `data class` Pruning (`LazyProduct`)
+**Equivalent `suspend` coroutine code:**
+
+```kotlin
+class DashboardService(private val userApi: UserApi, private val feedApi: FeedApi) {
+    suspend fun execute(id: String): Dashboard = coroutineScope {
+        val user = async { userApi.fetch(id) }
+        val feed = async { feedApi.fetch(id) }
+        // Awaited in source order: both run in parallel, but if both fail,
+        // `user`'s exception is always thrown first.
+        Dashboard(user.await(), feed.await())
+    }
+}
+```
+
+## 2. Diamond Dependencies & Conditional Branching
+
+When multiple expressions depend on the same intermediate value, Cascade evaluates it once and fans out all downstream consumers in parallel — while never starting nodes inside untaken `if`/`when` branches:
+
+```kotlin
+class HomeService(
+    private val userApi: UserApi,
+    private val recsApi: RecsApi,
+    private val notifApi: NotifApi,
+) {
+    private fun loadUser(id: String): User = cascadeLeaf { userApi.fetch(id) }
+    private fun loadRecs(user: User): List<Item> = cascadeLeaf { recsApi.forUser(user.tier) }
+    private fun loadNotifs(user: User): List<Alert> = cascadeLeaf { notifApi.unread(user.id) }
+
+    @Cascade
+    fun loadHome(id: String, showNotifs: Boolean): HomePage {
+        val user = loadUser(id)
+        val recs = loadRecs(user)
+        val notifs = loadNotifs(user)
+        return if (showNotifs) {
+            HomePage(user.name, recs, notifs)
+        } else {
+            // `loadNotifs` is never started when `showNotifs == false`
+            HomePage(user.name, recs, emptyList())
+        }
+    }
+
+    suspend fun execute(id: String, showNotifs: Boolean): HomePage =
+        cascade { loadHome(id, showNotifs) }
+}
+```
+
+**Equivalent `suspend` coroutine code:**
+
+```kotlin
+suspend fun execute(id: String, showNotifs: Boolean): HomePage = coroutineScope {
+    val user = async(start = CoroutineStart.LAZY) { userApi.fetch(id) }
+    val recs = async(start = CoroutineStart.LAZY) { recsApi.forUser(user.await().tier) }
+    val notifs = async(start = CoroutineStart.LAZY) { notifApi.unread(user.await().id) }
+
+    if (showNotifs) {
+        // Start all dependencies needed by this branch in parallel
+        user.start(); recs.start(); notifs.start()
+        HomePage(user.await().name, recs.await(), notifs.await())
+    } else {
+        // Only start `user` and `recs` — `notifs` is never launched
+        user.start(); recs.start()
+        HomePage(user.await().name, recs.await(), emptyList())
+    }
+}
+```
+
+## 3. Lazy `Pair` / `Triple` / `data class` Pruning (`LazyProduct`)
 
 ```kotlin
 data class UserBundle(val profile: Profile, val auditLog: AuditLog)
@@ -48,7 +116,36 @@ class ProfileService {
 }
 ```
 
-## 3. Parallel Fan-Out (`cascadeMap`), Automatic Leaf Memoization & `@Memoize`
+**Equivalent `suspend` coroutine code:**
+
+To get the same per-field pruning by hand, you would have to replace the plain `UserBundle` return type with a struct of `Deferred`s and manually start only the fields read on each branch:
+
+```kotlin
+class DeferredUserBundle(
+    val profile: Deferred<Profile>,
+    val auditLog: Deferred<AuditLog>,
+)
+
+suspend fun loadDisplayName(id: String, includeAudit: Boolean): String = coroutineScope {
+    val bundle = DeferredUserBundle(
+        profile = async(start = CoroutineStart.LAZY) { fetchProfile(id) },
+        auditLog = async(start = CoroutineStart.LAZY) { fetchExpensiveAudit(id) },
+    )
+    if (includeAudit) {
+        // Both fields start in parallel when both are read
+        bundle.profile.start()
+        bundle.auditLog.start()
+        "${bundle.profile.await().name} (${bundle.auditLog.await().entries.size})"
+    } else {
+        // `bundle.auditLog` is never started
+        bundle.profile.await().name
+    }
+}
+```
+
+Cascade performs this struct-of-lazies rewrite (`LazyProduct` + `projectLazyField`) automatically for `Pair`, `Triple`, and any `data class`, while keeping your source code as plain value types.
+
+## 4. Parallel Fan-Out (`cascadeMap`), Automatic Leaf Memoization & `@Memoize`
 
 Every `= cascadeLeaf { ... }` function is **automatically memoized per request** by `(function, receiver, resolvedArgs)` — you do **not** need `@Memoize` on leaves. Use `@Memoize` only on composite (non-leaf) `@Cascade` functions when you want to deduplicate their combined result across multiple call sites.
 
@@ -87,7 +184,32 @@ class PricingService {
 }
 ```
 
-## 4. `WarmStream` Composition, O(1) `skip`, & `tapWithLazy`
+**Equivalent `suspend` coroutine code:**
+
+```kotlin
+suspend fun priceItems(itemIds: List<String>, currency: String): List<PricedItem> = coroutineScope {
+    // Request-scoped single-flight cache (automatic for every `cascadeLeaf` and `@Memoize`)
+    val fxCache = ConcurrentHashMap<String, Deferred<Double>>()
+    val priceCache = ConcurrentHashMap<String, Deferred<Double>>()
+
+    fun loadFxRateMemo(curr: String): Deferred<Double> =
+        fxCache.computeIfAbsent(curr) { async { fetchExchangeRateRpc(curr) } }
+
+    fun loadBasePriceMemo(id: String): Deferred<Double> =
+        priceCache.computeIfAbsent(id) { async { fetchBasePriceRpc(id) } }
+
+    // All items fan out in parallel; every item shares the single in-flight `loadFxRateMemo(currency)`
+    itemIds.map { id ->
+        async {
+            val rate = loadFxRateMemo(currency)
+            val basePrice = loadBasePriceMemo(id)
+            PricedItem(id, basePrice.await() * rate.await())
+        }
+    }.awaitAll()
+}
+```
+
+## 5. `WarmStream` Composition, O(1) `skip`, & `tapWithLazy`
 
 ```kotlin
 suspend fun fetchPage(includeTelemetry: Boolean): List<String> = cascade {
@@ -102,7 +224,7 @@ suspend fun fetchPage(includeTelemetry: Boolean): List<String> = cascade {
 }
 ```
 
-## 5. Quiescent Batch Coalescing (`BatchLoader`)
+## 6. Quiescent Batch Coalescing (`BatchLoader`)
 
 ```kotlin
 class CatalogService(private val repo: CatalogRepo) {
@@ -117,7 +239,7 @@ class CatalogService(private val repo: CatalogRepo) {
 }
 ```
 
-## 6. In-Graph Error Recovery
+## 7. In-Graph Error Recovery
 
 Because `FirCascadeSafetyChecker` bans catching broad supertypes of `CancellationException` without rethrowing the caught parameter, recover from node failures by catching either a specific non-cancellation domain exception directly (Cascade transparently unwraps `CascadeExecutionException.cause` in `@Cascade` `try/catch` blocks) or `CascadeExecutionException`:
 
@@ -131,7 +253,23 @@ fun loadWithFallback(id: String): Config =
     }
 ```
 
-## 7. Enabling Lean 4 `verifyIr` & DAG Diagrams in Gradle
+**Equivalent `suspend` coroutine code:**
+
+```kotlin
+suspend fun loadWithFallback(id: String): Config = coroutineScope {
+    val primary = async(start = CoroutineStart.LAZY) { fetchPrimaryConfig(id) }
+    val fallback = async(start = CoroutineStart.LAZY) { fetchFallbackConfig(id) }
+    try {
+        primary.await()
+    } catch (e: IllegalArgumentException) {
+        // `fallback` is only started if `primary` throws IllegalArgumentException;
+        // CancellationException is never swallowed.
+        fallback.await()
+    }
+}
+```
+
+## 8. Enabling Lean 4 `verifyIr` & DAG Diagrams in Gradle
 
 ```kotlin
 plugins {

@@ -40,7 +40,7 @@ import org.jetbrains.kotlin.name.FqName
  * 2. Optional [CascadeDagExporter]: when [dagOutputDir] is configured (automatically by the Gradle
  *    plugin), exports static DAG nodes, edges, and source file/line metadata to JSON for diagram generation.
  * 3. [CascadePureDagLowering]: rewrites pure `@Cascade` functions to implicit `LazyValue<T>`
- *    signatures with hidden `$context`/`$key`, lowers `cascadeLeaf`, `LazyProduct` (`Pair`/`Triple`/`data class`),
+ *    signatures with hidden `$context`, lowers `cascadeLeaf`, `LazyProduct` (`Pair`/`Triple`/`data class`),
  *    `cascadeMap`, `tapWithLazy`, `@Memoize`, lazy `if`/`when`/`try`, and `cascade { ... }` / `cascadeProfiled { ... }` roots.
  * 4. Optional [CascadeIrVerifier]: when [verifyIr] is enabled, extracts real lowered IR facts
  *    (call graph, signatures, node prefetch/await dependencies, `LazyProduct` projections, `@Memoize`
