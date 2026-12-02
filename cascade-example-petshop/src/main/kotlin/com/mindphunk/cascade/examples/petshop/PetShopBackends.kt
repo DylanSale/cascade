@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Simulated Pet Shop backend services with invocation counters so callers and tests can
- * observe O(1) stream skipping, deterministic quiescent batching, `@Memoize` deduplication,
+ * observe O(1) stream skipping, deterministic quiescent batching, automatic `cascadeLeaf` deduplication,
  * and lazy dead-branch pruning directly.
  */
 class PetShopBackends(

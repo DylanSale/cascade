@@ -63,7 +63,7 @@ class PetShopExampleTest {
         assertEquals(5, backends.catalogFetchCount.get(), "O(1) skip(9990).take(5) must only fetch 5 catalog entries")
         assertEquals(1, backends.catalogBatchRpcCount.get(), "Bounded take(5) on randomAccessStream must coalesce all 5 catalog entries into 1 quiescent batch")
         assertEquals(1, backends.userPrefRpcCount.get(), "User preferences fetched once")
-        assertEquals(1, backends.exchangeRateRpcCount.get(), "@Memoize FX rate fetched once")
+        assertEquals(1, backends.exchangeRateRpcCount.get(), "Auto-memoized cascadeLeaf FX rate fetched once")
         assertEquals(1, backends.shelterBatchRpcCount.get(), "All shelter lookups must coalesce into 1 quiescent batch")
         assertEquals(1, backends.inventoryBatchRpcCount.get(), "All inventory lookups must coalesce into 1 quiescent batch")
         assertEquals(0, backends.vetBatchRpcCount.get(), "Vet history & PetHydrationOutputs.vetAuditSummary must be lazily pruned")
@@ -189,8 +189,8 @@ class PetShopExampleTest {
 
         // 1. Deduplicates loadVetRecord across vetSummary + vetAuditSummary (5 fetches in 1 batch, NOT 10)
         assertEquals(1, backends.vetBatchRpcCount.get(), "All vet lookups must coalesce into 1 batch RPC")
-        assertEquals(5, backends.vetFetchCount.get(), "@Memoize must deduplicate loadVetRecord to 1 fetch per pet (5, not 10)")
-        assertTrue(report.totalMemoHits >= 5, "Expected at least 5 @Memoize cache hits for deduplicated loadVetRecord calls, got ${report.totalMemoHits}")
+        assertEquals(5, backends.vetFetchCount.get(), "Auto-memoized cascadeLeaf must deduplicate loadVetRecord to 1 fetch per pet (5, not 10)")
+        assertTrue(report.totalMemoHits >= 5, "Expected at least 5 automatic cascadeLeaf memo hits for deduplicated loadVetRecord calls, got ${report.totalMemoHits}")
     }
 
     @Test

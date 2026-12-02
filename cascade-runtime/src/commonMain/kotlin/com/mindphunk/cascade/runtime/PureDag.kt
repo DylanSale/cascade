@@ -294,8 +294,16 @@ public fun <T, M, D> tapWithLazyInternal(
  * - Must be used strictly as the top-level expression body of a non-suspending function.
  * - When [location] is omitted, the Cascade K2 compiler plugin automatically populates it
  *   with the enclosing function's name for stack traces and Perfetto profiling.
- * - Public leaf functions must also be annotated with `@Cascade`; private/internal leaf
- *   functions are implicitly treated as `@Cascade`.
+ * - `public`, `protected`, and `internal` leaf functions must also be annotated with `@Cascade`;
+ *   `private` and local leaf functions are implicitly treated as `@Cascade`.
+ * - **Automatic request-scoped memoization:** Every `= cascadeLeaf { ... }` function is
+ *   automatically memoized per [GraphContext] (keyed by function signature, receiver, and resolved
+ *   arguments) — `@Memoize` is not needed.
+ * - **Parameter pulling semantics:** Because memoization resolves the full argument tuple to look
+ *   up the cache key, **all parameters of a `cascadeLeaf` function are pulled (prefetched in
+ *   parallel and awaited) whenever the leaf's returned value is demanded**, whether or not they
+ *   are actually used in the function body. If the leaf's returned value is pruned and never
+ *   pulled, none of its parameters are evaluated.
  */
 @Cascade
 public fun <T> cascadeLeaf(

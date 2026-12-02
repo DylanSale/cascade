@@ -18,7 +18,6 @@ package com.mindphunk.cascade.examples.petshop
 
 import com.mindphunk.cascade.runtime.Cascade
 import com.mindphunk.cascade.runtime.CascadeProfileReport
-import com.mindphunk.cascade.runtime.Memoize
 import com.mindphunk.cascade.runtime.WarmStream
 import com.mindphunk.cascade.runtime.cascadeLeaf
 import com.mindphunk.cascade.runtime.cascadeMap
@@ -43,7 +42,7 @@ data class PetHydrationOutputs(
  * Zero `suspend` on `@Cascade` functions, zero `cascadeValue`, and zero `.await()`:
  * 1. O(1) structural pagination over a 10,000-entry [WarmStream] via `skip(offset).take(limit)`.
  * 2. Lazy side-channel telemetry via `tapWithLazy` (pruning `telemetryRegion` RPC when disabled).
- * 3. Per-request `@Memoize` FX rate deduplication across all hydrated pets.
+ * 3. Automatic per-request `cascadeLeaf` memoization for FX rate and vet record deduplication.
  * 4. Parallel page fan-out via `cascadeMap` with deterministic quiescent-round `BatchLoader` coalescing.
  * 5. Per-field lazy `data class` multi-output pruning (`PetHydrationOutputs`) and lazy `if` pruning.
  * 6. Built-in `cascadeProfiled` critical-path/slack/drag & Perfetto JSON profiling.
@@ -52,7 +51,6 @@ class PetShopDagService(
     private val backends: PetShopBackends,
 ) {
     @Cascade
-    @Memoize
     fun loadExchangeRate(currency: String): Double = cascadeLeaf {
         backends.fetchExchangeRate(currency)
     }

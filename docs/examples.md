@@ -48,14 +48,31 @@ class ProfileService {
 }
 ```
 
-## 3. Parallel Fan-Out (`cascadeMap`) & Request-Scoped `@Memoize`
+## 3. Parallel Fan-Out (`cascadeMap`), Automatic Leaf Memoization & `@Memoize`
+
+Every `= cascadeLeaf { ... }` function is **automatically memoized per request** by `(function, receiver, resolvedArgs)` — you do **not** need `@Memoize` on leaves. Use `@Memoize` only on composite (non-leaf) `@Cascade` functions when you want to deduplicate their combined result across multiple call sites.
+
+> **Parameter pulling on `cascadeLeaf` / `@Memoize`:** When a `cascadeLeaf` (or `@Memoize`) value is demanded, **all of its parameters are pulled in parallel** to build the memoization cache key — even if a parameter is unused or only conditionally read inside the function body. (If the returned value itself is pruned and never pulled, none of its parameters are evaluated.)
 
 ```kotlin
 class PricingService {
+    // Automatically memoized per request — no @Memoize needed!
     @Cascade
-    @Memoize
     fun loadFxRate(currency: String): Double = cascadeLeaf {
         fetchExchangeRateRpc(currency)
+    }
+
+    private fun loadBasePrice(id: String): Double = cascadeLeaf {
+        fetchBasePriceRpc(id)
+    }
+
+    // Optional @Memoize on a composite (non-leaf) @Cascade function:
+    @Cascade
+    @Memoize
+    fun computeDiscountTier(userId: String, currency: String): Double {
+        val fx = loadFxRate(currency)
+        val profile = loadProfile(userId)
+        return profile.discountPct * fx
     }
 
     @Cascade

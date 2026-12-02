@@ -26,7 +26,7 @@ Modern backend services, BFFs, and data-aggregation layers spend most of their t
 - Independent dependencies automatically execute **in parallel** while preserving exact sequential return and exception ordering.
 - `Pair`, `Triple`, and `data class` fields stay **individually lazy** (`LazyProduct`) — unread fields are never fetched or computed.
 - `if` / `when` branches **never speculatively prefetch** untaken paths.
-- Fan-out calls (`cascadeMap`) automatically coalesce into **quiescent batch RPCs** (`BatchLoader`) and deduplicate shared lookups (`@Memoize`).
+- Fan-out calls (`cascadeMap`) automatically coalesce into **quiescent batch RPCs** (`BatchLoader`), and `cascadeLeaf` functions are **automatically memoized** per request (`@Memoize` is only needed on composite `@Cascade` functions).
 - Streams (`WarmStream`) push `skip(n)` down in **O(1)** and keep single-consumer memory bounded to 1 item.
 
 ![Cascade Before vs. After Execution Trace Comparison](docs/images/cascade-trace-comparison.png)
@@ -75,7 +75,7 @@ class AccountService(private val api: AccountApi) {
 
 Even though `loadBundle` constructs a `UserBundle` with all three fields, Cascade lowers it to a `LazyProduct` and projects each field lazily. When `includeAudit == false`, `loadAuditLog` is completely pruned — zero RPCs, zero wasted latency.
 
-### 2. Fan-Out (`cascadeMap`), Request-Scoped `@Memoize` & Automatic Batching (`BatchLoader`)
+### 2. Fan-Out (`cascadeMap`), Automatic Leaf Memoization & Batch Coalescing (`BatchLoader`)
 
 ```kotlin
 class PricingService(private val fxApi: FxApi, private val inventoryRepo: InventoryRepo) {
@@ -85,9 +85,9 @@ class PricingService(private val fxApi: FxApi, private val inventoryRepo: Invent
     }
 
     @Cascade
-    @Memoize
     fun loadFxRate(currency: String): Double = cascadeLeaf {
-        fxApi.fetchRate(currency) // executed once per request for a given currency
+        // Every `cascadeLeaf` function is automatically memoized per request (no @Memoize needed!)
+        fxApi.fetchRate(currency)
     }
 
     private fun loadStock(itemId: String): Int = cascadeLeaf {
@@ -104,7 +104,10 @@ class PricingService(private val fxApi: FxApi, private val inventoryRepo: Invent
 }
 ```
 
-For 50 items, `priceCatalog` makes **1** `fxApi.fetchRate` call (deduplicated via `@Memoize`) and **1** `inventoryRepo.batchFetchStock` call (coalesced via `BatchLoader`) — all running concurrently without any manual `async` or `DataLoader` boilerplate in your business logic.
+For 50 items, `priceCatalog` makes **1** `fxApi.fetchRate` call (automatically deduplicated because `loadFxRate` is a `cascadeLeaf`) and **1** `inventoryRepo.batchFetchStock` call (coalesced via `BatchLoader`) — all running concurrently without any manual `async` or `DataLoader` boilerplate in your business logic.
+
+> [!NOTE]
+> **Leaf Memoization & Parameter Pulling:** You do **not** need `@Memoize` on `= cascadeLeaf { ... }` functions — Cascade automatically memoizes every leaf per request by `(function, receiver, resolvedArgs)` (`@Memoize` is only needed on composite non-leaf `@Cascade` functions). Because memoization builds its cache key from the full argument tuple, **every parameter passed to a `cascadeLeaf` (or `@Memoize`) function is pulled in parallel when its returned value is demanded, whether or not that parameter is used in the function body** (if the returned value is pruned and never demanded, none of its parameters are evaluated).
 
 ### 3. O(1) Streaming Pagination (`WarmStream`)
 

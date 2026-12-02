@@ -88,7 +88,8 @@ fun f(a: LazyValue<A>, b: LazyValue<B>, $context: GraphContext, $key: Int): Lazy
 ### 3.3 IR Pass 2 — Body, Leaf, Struct & Expression Lowering
 1. **Auto-location & call-site keys**:
    - Blank/omitted `location` in `cascadeLeaf { ... }` defaults to `"ClassName.funName"` (or `"funName"` for top-level functions).
-   - Every `= cascadeLeaf { ... }` function is automatically memoized per request context via `memoizeLazyValue` (Haxl-style `DataCache`, keyed by `(fqName, receiver, resolvedArgs)`).
+   - Every `= cascadeLeaf { ... }` function is automatically memoized per request context via `memoizeLazyValue` (Haxl-style `DataCache`, keyed by `(uniqueSignatureId, receiver, resolvedArgs)`) — `@Memoize` is **not** needed on `cascadeLeaf` functions and is only needed on composite (non-leaf) `@Cascade` functions.
+   - Because `memoizeLazyValue` builds its cache key from all resolved arguments, **every parameter of a `cascadeLeaf` (or `@Memoize`) function is prefetched in parallel and awaited whenever the returned `LazyValue` is pulled**, regardless of whether the parameter is actually read in the function body. If the returned `LazyValue` itself is pruned (never pulled), none of its parameters are evaluated.
    - Every `$context.node(...)` key is computed as `$key xor ((++seq) * 0x9E3779B9)` so multiple calls to the same `@Cascade` function never collide.
 2. **Per-field lazy `Pair`, `Triple`, and `data class` (`LazyProduct` + `projectLazyField`)**:
    - `Pair(a, b)`, `a to b`, `Triple(a, b, c)`, and primary constructors of any `data class` lower to `lazyProduct(...)` holding each field as an independent `LazyValue<F_i>`.

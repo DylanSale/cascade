@@ -47,8 +47,16 @@ public annotation class InternalCascadeApi
 public annotation class Cascade
 
 /**
- * Marks a `@Cascade` function to be memoized per unique resolved input argument tuple
- * within the current request-scoped [GraphContext].
+ * Marks a composite (non-leaf) `@Cascade` function to be memoized per unique resolved input
+ * argument tuple within the current request-scoped [GraphContext].
+ *
+ * - Functions defined with `= cascadeLeaf { ... }` are **automatically memoized** per request
+ *   and do not need `@Memoize`.
+ * - Because the cache key is built from all resolved arguments, **every parameter of a `@Memoize`
+ *   (or `cascadeLeaf`) function is pulled (prefetched in parallel and awaited) whenever its
+ *   returned value is demanded**, even if a parameter is unused or only conditionally read inside
+ *   the function body. If the returned value itself is never demanded (pruned), none of its
+ *   parameters are evaluated.
  */
 @Target(AnnotationTarget.FUNCTION)
 @Retention(AnnotationRetention.BINARY)
