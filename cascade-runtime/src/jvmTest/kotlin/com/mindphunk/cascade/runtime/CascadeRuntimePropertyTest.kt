@@ -195,7 +195,6 @@ class CascadeRuntimePropertyTest {
                     }
                 }
                 val auditNode = ctx.node(
-                    key = 11,
                     location = "PropGate.kt:2",
                     onReserveTickets = { listOf(bp.registerConsumer()) },
                 ) { tickets ->
@@ -293,7 +292,7 @@ class CascadeRuntimePropertyTest {
 
             val results = cascadeWithContext { ctx ->
                 // Unpulled dead node
-                ctx.node(key = 999, location = "Dead.kt:1") {
+                ctx.node(location = "Dead.kt:1") {
                     deadBranchCalls.incrementAndGet()
                     "never"
                 }

@@ -264,4 +264,35 @@ class PetShopExampleTest {
         server.close()
         assertTrue(executor.isShutdown, "ExecutorService must be shut down after PetShopSseServer.close()")
     }
+
+    @Test
+    fun `large page limit=3000 with vet history and audit completes without node key collisions`() = runBlocking(Dispatchers.Default) {
+        val backends = PetShopBackends(catalogSize = 10_000, simulatedRpcDelayMs = 1L)
+        val service = PetShopDagService(backends)
+        val events = mutableListOf<SseEvent>()
+
+        withTimeout(30_000L) {
+            service.streamCatalogSse(
+                request = PetCatalogRequest(
+                    userId = "dylan",
+                    currency = "AUD",
+                    offset = 0,
+                    limit = 3_000,
+                    includeVetHistory = true,
+                    includeTelemetry = false,
+                    includeAudit = true,
+                ),
+            ) { events.add(it) }
+        }
+
+        val petEvents = events.filter { it.event == "pet" }
+        val auditEvents = events.filter { it.event == "audit" }
+        assertEquals(3_000, petEvents.size, "Expected all 3,000 pet SSE events")
+        assertEquals(3_000, auditEvents.size, "Expected all 3,000 audit SSE events")
+        assertTrue(petEvents.first().data.contains("\"petId\":\"pet-0\""))
+        assertTrue(petEvents.last().data.contains("\"petId\":\"pet-2999\""))
+        assertEquals("profile", events[events.size - 2].event)
+        assertEquals("done", events.last().event)
+        assertEquals("{\"count\":3000}", events.last().data)
+    }
 }

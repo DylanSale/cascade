@@ -40,7 +40,7 @@ class GraphContextRobustnessTest {
         val result = withTimeout(3_000L) {
             cascadeWithContext { ctx ->
                 fun callMemoized(key: Int, slowFirstAttempt: Boolean): LazyValue<String> {
-                    val inner = ctx.node(key = key, location = "memoInner-$key") {
+                    val inner = ctx.node(location = "memoInner-$key") {
                         val attempt = executions.incrementAndGet()
                         if (attempt == 1 && slowFirstAttempt) {
                             ownerEntered.complete(Unit)
@@ -50,7 +50,6 @@ class GraphContextRobustnessTest {
                     }
                     return memoizeLazyValue(
                         context = ctx,
-                        key = key + 1000,
                         functionId = "sharedRpc",
                         argValues = arrayOf(pureLazyValue("same-arg")),
                         inner = inner,
@@ -82,7 +81,7 @@ class GraphContextRobustnessTest {
     fun `withTraceFrameAndSpan does not wrap JVM Error into CascadeExecutionException`() = runBlocking(Dispatchers.Default) {
         val caught = runCatching {
             cascadeWithContext { ctx ->
-                val bad = ctx.lazyValue(key = 1, location = "errorNode") {
+                val bad = ctx.lazyValue(location = "errorNode") {
                     throw AssertionError("fatal-assertion")
                 }
                 bad.await()
@@ -136,8 +135,8 @@ class GraphContextRobustnessTest {
 
         val result = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val a = ctx.lazyValue(key = 1) { outerLoader.load("k1") }
-                val b = ctx.lazyValue(key = 2) { outerLoader.load("k2") }
+                val a = ctx.lazyValue() { outerLoader.load("k1") }
+                val b = ctx.lazyValue() { outerLoader.load("k2") }
                 listOf(a, b).awaitAll()
             }
         }
@@ -154,12 +153,12 @@ class GraphContextRobustnessTest {
 
         val result = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val a = ctx.lazyValue(key = 1) {
+                val a = ctx.lazyValue() {
                     withContext(Dispatchers.IO) {
                         loader.load("a")
                     }
                 }
-                val b = ctx.lazyValue(key = 2) {
+                val b = ctx.lazyValue() {
                     withContext(Dispatchers.IO) {
                         loader.load("b")
                     }

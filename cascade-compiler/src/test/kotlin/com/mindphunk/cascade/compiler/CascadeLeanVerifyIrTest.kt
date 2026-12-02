@@ -57,7 +57,6 @@ class CascadeLeanVerifyIrTest {
         isNonSuspend = true,
         returnsLazyValue = true,
         hasContextParam = true,
-        hasKeyParam = true,
         origParamCount = origParamCount,
         liftedLazyParamCount = liftedLazyParamCount,
         numVars = numVars,

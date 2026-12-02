@@ -403,7 +403,6 @@ internal class ValueGateImpl<T>(
  */
 @InternalCascadeApi
 public fun <T> GraphContext.lazyValue(
-    key: Int = 0,
     location: String = "unknown",
     block: suspend () -> T,
-): LazyValue<T> = node(key = key, location = location) { block() }
+): LazyValue<T> = node(location = location) { block() }

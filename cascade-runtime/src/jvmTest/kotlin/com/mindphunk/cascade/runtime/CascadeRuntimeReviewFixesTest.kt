@@ -66,7 +66,7 @@ class CascadeRuntimeReviewFixesTest {
         val metrics = mutableListOf<Double>()
 
         val items = cascadeWithContext { ctx ->
-            val pricing = ctx.lazyValue(key = 1, location = "price") {
+            val pricing = ctx.lazyValue(location = "price") {
                 pricingCalls.incrementAndGet()
                 2.5
             }
@@ -95,10 +95,10 @@ class CascadeRuntimeReviewFixesTest {
     fun `A4 - distinct lazyValue keys do not collide`() = runBlocking {
         val callCount = AtomicInteger(0)
         val result = cascadeWithContext { ctx ->
-            val a = ctx.lazyValue(key = 1, location = "a") { 10 }
-            val b = ctx.lazyValue(key = 2, location = "b") { 20 }
+            val a = ctx.lazyValue(location = "a") { 10 }
+            val b = ctx.lazyValue(location = "b") { 20 }
 
-            fun makeCounter(id: Int): LazyValue<Int> = ctx.lazyValue(key = 10 + id, location = "counter-$id") { callCount.incrementAndGet() }
+            fun makeCounter(id: Int): LazyValue<Int> = ctx.lazyValue(location = "counter-$id") { callCount.incrementAndGet() }
             val c1 = makeCounter(1)
             val c2 = makeCounter(2)
             a.await() + b.await() + c1.await() + c2.await()
@@ -113,7 +113,7 @@ class CascadeRuntimeReviewFixesTest {
         val elapsedMs = measureTimeMillis {
             values = cascadeWithContext { ctx ->
                 val nodes = (1..6).map { i ->
-                    ctx.lazyValue(key = i, location = "dyn-$i") {
+                    ctx.lazyValue(location = "dyn-$i") {
                         delay(40)
                         i * 10
                     }
@@ -128,11 +128,11 @@ class CascadeRuntimeReviewFixesTest {
     @Test
     fun `withTimeoutOrNull around slow LazyValue recovers cleanly without cancelling sibling`() = runBlocking(Dispatchers.Default) {
         val result = cascadeWithContext { ctx ->
-            val slow = ctx.lazyValue(key = 1, location = "slow") {
+            val slow = ctx.lazyValue(location = "slow") {
                 delay(500)
                 "too-slow"
             }
-            val fast = ctx.lazyValue(key = 2, location = "fast") {
+            val fast = ctx.lazyValue(location = "fast") {
                 delay(10)
                 "fast-ok"
             }
@@ -147,7 +147,7 @@ class CascadeRuntimeReviewFixesTest {
     fun `E5 - tapWith failure in tapStream does not crash primary resultStream`() = runBlocking(Dispatchers.Default) {
         var tapError: Throwable? = null
         val primaryItems = cascadeWithContext { ctx ->
-            val failingDep = ctx.lazyValue<Double>(key = 1, location = "bad-dep") {
+            val failingDep = ctx.lazyValue<Double>(location = "bad-dep") {
                 throw IllegalStateException("telemetry-down")
             }
             val source = warmStream { emit ->
@@ -215,11 +215,9 @@ class CascadeRuntimeReviewFixesTest {
                 val node = cascadeMapInternal(
                     items = pureLazyValue(listOf(1, 2, 3, 4, 5)),
                     context = ctx,
-                    key = 77,
                     location = "map-parallel-test",
-                ) { itemLazy, innerCtx, itemKey ->
+                ) { itemLazy, innerCtx ->
                     innerCtx.node(
-                        key = itemKey,
                         location = "map-item",
                         prefetch = { listOf(itemLazy) },
                         compute = {
@@ -241,13 +239,11 @@ class CascadeRuntimeReviewFixesTest {
         val caught = runCatching {
             cascadeWithContext { ctx ->
                 val child = ctx.node<Int>(
-                    key = 101,
                     location = "childLeaf",
                     prefetch = { emptyList() },
                     compute = { throw IllegalStateException("child-boom") },
                 )
                 val parent = ctx.node(
-                    key = 102,
                     location = "parentNode",
                     prefetch = { listOf(child) },
                     compute = { child.await() + 1 },
@@ -268,7 +264,7 @@ class CascadeRuntimeReviewFixesTest {
     fun `tapWith resultStream skip advances reported metric index`() = runBlocking(Dispatchers.Default) {
         val reportedIndices = mutableListOf<Int>()
         val items = cascadeWithContext { ctx ->
-            val dep = ctx.lazyValue(key = 110, location = "dep") { "ok" }
+            val dep = ctx.lazyValue(location = "dep") { "ok" }
             val source = warmStream { emit ->
                 for (i in 0 until 6) emit("item-$i")
             }
@@ -315,7 +311,6 @@ class CascadeRuntimeReviewFixesTest {
             }
             val ticket = bp.registerConsumer()
             ctx.node(
-                key = 121,
                 location = "drain-bp",
                 prefetch = { emptyList() },
                 compute = {
@@ -452,7 +447,6 @@ class CascadeRuntimeReviewFixesTest {
                 source = purePair,
                 fieldIndex = 1,
                 context = ctx,
-                key = 555,
                 location = "pure-proj",
                 fallbackExtract = { it.second },
             )
@@ -469,12 +463,11 @@ class CascadeRuntimeReviewFixesTest {
     @Test
     fun `CascadeProfiler CPM drag uses self-time so wrapper nodes do not inflate drag over leaf bottlenecks`() = runBlocking(Dispatchers.Default) {
         val profiled = cascadeProfiledWithContext { ctx ->
-            val slowLeaf = ctx.lazyValue(key = 601, location = "slowLeaf") {
+            val slowLeaf = ctx.lazyValue(location = "slowLeaf") {
                 delay(60)
                 42
             }
             val thinWrapper = ctx.node(
-                key = 602,
                 location = "thinWrapper",
                 prefetch = { listOf(slowLeaf) },
                 compute = { slowLeaf.await() + 1 },

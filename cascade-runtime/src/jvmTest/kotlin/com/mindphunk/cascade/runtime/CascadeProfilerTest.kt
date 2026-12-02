@@ -31,11 +31,11 @@ class CascadeProfilerTest {
     @Test
     fun `parallel branches identify critical path, positive drag on bottleneck, and positive slack on faster sibling`() = runBlocking(Dispatchers.Default) {
         val result = cascadeProfiledWithContext { ctx ->
-            val slow = ctx.lazyValue(key = 116, location = "slowRpc") {
+            val slow = ctx.lazyValue(location = "slowRpc") {
                 delay(100L)
                 "slow"
             }
-            val fast = ctx.lazyValue(key = 117, location = "fastRpc") {
+            val fast = ctx.lazyValue(location = "fastRpc") {
                 delay(15L)
                 "fast"
             }
@@ -67,21 +67,21 @@ class CascadeProfilerTest {
     @Test
     fun `diamond DAG records await dependencies and computes critical path across start, slow, and join`() = runBlocking(Dispatchers.Default) {
         val result = cascadeProfiledWithContext { ctx ->
-            val start = ctx.lazyValue(key = 118, location = "start") {
+            val start = ctx.lazyValue(location = "start") {
                 delay(20L)
                 10
             }
-            val slow = ctx.lazyValue(key = 119, location = "slowBranch") {
+            val slow = ctx.lazyValue(location = "slowBranch") {
                 val base = start.await()
                 delay(90L)
                 base + 1
             }
-            val fast = ctx.lazyValue(key = 120, location = "fastBranch") {
+            val fast = ctx.lazyValue(location = "fastBranch") {
                 val base = start.await()
                 delay(15L)
                 base + 2
             }
-            val join = ctx.lazyValue(key = 121, location = "join") {
+            val join = ctx.lazyValue(location = "join") {
                 val (s, f) = listOf(slow, fast).awaitAll()
                 delay(20L)
                 s + f
@@ -118,9 +118,9 @@ class CascadeProfilerTest {
         }
 
         val result = cascadeProfiledWithContext { ctx ->
-            val u1 = ctx.lazyValue(key = 122, location = "load\"u1\"") { loader.load("u1") }
-            val u2 = ctx.lazyValue(key = 123, location = "load\\u2") { loader.load("u2") }
-            val u3 = ctx.lazyValue(key = 124, location = "load_u3") { loader.load("u3") }
+            val u1 = ctx.lazyValue(location = "load\"u1\"") { loader.load("u1") }
+            val u2 = ctx.lazyValue(location = "load\\u2") { loader.load("u2") }
+            val u3 = ctx.lazyValue(location = "load_u3") { loader.load("u3") }
             listOf(u1, u2, u3).awaitAll()
         }
 
@@ -163,7 +163,7 @@ class CascadeProfilerTest {
         var captured: CascadeProfileReport? = null
         assertFailsWith<CascadeExecutionException> {
             cascadeWithContext(onProfile = { captured = it }) { ctx ->
-                val failing = ctx.lazyValue(key = 125, location = "boomNode") {
+                val failing = ctx.lazyValue(location = "boomNode") {
                     error("simulated failure")
                 }
                 failing.await()
@@ -181,7 +181,7 @@ class CascadeProfilerTest {
     fun `toPerfettoJson emits balanced async b-e events with zero overlapping complete X events`() = runBlocking(Dispatchers.Default) {
         val profiled = cascadeProfiledWithContext { ctx ->
             val nodes = (1..6).map { i ->
-                ctx.lazyValue(key = i, location = "parallel-$i") {
+                ctx.lazyValue(location = "parallel-$i") {
                     delay(20L + (i % 3) * 15L)
                     i
                 }
@@ -212,11 +212,11 @@ class CascadeProfilerTest {
         }
         val profiled = cascadeProfiledWithContext { ctx ->
             val items = (1..5).map { i ->
-                ctx.lazyValue(key = i, location = "fetchItem$i") {
+                ctx.lazyValue(location = "fetchItem$i") {
                     loader.load("k$i")
                 }
             }
-            val joined = ctx.lazyValue(key = 100, location = "combineItems") {
+            val joined = ctx.lazyValue(location = "combineItems") {
                 items.awaitAll().joinToString(",")
             }
             joined.await()
@@ -273,8 +273,8 @@ class CascadeProfilerTest {
     @Test
     fun `toInteractiveHtml embeds profile data and interactive DAG controls`() = runBlocking(Dispatchers.Default) {
         val profiled = cascadeProfiledWithContext { ctx ->
-            val a = ctx.lazyValue(key = 1, location = "loadUser") { "u1" }
-            val b = ctx.lazyValue(key = 2, location = "buildCard") { a.await() + "-card" }
+            val a = ctx.lazyValue(location = "loadUser") { "u1" }
+            val b = ctx.lazyValue(location = "buildCard") { a.await() + "-card" }
             b.await()
         }
         val html = profiled.profile.toInteractiveHtml(title = "Test DAG")

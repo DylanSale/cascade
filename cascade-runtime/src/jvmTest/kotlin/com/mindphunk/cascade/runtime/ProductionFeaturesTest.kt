@@ -88,12 +88,11 @@ class ProductionFeaturesTest {
     fun `cascade stacktrace captures dependency chain on node failure`() = runTest {
         val error = assertFailsWith<CascadeExecutionException> {
             cascadeWithContext { context ->
-                val leaf = context.node(key = 100, location = "LeafRpc.kt:42") {
+                val leaf = context.node(location = "LeafRpc.kt:42") {
                     delay(5)
                     error("Downstream timeout")
                 }
                 val parent = context.node(
-                    key = 101,
                     location = "ParentFlow.kt:18",
                     prefetch = { listOf(leaf) },
                 ) {

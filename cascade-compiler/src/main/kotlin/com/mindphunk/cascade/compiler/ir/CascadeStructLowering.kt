@@ -83,7 +83,6 @@ internal class CascadeStructLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         preStatements: MutableList<IrStatement>?,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression? {
         val lpSym = symbols.lazyProductSymbol ?: return null
         val lazyCls = symbols.lazyValueClassSymbol ?: return null
@@ -107,7 +106,6 @@ internal class CascadeStructLowering(
                     lazyVars = lazyVars,
                     preStatements = preStatements,
                     locationHint = "$locationHint#field0",
-                    isDynamic = isDynamic,
                 ),
                 lowering.liftExpressionToLazy(
                     expr = rightArg,
@@ -117,7 +115,6 @@ internal class CascadeStructLowering(
                     lazyVars = lazyVars,
                     preStatements = preStatements,
                     locationHint = "$locationHint#field1",
-                    isDynamic = isDynamic,
                 ),
             )
             return buildLazyProductNode(
@@ -133,7 +130,6 @@ internal class CascadeStructLowering(
                 lazyCls = lazyCls,
                 arrayOfFn = arrayOfFn,
                 arrayGetFn = arrayGetFn,
-                isDynamic = isDynamic,
             )
         }
 
@@ -181,7 +177,6 @@ internal class CascadeStructLowering(
                     lazyVars = localLazyVars,
                     preStatements = effectivePreStatements,
                     locationHint = "$locationHint#field$fieldIdx",
-                    isDynamic = isDynamic,
                 )
                 fieldInnerTypes.add(fieldInnerType)
                 if (usesAnyDefault) {
@@ -224,7 +219,6 @@ internal class CascadeStructLowering(
                 lazyCls = lazyCls,
                 arrayOfFn = arrayOfFn,
                 arrayGetFn = arrayGetFn,
-                isDynamic = isDynamic,
             )
             return if (preStatements == null && localBlockStmts.isNotEmpty()) {
                 IrBlockImpl(
@@ -277,7 +271,6 @@ internal class CascadeStructLowering(
         lazyCls: IrClassSymbol,
         arrayOfFn: IrSimpleFunctionSymbol,
         arrayGetFn: IrSimpleFunctionSymbol,
-        isDynamic: Boolean,
     ): IrExpression {
         val lazyAnyType = lazyCls.typeWith(pluginContext.irBuiltIns.anyNType)
         val fieldsArrayType = pluginContext.irBuiltIns.arrayClass.typeWith(lazyAnyType)
@@ -376,10 +369,9 @@ internal class CascadeStructLowering(
         ).apply {
             typeArguments[0] = resultType
             arguments[0] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
-            arguments[1] = symbols.buildNodeKeyExpr(enclosingFunction, contextParam, isDynamic)
-            arguments[2] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
-            arguments[3] = fieldsArrayExpr
-            arguments[4] = matExpr
+            arguments[1] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
+            arguments[2] = fieldsArrayExpr
+            arguments[3] = matExpr
         }
     }
 
@@ -423,7 +415,6 @@ internal class CascadeStructLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         preStatements: MutableList<IrStatement>?,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression? {
         if (expr !is IrCall) return null
         val fieldIndex = resolveStructFieldIndex(expr) ?: return null
@@ -445,7 +436,6 @@ internal class CascadeStructLowering(
             lazyVars = lazyVars,
             preStatements = preStatements,
             locationHint = "$locationHint#recv",
-            isDynamic = isDynamic,
         )
 
         val extractFn = pluginContext.irFactory.buildFun {
@@ -503,14 +493,13 @@ internal class CascadeStructLowering(
             arguments[0] = liftedReceiver
             arguments[1] = IrConstImpl.int(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.intType, fieldIndex)
             arguments[2] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
-            arguments[3] = symbols.buildNodeKeyExpr(enclosingFunction, contextParam, isDynamic)
-            arguments[4] = IrConstImpl.string(
+            arguments[3] = IrConstImpl.string(
                 UNDEFINED_OFFSET,
                 UNDEFINED_OFFSET,
                 pluginContext.irBuiltIns.stringType,
                 "$locationHint.${expr.symbol.owner.name.asString()}",
             )
-            arguments[5] = extractExpr
+            arguments[4] = extractExpr
         }
     }
 
@@ -526,7 +515,6 @@ internal class CascadeStructLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         preStatements: MutableList<IrStatement>,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression = expr.transform(
         object : IrElementTransformerVoid() {
             override fun visitWhen(expression: IrWhen): IrExpression = expression
@@ -549,7 +537,6 @@ internal class CascadeStructLowering(
                         lazyVars = lazyVars,
                         preStatements = preStatements,
                         locationHint = locationHint,
-                        isDynamic = isDynamic,
                     )
                     if (projected != null) {
                         val tmpVar = builders.buildTempVariable(

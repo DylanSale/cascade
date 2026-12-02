@@ -83,7 +83,7 @@ class CascadeConcurrencyTest {
         val invocations = AtomicInteger(0)
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Unconfined)
         val ctx = DefaultGraphContext(scope)
-        val lazy = ctx.lazyValue(key = 1, location = "lincheck-lazy") {
+        val lazy = ctx.lazyValue(location = "lincheck-lazy") {
             invocations.incrementAndGet()
             99
         }
@@ -104,7 +104,7 @@ class CascadeConcurrencyTest {
         repeat(50) { round ->
             val invocations = AtomicInteger(0)
             cascadeWithContext { ctx ->
-                val shared = ctx.lazyValue(key = round, location = "hammer-$round") {
+                val shared = ctx.lazyValue(location = "hammer-$round") {
                     invocations.incrementAndGet()
                     delay(1)
                     round * 7 + 13

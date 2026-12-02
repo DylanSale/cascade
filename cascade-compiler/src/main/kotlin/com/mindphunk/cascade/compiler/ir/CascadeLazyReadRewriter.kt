@@ -21,7 +21,6 @@ import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.expressions.IrCall
-import org.jetbrains.kotlin.ir.expressions.IrDoWhileLoop
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
@@ -30,7 +29,6 @@ import org.jetbrains.kotlin.ir.expressions.IrTry
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrWhen
-import org.jetbrains.kotlin.ir.expressions.IrWhileLoop
 import org.jetbrains.kotlin.ir.expressions.impl.IrBlockImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrGetValueImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrReturnImpl
@@ -223,11 +221,9 @@ internal class CascadeLazyReadRewriter(
         enclosingFunction: IrFunction,
         contextParam: IrValueParameter,
         lazyVars: Map<IrValueSymbol, IrType>,
-        isDynamic: Boolean = false,
     ) {
         val mutableLazy = lazyVars.toMutableMap()
         val inlineLambdas = mutableSetOf<IrFunctionExpression>()
-        var dynamicDepth = if (isDynamic) 1 else 0
 
         element.transformChildren(
             object : IrElementTransformerVoid() {
@@ -237,24 +233,6 @@ internal class CascadeLazyReadRewriter(
                         IrReturnImpl(visited.startOffset, visited.endOffset, visited.type, newReturnTarget, visited.value)
                     } else {
                         visited
-                    }
-                }
-
-                override fun visitWhileLoop(loop: IrWhileLoop): IrExpression {
-                    dynamicDepth++
-                    return try {
-                        super.visitWhileLoop(loop)
-                    } finally {
-                        dynamicDepth--
-                    }
-                }
-
-                override fun visitDoWhileLoop(loop: IrDoWhileLoop): IrExpression {
-                    dynamicDepth++
-                    return try {
-                        super.visitDoWhileLoop(loop)
-                    } finally {
-                        dynamicDepth--
                     }
                 }
 
@@ -272,12 +250,7 @@ internal class CascadeLazyReadRewriter(
                     if (!expression.function.isSuspend && expression !in inlineLambdas) {
                         return hoistLazyCapturesForNonSuspendLambda(expression, expression, enclosingFunction, lazyVars)
                     }
-                    dynamicDepth++
-                    return try {
-                        super.visitFunctionExpression(expression)
-                    } finally {
-                        dynamicDepth--
-                    }
+                    return super.visitFunctionExpression(expression)
                 }
 
                 override fun visitGetValue(expression: IrGetValue): IrExpression {
@@ -296,26 +269,25 @@ internal class CascadeLazyReadRewriter(
                 }
 
                 override fun visitCall(expression: IrCall): IrExpression {
-                    val dyn = dynamicDepth > 0
                     val fq = expression.symbol.owner.fqNameWhenAvailable
                     if (fq == symbols.cascadeMapFqName) {
                         val innerType = symbols.unwrapLazyType(expression.type)
-                        val lifted = lowering.lowerCascadeMapCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedMap", dyn)
+                        val lifted = lowering.lowerCascadeMapCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedMap")
                         return builders.buildLazyAwaitCall(lifted, innerType)
                     }
                     if (fq == symbols.tapWithLazyFqName) {
                         val innerType = symbols.unwrapLazyType(expression.type)
-                        val lifted = lowering.lowerTapWithLazyCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedTap", dyn)
+                        val lifted = lowering.lowerTapWithLazyCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedTap")
                         return builders.buildLazyAwaitCall(lifted, innerType)
                     }
                     if (lowering.resolveOrPatchPureFn(expression.symbol) != null) {
                         val innerType = symbols.unwrapLazyType(expression.type)
-                        val liftedCall = lowering.lowerPureCascadeCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nested", dyn)
+                        val liftedCall = lowering.lowerPureCascadeCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nested")
                         return builders.buildLazyAwaitCall(liftedCall, innerType)
                     }
                     if (fq == symbols.cascadeLeafFqName) {
                         val innerType = expression.type
-                        val liftedLeaf = lowering.lowerCascadeLeafCall(expression, innerType, enclosingFunction, contextParam, lazyVars, dyn)
+                        val liftedLeaf = lowering.lowerCascadeLeafCall(expression, innerType, enclosingFunction, contextParam, lazyVars)
                         return builders.buildLazyAwaitCall(liftedLeaf, innerType)
                     }
                     markInlineLambdasForCall(expression, inlineLambdas)
@@ -331,7 +303,6 @@ internal class CascadeLazyReadRewriter(
         enclosingFunction: IrFunction,
         contextParam: IrValueParameter,
         lazyVars: MutableMap<IrValueSymbol, IrType>,
-        isDynamic: Boolean = false,
     ): IrExpression {
         if (expr is IrGetValue) {
             val innerType = lazyVars[expr.symbol]
@@ -358,32 +329,32 @@ internal class CascadeLazyReadRewriter(
         }
         if (expr is IrWhen && (collectAllLazyVarRefs(expr, lazyVars).isNotEmpty() || containsPureCascadeOrLeaf(expr))) {
             val innerType = symbols.unwrapLazyType(expr.type)
-            val lifted = lowering.controlFlowLowering.lowerLazyWhen(expr, innerType, enclosingFunction, contextParam, lazyVars, "inlineWhen", isDynamic)
+            val lifted = lowering.controlFlowLowering.lowerLazyWhen(expr, innerType, enclosingFunction, contextParam, lazyVars, "inlineWhen")
             return builders.buildLazyAwaitCall(lifted, innerType)
         }
         if (expr is IrTry && (collectAllLazyVarRefs(expr, lazyVars).isNotEmpty() || containsPureCascadeOrLeaf(expr))) {
             val innerType = symbols.unwrapLazyType(expr.type)
-            val lifted = lowering.controlFlowLowering.lowerLazyTry(expr, innerType, enclosingFunction, contextParam, lazyVars, "inlineTry", isDynamic)
+            val lifted = lowering.controlFlowLowering.lowerLazyTry(expr, innerType, enclosingFunction, contextParam, lazyVars, "inlineTry")
             return builders.buildLazyAwaitCall(lifted, innerType)
         }
         if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.cascadeMapFqName) {
             val innerType = symbols.unwrapLazyType(expr.type)
-            val lifted = lowering.lowerCascadeMapCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineMap", isDynamic)
+            val lifted = lowering.lowerCascadeMapCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineMap")
             return builders.buildLazyAwaitCall(lifted, innerType)
         }
         if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.tapWithLazyFqName) {
             val innerType = symbols.unwrapLazyType(expr.type)
-            val lifted = lowering.lowerTapWithLazyCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineTap", isDynamic)
+            val lifted = lowering.lowerTapWithLazyCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineTap")
             return builders.buildLazyAwaitCall(lifted, innerType)
         }
         if (expr is IrCall && lowering.resolveOrPatchPureFn(expr.symbol) != null) {
             val innerType = symbols.unwrapLazyType(expr.type)
-            val liftedCall = lowering.lowerPureCascadeCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineCall", isDynamic)
+            val liftedCall = lowering.lowerPureCascadeCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineCall")
             return builders.buildLazyAwaitCall(liftedCall, innerType)
         }
         if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.cascadeLeafFqName) {
             val innerType = expr.type
-            val liftedLeaf = lowering.lowerCascadeLeafCall(expr, innerType, enclosingFunction, contextParam, lazyVars, isDynamic)
+            val liftedLeaf = lowering.lowerCascadeLeafCall(expr, innerType, enclosingFunction, contextParam, lazyVars)
             return builders.buildLazyAwaitCall(liftedLeaf, innerType)
         }
 
@@ -391,28 +362,9 @@ internal class CascadeLazyReadRewriter(
         if (expr is IrCall) {
             markInlineLambdasForCall(expr, inlineLambdas)
         }
-        var dynamicDepth = if (isDynamic || expr is IrWhileLoop || expr is IrDoWhileLoop) 1 else 0
 
         expr.transformChildren(
             object : IrElementTransformerVoid() {
-                override fun visitWhileLoop(loop: IrWhileLoop): IrExpression {
-                    dynamicDepth++
-                    return try {
-                        super.visitWhileLoop(loop)
-                    } finally {
-                        dynamicDepth--
-                    }
-                }
-
-                override fun visitDoWhileLoop(loop: IrDoWhileLoop): IrExpression {
-                    dynamicDepth++
-                    return try {
-                        super.visitDoWhileLoop(loop)
-                    } finally {
-                        dynamicDepth--
-                    }
-                }
-
                 override fun visitTypeOperator(expression: IrTypeOperatorCall): IrExpression {
                     if (expression.operator == IrTypeOperator.SAM_CONVERSION) {
                         val fnExpr = expression.argument as? IrFunctionExpression
@@ -427,12 +379,7 @@ internal class CascadeLazyReadRewriter(
                     if (!expression.function.isSuspend && expression !in inlineLambdas) {
                         return hoistLazyCapturesForNonSuspendLambda(expression, expression, enclosingFunction, lazyVars)
                     }
-                    dynamicDepth++
-                    return try {
-                        super.visitFunctionExpression(expression)
-                    } finally {
-                        dynamicDepth--
-                    }
+                    return super.visitFunctionExpression(expression)
                 }
 
                 override fun visitWhen(expression: IrWhen): IrExpression {
@@ -445,7 +392,6 @@ internal class CascadeLazyReadRewriter(
                             contextParam,
                             lazyVars,
                             "inlineWhen",
-                            dynamicDepth > 0,
                         )
                         return builders.buildLazyAwaitCall(lifted, innerType)
                     }
@@ -462,7 +408,6 @@ internal class CascadeLazyReadRewriter(
                             contextParam,
                             lazyVars,
                             "inlineTry",
-                            dynamicDepth > 0,
                         )
                         return builders.buildLazyAwaitCall(lifted, innerType)
                     }
@@ -485,26 +430,25 @@ internal class CascadeLazyReadRewriter(
                 }
 
                 override fun visitCall(expression: IrCall): IrExpression {
-                    val dyn = dynamicDepth > 0
                     val fq = expression.symbol.owner.fqNameWhenAvailable
                     if (fq == symbols.cascadeMapFqName) {
                         val innerType = symbols.unwrapLazyType(expression.type)
-                        val lifted = lowering.lowerCascadeMapCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineMap", dyn)
+                        val lifted = lowering.lowerCascadeMapCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineMap")
                         return builders.buildLazyAwaitCall(lifted, innerType)
                     }
                     if (fq == symbols.tapWithLazyFqName) {
                         val innerType = symbols.unwrapLazyType(expression.type)
-                        val lifted = lowering.lowerTapWithLazyCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineTap", dyn)
+                        val lifted = lowering.lowerTapWithLazyCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineTap")
                         return builders.buildLazyAwaitCall(lifted, innerType)
                     }
                     if (lowering.resolveOrPatchPureFn(expression.symbol) != null) {
                         val innerType = symbols.unwrapLazyType(expression.type)
-                        val liftedCall = lowering.lowerPureCascadeCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineCall", dyn)
+                        val liftedCall = lowering.lowerPureCascadeCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineCall")
                         return builders.buildLazyAwaitCall(liftedCall, innerType)
                     }
                     if (fq == symbols.cascadeLeafFqName) {
                         val innerType = expression.type
-                        val liftedLeaf = lowering.lowerCascadeLeafCall(expression, innerType, enclosingFunction, contextParam, lazyVars, dyn)
+                        val liftedLeaf = lowering.lowerCascadeLeafCall(expression, innerType, enclosingFunction, contextParam, lazyVars)
                         return builders.buildLazyAwaitCall(liftedLeaf, innerType)
                     }
                     markInlineLambdasForCall(expression, inlineLambdas)

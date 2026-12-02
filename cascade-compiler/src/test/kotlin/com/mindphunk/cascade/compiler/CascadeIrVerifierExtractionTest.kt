@@ -70,7 +70,6 @@ class CascadeIrVerifierExtractionTest {
                     isNonSuspend = true,
                     returnsLazyValue = true,
                     hasContextParam = true,
-                    hasKeyParam = true,
                     origParamCount = 0,
                     liftedLazyParamCount = 0,
                     numVars = 0,

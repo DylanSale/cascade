@@ -35,7 +35,7 @@ class StallDetectionTest {
             stallThresholdMs = 50L,
             onStall = { trace, _ -> stalls.add(trace) },
         ) { context ->
-            val slowNode = context.node(key = 300, location = "SlowRpc.kt:77") {
+            val slowNode = context.node(location = "SlowRpc.kt:77") {
                 delay(120)
                 "done"
             }
@@ -59,7 +59,7 @@ class StallDetectionTest {
             stallThresholdMs = 200L,
             onStall = { trace, _ -> stalls.add(trace) },
         ) { context ->
-            val fastNode = context.node(key = 301, location = "FastRpc.kt:12") {
+            val fastNode = context.node(location = "FastRpc.kt:12") {
                 delay(20)
                 "fast"
             }

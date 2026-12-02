@@ -61,7 +61,7 @@ class CascadePerformanceBenchmarkTest {
     @Test
     fun `Micro 1 - LazyValue hot cache hit latency and allocation`() = runBlocking {
         cascadeWithContext { ctx ->
-            val node = ctx.lazyValue(key = 1, location = "hot-hit") { 42 }
+            val node = ctx.lazyValue(location = "hot-hit") { 42 }
             assertEquals(42, node.await())
 
             // Warmup
@@ -245,7 +245,7 @@ class CascadePerformanceBenchmarkTest {
         val cascadeNs = measureNanoTime {
             val total = cascadeWithContext { ctx ->
                 val nodes = List(fanOut) { i ->
-                    ctx.lazyValue(key = i, location = "rpc-$i") {
+                    ctx.lazyValue(location = "rpc-$i") {
                         delay(rpcLatencyMs)
                         i
                     }

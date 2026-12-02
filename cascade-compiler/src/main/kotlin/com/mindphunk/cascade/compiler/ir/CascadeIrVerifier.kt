@@ -84,7 +84,6 @@ internal data class ExtractedFnObl(
     val isNonSuspend: Boolean,
     val returnsLazyValue: Boolean,
     val hasContextParam: Boolean,
-    val hasKeyParam: Boolean,
     val origParamCount: Int,
     val liftedLazyParamCount: Int,
     val numVars: Int,
@@ -109,7 +108,7 @@ internal data class ExtractedModuleObl(
  * of every `@Cascade` and implicit `cascadeLeaf` function in the module and machine-checks them
  * inside Lean 4's kernel using `pure_dag_verify`:
  * 1. Module call-graph acyclicity (real call edges + topological rank witness -> `¬ Reachable u u`).
- * 2. Lowered signature preservation (`!isSuspend`, `LazyValue<T>` return, `$context`/`$key`,
+ * 2. Lowered signature preservation (`!isSuspend`, `LazyValue<T>` return, `$context`,
  *    exact count of lifted `LazyValue` regular & extension-receiver parameters).
  * 3. Per-`GraphContext.node` dependency soundness: intra-function node DAG acyclicity, zero
  *    self-dependency, complete parallel prefetch of every unconditionally awaited dependency, and
@@ -167,11 +166,9 @@ internal class CascadeIrVerifier(
         val hasContextParam = fn.parameters.any {
             it.name.asString() == "\$context" && it.type.classFqName == graphContextFqName
         }
-        val hasKeyParam = fn.parameters.any { it.name.asString() == "\$key" }
         val liftedLazyParamCount = fn.parameters.count { p ->
             (p.kind == IrParameterKind.Regular || p.kind == IrParameterKind.ExtensionReceiver) &&
                 p.name.asString() != "\$context" &&
-                p.name.asString() != "\$key" &&
                 p.type.classFqName == lazyValueFqName
         }
 
@@ -217,7 +214,7 @@ internal class CascadeIrVerifier(
         fun extractNodeCall(call: IrCall, boundNodeId: Int) {
             if (!seenNodeCalls.add(call)) return
             val prefetchDeps = linkedSetOf<Int>()
-            val prefetchFn = (call.arguments.getOrNull(4) as? IrFunctionExpression)?.function
+            val prefetchFn = (call.arguments.getOrNull(3) as? IrFunctionExpression)?.function
             prefetchFn?.body?.acceptChildrenVoid(object : IrVisitorVoid() {
                 override fun visitElement(element: IrElement) {
                     element.acceptChildrenVoid(this)
@@ -231,7 +228,7 @@ internal class CascadeIrVerifier(
 
             val uncondAwaits = linkedSetOf<Int>()
             val condBranchAwaits = linkedSetOf<Int>()
-            val computeFn = (call.arguments.getOrNull(5) as? IrFunctionExpression)?.function
+            val computeFn = (call.arguments.getOrNull(4) as? IrFunctionExpression)?.function
             if (computeFn?.body == null) {
                 // Malformed GraphContext.node without a compute lambda body must fail verification.
                 prefetchDeps.add(boundNodeId)
@@ -357,7 +354,7 @@ internal class CascadeIrVerifier(
 
                         lazyProductFqName -> {
                             if (seenProductCalls.add(init)) {
-                                val arity = extractArrayArgCount(init.arguments.getOrNull(3))
+                                val arity = extractArrayArgCount(init.arguments.getOrNull(2))
                                 if (arity != null) {
                                     productArityByVar[declaration.symbol] = arity
                                     projectedByProductVar.getOrPut(declaration.symbol) { mutableListOf() }
@@ -379,7 +376,7 @@ internal class CascadeIrVerifier(
 
                     lazyProductFqName -> {
                         if (seenProductCalls.add(expression)) {
-                            val arity = extractArrayArgCount(expression.arguments.getOrNull(3))
+                            val arity = extractArrayArgCount(expression.arguments.getOrNull(2))
                             if (arity != null) {
                                 standaloneProducts.add(ExtractedLazyProductObl(arity, emptyList()))
                             }
@@ -387,7 +384,7 @@ internal class CascadeIrVerifier(
                     }
 
                     projectLazyFieldFqName -> {
-                        // projectLazyField(0: source, 1: fieldIndex, 2: context, 3: key, 4: location, 5: fallbackExtract)
+                        // projectLazyField(0: source, 1: fieldIndex, 2: context, 3: location, 4: fallbackExtract)
                         val recv = expression.arguments.getOrNull(0)
                         val fieldIdxConst = (expression.arguments.getOrNull(1) as? IrConst)?.value as? Int
                         val unwrappedRecv = unwrapReceiverValue(recv)
@@ -399,7 +396,7 @@ internal class CascadeIrVerifier(
                             }
 
                             recv is IrCall && recv.symbol.owner.fqNameWhenAvailable == lazyProductFqName -> {
-                                val arity = extractArrayArgCount(recv.arguments.getOrNull(3))
+                                val arity = extractArrayArgCount(recv.arguments.getOrNull(2))
                                 if (arity != null) {
                                     seenProductCalls.add(recv)
                                     val idxToRecord = fieldIdxConst ?: arity
@@ -449,7 +446,7 @@ internal class CascadeIrVerifier(
                     if (expression.returnTargetSymbol == fn.symbol) {
                         val valCall = expression.value as? IrCall
                         if (valCall != null && valCall.symbol.owner.fqNameWhenAvailable == memoizeLazyFqName) {
-                            val count = extractArrayArgCount(valCall.arguments.getOrNull(3))
+                            val count = extractArrayArgCount(valCall.arguments.getOrNull(2))
                             if (count != null) {
                                 actualArgCounts.add(count)
                             } else {
@@ -479,7 +476,6 @@ internal class CascadeIrVerifier(
             isNonSuspend = isNonSuspend,
             returnsLazyValue = returnsLazyValue,
             hasContextParam = hasContextParam,
-            hasKeyParam = hasKeyParam,
             origParamCount = fnSnap.origParamCount,
             liftedLazyParamCount = liftedLazyParamCount,
             numVars = nextVarId,
@@ -544,7 +540,6 @@ internal class CascadeIrVerifier(
             appendLine("      isNonSuspend := ${fn.isNonSuspend},")
             appendLine("      returnsLazyValue := ${fn.returnsLazyValue},")
             appendLine("      hasContextParam := ${fn.hasContextParam},")
-            appendLine("      hasKeyParam := ${fn.hasKeyParam},")
             appendLine("      origParamCount := ${fn.origParamCount},")
             appendLine("      liftedLazyParamCount := ${fn.liftedLazyParamCount},")
             appendLine("      numVars := ${fn.numVars},")

@@ -45,9 +45,9 @@ class DeterministicBatchingTest {
 
         val result = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val u1 = ctx.lazyValue(key = 101) { userLoader.load("u1") }
-                val u2 = ctx.lazyValue(key = 102) { userLoader.load("u2") }
-                val u3 = ctx.lazyValue(key = 103) { userLoader.load("u3") }
+                val u1 = ctx.lazyValue() { userLoader.load("u1") }
+                val u2 = ctx.lazyValue() { userLoader.load("u2") }
+                val u3 = ctx.lazyValue() { userLoader.load("u3") }
                 listOf(u1, u2, u3).awaitAll()
             }
         }
@@ -77,15 +77,15 @@ class DeterministicBatchingTest {
 
         val result = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val r1 = ctx.lazyValue(key = 104) {
+                val r1 = ctx.lazyValue() {
                     val orgId = userLoader.load("u1")
                     orgLoader.load(orgId)
                 }
-                val r2 = ctx.lazyValue(key = 105) {
+                val r2 = ctx.lazyValue() {
                     val orgId = userLoader.load("u2")
                     orgLoader.load(orgId)
                 }
-                val r3 = ctx.lazyValue(key = 106) {
+                val r3 = ctx.lazyValue() {
                     val orgId = userLoader.load("u3")
                     orgLoader.load(orgId)
                 }
@@ -126,12 +126,12 @@ class DeterministicBatchingTest {
 
         val result = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val slow = ctx.lazyValue(key = 107) {
+                val slow = ctx.lazyValue() {
                     delay(150L)
                     slowFinished.set(true)
                     "slow-done"
                 }
-                val fast = ctx.lazyValue(key = 108) {
+                val fast = ctx.lazyValue() {
                     cascadeBatch("fast-fallback", "k1", windowMs = 15L) { keys ->
                         batchFlushedBeforeSlowFinished.set(!slowFinished.get())
                         keys.associateWith { "fast-$it" }
@@ -159,15 +159,15 @@ class DeterministicBatchingTest {
         val (reqA, reqB) = withTimeout(2_000L) {
             val a = async {
                 cascadeWithContext { ctx ->
-                    val n1 = ctx.lazyValue(key = 109) { sharedLoader.load("a1") }
-                    val n2 = ctx.lazyValue(key = 110) { sharedLoader.load("a2") }
+                    val n1 = ctx.lazyValue() { sharedLoader.load("a1") }
+                    val n2 = ctx.lazyValue() { sharedLoader.load("a2") }
                     listOf(n1, n2).awaitAll()
                 }
             }
             val b = async {
                 cascadeWithContext { ctx ->
-                    val n1 = ctx.lazyValue(key = 111) { sharedLoader.load("b1") }
-                    val n2 = ctx.lazyValue(key = 112) { sharedLoader.load("b2") }
+                    val n1 = ctx.lazyValue() { sharedLoader.load("b1") }
+                    val n2 = ctx.lazyValue() { sharedLoader.load("b2") }
                     listOf(n1, n2).awaitAll()
                 }
             }
@@ -192,11 +192,11 @@ class DeterministicBatchingTest {
 
         val recovered = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val bad = ctx.lazyValue(key = 113) { failLoader.load("bad") }
+                val bad = ctx.lazyValue() { failLoader.load("bad") }
                 assertFailsWith<CascadeExecutionException> { bad.await() }
                 // Subsequent wave in the same graph must still reach quiescence immediately
-                val g1 = ctx.lazyValue(key = 114) { okLoader.load("g1") }
-                val g2 = ctx.lazyValue(key = 115) { okLoader.load("g2") }
+                val g1 = ctx.lazyValue() { okLoader.load("g1") }
+                val g2 = ctx.lazyValue() { okLoader.load("g2") }
                 listOf(g1, g2).awaitAll()
             }
         }
@@ -233,11 +233,11 @@ class DeterministicBatchingTest {
         val results = withTimeout(1_000L) {
             cascadeWithContext { ctx ->
                 val memoKey = MemoizeKey("loadVet", listOf("vet-1"))
-                val w1 = ctx.lazyValue(key = 10, location = "vetHistory") {
+                val w1 = ctx.lazyValue(location = "vetHistory") {
                     val slot = ctx.acquireMemoSlot(memoKey)
                     if (slot.isOwner) ctx.completeMemoSlot(slot, loader.load("vet-1")) else slot.awaitValue() as String
                 }
-                val w2 = ctx.lazyValue(key = 11, location = "vetAudit") {
+                val w2 = ctx.lazyValue(location = "vetAudit") {
                     val slot = ctx.acquireMemoSlot(memoKey)
                     if (slot.isOwner) ctx.completeMemoSlot(slot, loader.load("vet-1")) else slot.awaitValue() as String
                 }
@@ -265,17 +265,17 @@ class DeterministicBatchingTest {
         val startNs = System.nanoTime()
         val profiled = withTimeout(2_000L) {
             cascadeProfiledWithContext { ctx ->
-                val slow = ctx.lazyValue(key = 201, location = "nonBatchRpc") {
+                val slow = ctx.lazyValue(location = "nonBatchRpc") {
                     delay(200L)
                     slowFinished.set(true)
                     "slow-done"
                 }
-                val b1 = ctx.lazyValue(key = 202, location = "batched1") {
+                val b1 = ctx.lazyValue(location = "batched1") {
                     val v = loader.load("k1")
                     batchStartedMs.compareAndSet(0, ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1))
                     v
                 }
-                val b2 = ctx.lazyValue(key = 203, location = "batched2") {
+                val b2 = ctx.lazyValue(location = "batched2") {
                     loader.load("k2")
                 }
                 listOf(slow, b1, b2).awaitAll()
@@ -306,8 +306,8 @@ class DeterministicBatchingTest {
         }
         val result = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val a = ctx.lazyValue(key = 204) { loader.load("a") }
-                val b = ctx.lazyValue(key = 205) { loader.load("b") }
+                val a = ctx.lazyValue() { loader.load("a") }
+                val b = ctx.lazyValue() { loader.load("b") }
                 listOf(a, b).awaitAll()
             }
         }

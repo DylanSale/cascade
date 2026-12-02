@@ -43,11 +43,11 @@ class CascadeEdgeCaseRuntimeTest {
         // Sequential semantics require A's exception to be observed first.
         val caught = runCatching {
             cascadeWithContext { ctx ->
-                val a = ctx.lazyValue<Int>(key = 1, location = "rpcA") {
+                val a = ctx.lazyValue<Int>(location = "rpcA") {
                     delay(40)
                     throw IllegalStateException("A_FAILED")
                 }
-                val b = ctx.lazyValue<Int>(key = 2, location = "rpcB") {
+                val b = ctx.lazyValue<Int>(location = "rpcB") {
                     delay(5)
                     throw IllegalArgumentException("B_FAILED")
                 }
@@ -74,7 +74,7 @@ class CascadeEdgeCaseRuntimeTest {
         val errors = mutableListOf<Throwable?>()
         runCatching {
             cascadeWithContext { ctx ->
-                val failing = ctx.lazyValue<Int>(key = 1, location = "failOnce") {
+                val failing = ctx.lazyValue<Int>(location = "failOnce") {
                     delay(15)
                     executions.incrementAndGet()
                     throw IllegalStateException("FAIL_ONCE")

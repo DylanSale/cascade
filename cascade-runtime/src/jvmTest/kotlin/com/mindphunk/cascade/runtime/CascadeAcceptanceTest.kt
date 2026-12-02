@@ -37,11 +37,11 @@ class CascadeAcceptanceTest {
         val expensiveCalls = AtomicInteger(0)
 
         val result = cascadeWithContext { context ->
-            val primaryNode = context.node(key = 1, location = "Test1.kt:1") {
+            val primaryNode = context.node(location = "Test1.kt:1") {
                 delay(10)
                 "primary-ok"
             }
-            val debugNode = context.node(key = 2, location = "Test1.kt:2") {
+            val debugNode = context.node(location = "Test1.kt:2") {
                 expensiveCalls.incrementAndGet()
                 delay(100)
                 "debug-summary"
@@ -61,18 +61,17 @@ class CascadeAcceptanceTest {
     fun `test 2 - applicative parallel hoisting executes independent prefetches concurrently`() = runTest {
         val startTime = currentTime
         val result = cascadeWithContext { context ->
-            val rpcA = context.node(key = 10, location = "Test2.kt:1") {
+            val rpcA = context.node(location = "Test2.kt:1") {
                 delay(100)
                 "A"
             }
-            val rpcB = context.node(key = 11, location = "Test2.kt:2") {
+            val rpcB = context.node(location = "Test2.kt:2") {
                 delay(100)
                 "B"
             }
 
             // Lowered @Cascade body hoists prefetch() of both nodes before first suspension
             val joined = context.node(
-                key = 12,
                 location = "Test2.kt:3",
                 prefetch = { listOf(rpcA, rpcB) },
             ) {
@@ -147,7 +146,6 @@ class CascadeAcceptanceTest {
             }
 
             val footerNode = context.node(
-                key = 31,
                 location = "Test4.kt:2",
                 onReserveTickets = { listOf(blueprint.registerConsumer()) },
             ) { tickets ->
@@ -202,7 +200,6 @@ class CascadeAcceptanceTest {
             }
 
             val auditNode = context.node(
-                key = 41,
                 location = "Test5.kt:2",
                 onReserveTickets = { listOf(blueprint.registerConsumer()) },
             ) { tickets ->
@@ -266,7 +263,6 @@ class CascadeAcceptanceTest {
             }
 
             val auditNode = context.node(
-                key = 51,
                 location = "Test6.kt:2",
                 onReserveTickets = { listOf(blueprint.registerConsumer()) },
             ) { tickets ->
@@ -370,7 +366,7 @@ class CascadeAcceptanceTest {
                     for (i in 0 until 10) emit("t$i")
                 }
             }
-            val pricingNode = context.node(key = 61, location = "Test8a.kt:2") {
+            val pricingNode = context.node(location = "Test8a.kt:2") {
                 pricingCalls.incrementAndGet()
                 2.0
             }
@@ -409,7 +405,7 @@ class CascadeAcceptanceTest {
                     }
                 }
             }
-            val pricingNode = context.node(key = 71, location = "Test8b.kt:2") {
+            val pricingNode = context.node(location = "Test8b.kt:2") {
                 pricingStartTime.set((currentTime - startTime).toInt())
                 pricingCalls.incrementAndGet()
                 delay(20)

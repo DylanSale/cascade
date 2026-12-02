@@ -56,7 +56,6 @@ public class PureLazyValue<out T>(
 @InternalCascadeApi
 public class LazyProduct<out T>(
     private val context: GraphContext,
-    private val key: Int,
     private val location: String,
     private val fields: Array<LazyValue<*>>,
     private val materialize: suspend (Array<LazyValue<*>>) -> T,
@@ -66,7 +65,6 @@ public class LazyProduct<out T>(
 
     private fun ensureMaterialized(): LazyValue<T> = withLock(lock) {
         materializedNode ?: context.node(
-            key = key,
             location = location,
             prefetch = { fields.toList() },
             compute = { materialize(fields) },
@@ -92,13 +90,11 @@ public class LazyProduct<out T>(
 @InternalCascadeApi
 public fun <T> lazyProduct(
     context: GraphContext,
-    key: Int,
     location: String,
     fields: Array<LazyValue<*>>,
     materialize: suspend (Array<LazyValue<*>>) -> T,
 ): LazyValue<T> = LazyProduct(
     context = context,
-    key = key,
     location = location,
     fields = fields,
     materialize = materialize,
@@ -117,7 +113,6 @@ public fun <S, F> projectLazyField(
     source: LazyValue<S>,
     fieldIndex: Int,
     context: GraphContext,
-    key: Int,
     location: String,
     fallbackExtract: (S) -> F,
 ): LazyValue<F> {
@@ -128,7 +123,6 @@ public fun <S, F> projectLazyField(
         return pureLazyValue(fallbackExtract(source.value))
     }
     return context.node(
-        key = key,
         location = location,
         prefetch = { listOf(source) },
         compute = { fallbackExtract(source.await()) },
@@ -143,12 +137,10 @@ public fun <S, F> projectLazyField(
 @InternalCascadeApi
 public fun <T> memoizeLazyValue(
     context: GraphContext,
-    key: Int,
     functionId: String,
     argValues: Array<LazyValue<*>>,
     inner: LazyValue<T>,
 ): LazyValue<T> = context.node(
-    key = key,
     location = "memo:$functionId",
     prefetch = { argValues.toList() },
     compute = {
@@ -193,8 +185,8 @@ public fun <T> pureLazyValue(value: T): LazyValue<T> = PureLazyValue(value)
  * Parallel fan-out combinator over a [List] inside a pure non-suspending `@Cascade` function.
  *
  * The Cascade K2 compiler plugin lowers `list.cascadeMap { item -> ... }` into
- * [cascadeMapInternal], allocating a unique `$key` per element and prefetching all element
- * subgraphs in parallel (enabling deterministic quiescent `BatchLoader` coalescing across the list).
+ * [cascadeMapInternal], prefetching all element subgraphs in parallel (enabling deterministic
+ * quiescent `BatchLoader` coalescing across the list).
  */
 @Cascade
 public fun <T, R> List<T>.cascadeMap(
@@ -210,20 +202,17 @@ public fun <T, R> List<T>.cascadeMap(
 public fun <T, R> cascadeMapInternal(
     items: LazyValue<List<T>>,
     context: GraphContext,
-    key: Int,
     location: String,
-    transform: (LazyValue<T>, GraphContext, Int) -> LazyValue<R>,
+    transform: (LazyValue<T>, GraphContext) -> LazyValue<R>,
 ): LazyValue<List<R>> = context.node(
-    key = key,
     location = location,
     prefetch = { listOf(items) },
     compute = {
         val list = items.await()
         if (list.isEmpty()) return@node emptyList()
         val nodes = ArrayList<LazyValue<R>>(list.size)
-        for ((idx, elem) in list.withIndex()) {
-            val itemKey = key xor ((idx + 1) * 0x9E3779B9.toInt())
-            val node = transform(pureLazyValue(elem), context, itemKey)
+        for (elem in list) {
+            val node = transform(pureLazyValue(elem), context)
             node.prefetch(context)
             nodes.add(node)
         }
@@ -258,12 +247,10 @@ public fun <T, M, D> tapWithLazyInternal(
     stream: LazyValue<WarmStream<T>>,
     dependency: LazyValue<D>,
     context: GraphContext,
-    key: Int,
     location: String,
     computeMetric: (item: T, index: Int, elapsedNs: Long, dep: D) -> M,
 ): LazyValue<Pair<WarmStream<T>, WarmStream<M>>> {
     val pairNode: LazyValue<Pair<WarmStream<T>, WarmStream<M>>> = context.node(
-        key = key,
         location = location,
         prefetch = { listOf(stream) },
         compute = {
@@ -272,20 +259,17 @@ public fun <T, M, D> tapWithLazyInternal(
         },
     )
     val firstField = context.node(
-        key = key xor 0x1357_2468,
         location = "$location.results",
         prefetch = { listOf(pairNode) },
         compute = { pairNode.await().first },
     )
     val secondField = context.node(
-        key = key xor 0x2468_1357,
         location = "$location.telemetry",
         prefetch = { listOf(pairNode) },
         compute = { pairNode.await().second },
     )
     return lazyProduct(
         context = context,
-        key = key xor 0x55AA_55AA,
         location = "$location.pair",
         fields = arrayOf(firstField, secondField),
         materialize = { pairNode.await() },

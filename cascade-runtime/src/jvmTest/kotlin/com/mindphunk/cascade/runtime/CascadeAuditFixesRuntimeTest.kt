@@ -115,7 +115,7 @@ class CascadeAuditFixesRuntimeTest {
         val cancelledScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         cancelledScope.cancel("already cancelled")
         val ctx = DefaultGraphContext(cancelledScope)
-        val node = ctx.lazyValue(key = 1, location = "pre-cancelled") { 42 }
+        val node = ctx.lazyValue(location = "pre-cancelled") { 42 }
 
         val err = withTimeout(1_500) {
             runCatching { node.await() }.exceptionOrNull()
@@ -131,7 +131,7 @@ class CascadeAuditFixesRuntimeTest {
         var tapError: Throwable? = null
         var primaryError: Throwable? = null
         cascadeWithContext { ctx ->
-            val dep = ctx.lazyValue(key = 1, location = "dep") { "tag" }
+            val dep = ctx.lazyValue(location = "dep") { "tag" }
             val failingSource = warmStream<Int> { emit ->
                 emit(1)
                 throw IllegalStateException("UPSTREAM_CRASH")
@@ -162,7 +162,7 @@ class CascadeAuditFixesRuntimeTest {
     @Test
     fun `5b - tapWith TapStream opened after ResultStream finishes terminates cleanly instead of hanging`() = runBlocking(Dispatchers.Default) {
         val tapItems = cascadeWithContext { ctx ->
-            val dep = ctx.lazyValue(key = 2, location = "dep") { "tag" }
+            val dep = ctx.lazyValue(location = "dep") { "tag" }
             val source = warmStream { emit ->
                 emit(10)
                 emit(20)
@@ -192,9 +192,9 @@ class CascadeAuditFixesRuntimeTest {
         }
 
         val (present, nullVal, missingErr) = cascadeWithContext { ctx ->
-            val a = ctx.lazyValue(key = 1) { loader.load("present") }
-            val b = ctx.lazyValue(key = 2) { loader.load("nullVal") }
-            val c = ctx.lazyValue(key = 3) { runCatching { loader.load("missing") }.exceptionOrNull() }
+            val a = ctx.lazyValue() { loader.load("present") }
+            val b = ctx.lazyValue() { loader.load("nullVal") }
+            val c = ctx.lazyValue() { runCatching { loader.load("missing") }.exceptionOrNull() }
             a.prefetch(ctx)
             b.prefetch(ctx)
             c.prefetch(ctx)

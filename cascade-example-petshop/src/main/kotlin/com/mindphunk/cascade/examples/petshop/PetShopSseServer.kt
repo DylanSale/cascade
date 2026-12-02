@@ -53,13 +53,13 @@ class PetShopSseServer(
             handleStream(exchange)
         }
         server.createContext("/pets/profile.json") { exchange ->
-            handleProfileAsync(exchange)
+            handleWithErrorLogging(exchange, ::handleProfileAsync)
         }
         server.createContext("/pets/profile-flow.json") { exchange ->
-            handleProfileFlow(exchange)
+            handleWithErrorLogging(exchange, ::handleProfileFlow)
         }
         server.createContext("/pets/dag.html") { exchange ->
-            handleDagHtml(exchange)
+            handleWithErrorLogging(exchange, ::handleDagHtml)
         }
     }
 
@@ -70,6 +70,22 @@ class PetShopSseServer(
     override fun close() {
         server.stop(0)
         executor.shutdown()
+    }
+
+    private fun handleWithErrorLogging(exchange: HttpExchange, handler: (HttpExchange) -> Unit) {
+        try {
+            handler(exchange)
+        } catch (t: Throwable) {
+            System.err.println("[PetShopSseServer] Unhandled error for ${exchange.requestURI}: ${t.message}")
+            t.printStackTrace(System.err)
+            runCatching {
+                val msg = "Internal Server Error: ${t.message ?: t::class.java.simpleName}"
+                val bytes = msg.toByteArray(StandardCharsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "text/plain; charset=utf-8")
+                exchange.sendResponseHeaders(500, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+        }
     }
 
     private fun handleStream(exchange: HttpExchange) {
@@ -90,16 +106,27 @@ class PetShopSseServer(
         exchange.sendResponseHeaders(200, 0)
 
         exchange.responseBody.use { out ->
-            val report = runBlocking(Dispatchers.Default) {
-                service.streamCatalogSse(request) { sseEvent ->
-                    val bytes = sseEvent.toWireFormat().toByteArray(StandardCharsets.UTF_8)
-                    kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        out.write(bytes)
-                        out.flush()
+            try {
+                val report = runBlocking(Dispatchers.Default) {
+                    service.streamCatalogSse(request) { sseEvent ->
+                        val bytes = sseEvent.toWireFormat().toByteArray(StandardCharsets.UTF_8)
+                        kotlinx.coroutines.withContext(Dispatchers.IO) {
+                            out.write(bytes)
+                            out.flush()
+                        }
                     }
                 }
+                lastProfile.set(report)
+            } catch (t: Throwable) {
+                System.err.println("[PetShopSseServer] Error streaming ${exchange.requestURI}: ${t.message}")
+                t.printStackTrace(System.err)
+                runCatching {
+                    val errMsg = escapeJsonValue(t.message ?: t::class.java.simpleName)
+                    val errEvent = SseEvent(id = "error", event = "error", data = "{\"message\":\"$errMsg\"}")
+                    out.write(errEvent.toWireFormat().toByteArray(StandardCharsets.UTF_8))
+                    out.flush()
+                }
             }
-            lastProfile.set(report)
         }
     }
 

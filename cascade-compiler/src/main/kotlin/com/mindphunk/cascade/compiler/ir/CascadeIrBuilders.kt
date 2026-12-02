@@ -143,7 +143,6 @@ internal class CascadeIrBuilders(
         computeFn: IrSimpleFunction,
         enclosingFunction: IrFunction,
         nodeFn: IrSimpleFunctionSymbol,
-        isDynamic: Boolean = false,
     ): IrExpression {
         val lazyAnyType = symbols.lazyValueClassSymbol!!.typeWith(pluginContext.irBuiltIns.anyNType)
         val lazyListType = pluginContext.irBuiltIns.listClass.typeWith(lazyAnyType)
@@ -180,11 +179,10 @@ internal class CascadeIrBuilders(
                 contextParam.type,
                 contextParam.symbol,
             )
-            arguments[1] = symbols.buildNodeKeyExpr(enclosingFunction, contextParam, isDynamic)
-            arguments[2] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, location)
-            arguments[3] = reserveFn
-            arguments[4] = prefetchFn
-            arguments[5] = computeExpr
+            arguments[1] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, location)
+            arguments[2] = reserveFn
+            arguments[3] = prefetchFn
+            arguments[4] = computeExpr
         }
     }
 
@@ -356,10 +354,9 @@ internal class CascadeIrBuilders(
                     ).apply {
                         typeArguments[0] = returnInnerType
                         arguments[0] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
-                        arguments[1] = symbols.buildNodeKeyExpr(declaration)
-                        arguments[2] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, fnId)
-                        arguments[3] = argsArray
-                        arguments[4] = visited.value
+                        arguments[1] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, fnId)
+                        arguments[2] = argsArray
+                        arguments[3] = visited.value
                     }
                     return IrReturnImpl(
                         visited.startOffset,

@@ -570,7 +570,6 @@ public interface GraphContext {
 
     @InternalCascadeApi
     public fun <T> node(
-        key: Int,
         location: String,
         onReserveTickets: () -> List<StreamTicket<*>> = ::emptyList,
         prefetch: () -> List<LazyValue<*>> = ::emptyList,
@@ -606,13 +605,6 @@ public interface GraphContext {
     @InternalCascadeApi
     public fun sealBlueprints()
 
-    /**
-     * Generates a fresh per-invocation node key derived from [baseKey] for loops and dynamic
-     * collection lambdas so repeated iterations at the same call site never collide.
-     */
-    @InternalCascadeApi
-    public fun nextDynamicKey(baseKey: Int): Int
-
     @InternalCascadeApi
     public suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T
 }
@@ -632,30 +624,22 @@ internal class DefaultGraphContext(
         coordinator = roundCoordinator,
     )
 
-    private val nodes = CascadeConcurrentMap<Int, LazyValue<*>>()
     private val streamBlueprints = CascadeConcurrentMap<Int, WarmStreamBlueprint<*>>()
     private val memoSlotCache = CascadeConcurrentMap<MemoizeKey, CompletableDeferred<Any?>>()
     private val batchSchedulers = CascadeConcurrentMap<String, BatchGroupScheduler<*, *>>()
-    private val dynamicKeySeq = CascadeAtomicInt(0)
 
-    override fun nextDynamicKey(baseKey: Int): Int = baseKey xor (dynamicKeySeq.incrementAndGet() * 0x9E3779B9.toInt())
-
-    @Suppress("UNCHECKED_CAST")
     override fun <T> node(
-        key: Int,
         location: String,
         onReserveTickets: () -> List<StreamTicket<*>>,
         prefetch: () -> List<LazyValue<*>>,
         compute: suspend (reservedTickets: List<StreamTicket<*>>) -> T,
-    ): LazyValue<T> = nodes.computeIfAbsent(key) {
-        LazyValueImpl(
-            context = this,
-            location = location,
-            onReserveTickets = onReserveTickets,
-            prefetchDeps = prefetch,
-            compute = compute,
-        )
-    } as LazyValue<T>
+    ): LazyValue<T> = LazyValueImpl(
+        context = this,
+        location = location,
+        onReserveTickets = onReserveTickets,
+        prefetchDeps = prefetch,
+        compute = compute,
+    )
 
     @Suppress("UNCHECKED_CAST")
     override fun <T> memoizeStream(

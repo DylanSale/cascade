@@ -66,7 +66,7 @@ import org.jetbrains.kotlin.name.SpecialNames
  *
  * 1. Rewrites every non-suspending `@Cascade` function (and implicit non-public `= cascadeLeaf { ... }`
  *    function) `fun f(a: A, b: B): R` into
- *    `fun f(a: LazyValue<A>, b: LazyValue<B>, $context: GraphContext, $key: Int): LazyValue<R>`.
+ *    `fun f(a: LazyValue<A>, b: LazyValue<B>, $context: GraphContext): LazyValue<R>`.
  * 2. Lowers `cascadeLeaf { suspendBody }` expression bodies into lazy `$context.node(...)` nodes
  *    with automatic enclosing function-name location inference and parallel dependency prefetch.
  * 3. Lowers `Pair`, `to`, `Triple`, and pure `data class` constructors into `LazyProduct<T>` carriers
@@ -78,7 +78,7 @@ import org.jetbrains.kotlin.name.SpecialNames
  *    `cascadeGraphInternal` / `cascadeGraphProfiledInternal`.
  *
  * Lowering responsibilities are cleanly partitioned across:
- * - [CascadeIrSymbols]: runtime symbol lookups, type formatting, and deterministic/dynamic `$key` generation.
+ * - [CascadeIrSymbols]: runtime symbol lookups and type formatting.
  * - [CascadeIrBuilders]: low-level IR lambda, node-call, temp-var, and `@Memoize` builders.
  * - [CascadeStructLowering]: `LazyProduct` construction and `projectLazyField` projection/hoisting.
  * - [CascadeControlFlowLowering]: `if`/`when`/`try` early-return conversion and lazy branch/catch lowering.
@@ -95,8 +95,6 @@ internal class CascadePureDagLowering(
     internal val lazyReadRewriter = CascadeLazyReadRewriter(symbols, builders, this)
 
     fun lower(moduleFragment: IrModuleFragment) {
-        symbols.moduleKeySalt = moduleFragment.name.asString().hashCode() * 0x45D9F3B
-        symbols.resetKeySequences()
         val lazyCls = symbols.lazyValueClassSymbol ?: return
         val ctxCls = symbols.graphContextClassSymbol ?: return
 
@@ -109,8 +107,7 @@ internal class CascadePureDagLowering(
                         val origParamTypes = mutableMapOf<Int, IrType>()
                         for ((idx, param) in declaration.parameters.withIndex()) {
                             if ((param.kind == IrParameterKind.Regular || param.kind == IrParameterKind.ExtensionReceiver) &&
-                                param.name.asString() != CONTEXT_PARAM_NAME &&
-                                param.name.asString() != KEY_PARAM_NAME
+                                param.name.asString() != CONTEXT_PARAM_NAME
                             ) {
                                 val origType = param.type
                                 origParamTypes[idx] = origType
@@ -126,12 +123,6 @@ internal class CascadePureDagLowering(
                             declaration.addValueParameter {
                                 name = Name.identifier(CONTEXT_PARAM_NAME)
                                 type = ctxCls.typeWith()
-                                origin = IrDeclarationOrigin.DEFINED
-                                kind = IrParameterKind.Regular
-                            }
-                            declaration.addValueParameter {
-                                name = Name.identifier(KEY_PARAM_NAME)
-                                type = pluginContext.irBuiltIns.intType
                                 origin = IrDeclarationOrigin.DEFINED
                                 kind = IrParameterKind.Regular
                             }
@@ -203,8 +194,7 @@ internal class CascadePureDagLowering(
         val origParamTypes = mutableMapOf<Int, IrType>()
         for ((idx, param) in owner.parameters.withIndex()) {
             if ((param.kind == IrParameterKind.Regular || param.kind == IrParameterKind.ExtensionReceiver) &&
-                param.name.asString() != CONTEXT_PARAM_NAME &&
-                param.name.asString() != KEY_PARAM_NAME
+                param.name.asString() != CONTEXT_PARAM_NAME
             ) {
                 origParamTypes[idx] = param.type
                 if (!symbols.isLazyValueType(param.type)) {
@@ -219,12 +209,6 @@ internal class CascadePureDagLowering(
             owner.addValueParameter {
                 name = Name.identifier(CONTEXT_PARAM_NAME)
                 type = ctxCls.typeWith()
-                origin = IrDeclarationOrigin.DEFINED
-                kind = IrParameterKind.Regular
-            }
-            owner.addValueParameter {
-                name = Name.identifier(KEY_PARAM_NAME)
-                type = pluginContext.irBuiltIns.intType
                 origin = IrDeclarationOrigin.DEFINED
                 kind = IrParameterKind.Regular
             }
@@ -288,7 +272,6 @@ internal class CascadePureDagLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         expectedReturnInnerType: IrType,
         synthesizeImplicitUnitReturn: Boolean = false,
-        isDynamic: Boolean = false,
         outPendingEffects: MutableList<Pair<IrValueSymbol, IrType>>? = null,
     ) {
         val newStatements = ArrayList<IrStatement>(statements.size)
@@ -337,7 +320,6 @@ internal class CascadePureDagLowering(
                 computeFn = seqFn,
                 enclosingFunction = enclosingFunction,
                 nodeFn = nodeFn,
-                isDynamic = isDynamic,
             )
         }
 
@@ -376,7 +358,6 @@ internal class CascadePureDagLowering(
                         lazyVars = lazyVars,
                         preStatements = newStatements,
                         locationHint = "${enclosingFunction.name.asString()}.${stmt.name.asString()}",
-                        isDynamic = isDynamic,
                     )
                     stmt.type = lifted.type
                     stmt.initializer = lifted
@@ -394,7 +375,6 @@ internal class CascadePureDagLowering(
                             lazyVars = lazyVars,
                             preStatements = newStatements,
                             locationHint = "${enclosingFunction.name.asString()}#return",
-                            isDynamic = isDynamic,
                         )
                         val sequenced = sequenceEffectsBeforeReturn(lifted, "${enclosingFunction.name.asString()}#seqReturn")
                         newStatements.add(
@@ -420,7 +400,6 @@ internal class CascadePureDagLowering(
                         lazyVars = lazyVars,
                         expectedReturnInnerType = expectedReturnInnerType,
                         synthesizeImplicitUnitReturn = false,
-                        isDynamic = isDynamic,
                         outPendingEffects = pendingEffectVars,
                     )
                     newStatements.addAll(innerStmts)
@@ -442,7 +421,6 @@ internal class CascadePureDagLowering(
                             contextParam = contextParam,
                             lazyVars = lazyVars,
                             locationHint = "${enclosingFunction.name.asString()}#try",
-                            isDynamic = isDynamic,
                         )
                         val sequenced = sequenceEffectsBeforeReturn(lifted, "${enclosingFunction.name.asString()}#seqTry")
                         newStatements.add(
@@ -466,7 +444,6 @@ internal class CascadePureDagLowering(
                             contextParam = contextParam,
                             lazyVars = lazyVars,
                             locationHint = "${enclosingFunction.name.asString()}#tryEffect",
-                            isDynamic = isDynamic,
                         )
                         val effVar = builders.buildTempVariable(
                             namePrefix = "_cascadeEff",
@@ -500,7 +477,6 @@ internal class CascadePureDagLowering(
                             lazyVars = lazyVars,
                             preStatements = newStatements,
                             locationHint = "${enclosingFunction.name.asString()}#earlyReturn",
-                            isDynamic = isDynamic,
                         )
                         val sequenced = sequenceEffectsBeforeReturn(lifted, "${enclosingFunction.name.asString()}#seqEarlyReturn")
                         newStatements.add(
@@ -524,7 +500,6 @@ internal class CascadePureDagLowering(
                             contextParam = contextParam,
                             lazyVars = lazyVars,
                             locationHint = "${enclosingFunction.name.asString()}#whenEffect",
-                            isDynamic = isDynamic,
                         )
                         val effVar = builders.buildTempVariable(
                             namePrefix = "_cascadeEff",
@@ -554,7 +529,6 @@ internal class CascadePureDagLowering(
                             lazyVars = lazyVars,
                             preStatements = newStatements,
                             locationHint = "${enclosingFunction.name.asString()}#effect",
-                            isDynamic = isDynamic,
                         )
                         val effVar = builders.buildTempVariable(
                             namePrefix = "_cascadeEff",
@@ -613,7 +587,6 @@ internal class CascadePureDagLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         preStatements: MutableList<IrStatement>?,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression {
         // 1. Already a lazy variable reference -> return directly!
         if (expr is IrGetValue && expr.symbol in lazyVars) {
@@ -626,24 +599,24 @@ internal class CascadePureDagLowering(
             )
         }
 
-        // 2. `cascadeLeaf(location) { suspendBody }` -> `$context.node(key, loc, prefetch = ...) { ... }`
+        // 2. `cascadeLeaf(location) { suspendBody }` -> `$context.node(loc, prefetch = ...) { ... }`
         if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.cascadeLeafFqName) {
-            return lowerCascadeLeafCall(expr, expectedInnerType, enclosingFunction, contextParam, lazyVars, isDynamic)
+            return lowerCascadeLeafCall(expr, expectedInnerType, enclosingFunction, contextParam, lazyVars)
         }
 
         // 2b. `list.cascadeMap { item -> ... }` -> `cascadeMapInternal(...)`
         if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.cascadeMapFqName) {
-            return lowerCascadeMapCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint, isDynamic)
+            return lowerCascadeMapCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
         }
 
         // 2c. `stream.tapWithLazy(dep) { ... }` -> `tapWithLazyInternal(...)`
         if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.tapWithLazyFqName) {
-            return lowerTapWithLazyCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint, isDynamic)
+            return lowerTapWithLazyCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
         }
 
         // 3. Call to another pure `@Cascade` function -> lift each argument and return its LazyValue<T>
         if (expr is IrCall && resolveOrPatchPureFn(expr.symbol) != null) {
-            return lowerPureCascadeCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint, isDynamic)
+            return lowerPureCascadeCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
         }
 
         // 4. `Pair(a, b)`, `a to b`, `Triple(a, b, c)`, or pure `data class` constructor -> `LazyProduct<T>`
@@ -655,7 +628,6 @@ internal class CascadePureDagLowering(
             lazyVars = lazyVars,
             preStatements = preStatements,
             locationHint = locationHint,
-            isDynamic = isDynamic,
         )?.let { return it }
 
         // 5. Property getter / destructuring `componentN()` on a `Pair`/`Triple`/pure `data class` -> `projectLazyField`
@@ -667,23 +639,22 @@ internal class CascadePureDagLowering(
             lazyVars = lazyVars,
             preStatements = preStatements,
             locationHint = locationHint,
-            isDynamic = isDynamic,
         )?.let { return it }
 
         // 6. `if` / `when` -> lazy selector node (evaluates condition lazily, only pulls taken branch!)
         if (expr is IrWhen) {
-            return controlFlowLowering.lowerLazyWhen(expr, expectedInnerType, enclosingFunction, contextParam, lazyVars, locationHint, isDynamic)
+            return controlFlowLowering.lowerLazyWhen(expr, expectedInnerType, enclosingFunction, contextParam, lazyVars, locationHint)
         }
 
         // 6b. `try` / `catch` / `finally` -> lazy try-catch node
         if (expr is IrTry) {
-            return controlFlowLowering.lowerLazyTry(expr, expectedInnerType, enclosingFunction, contextParam, lazyVars, locationHint, isDynamic)
+            return controlFlowLowering.lowerLazyTry(expr, expectedInnerType, enclosingFunction, contextParam, lazyVars, locationHint)
         }
 
         // 7. General expression: first hoist any inline struct field projections (e.g. `"${p.second}"`)
         //    so sibling fields of `p` are never prefetched or evaluated!
         val normalizedExpr = if (preStatements != null) {
-            structLowering.hoistInlineFieldProjections(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint, isDynamic)
+            structLowering.hoistInlineFieldProjections(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
         } else {
             expr
         }
@@ -704,7 +675,6 @@ internal class CascadePureDagLowering(
             lazyVars = lazyVars,
             prefetchVars = referencedLazy,
             location = locationHint,
-            isDynamic = isDynamic,
         )
     }
 
@@ -715,7 +685,6 @@ internal class CascadePureDagLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         preStatements: MutableList<IrStatement>?,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression {
         val mapInternalFn = symbols.cascadeMapInternalSymbol ?: return call
         val lazyCls = symbols.lazyValueClassSymbol ?: return call
@@ -739,7 +708,6 @@ internal class CascadePureDagLowering(
             lazyVars = lazyVars,
             preStatements = preStatements,
             locationHint = "$locationHint#items",
-            isDynamic = isDynamic,
         )
 
         val origLambda = transformExpr.function
@@ -768,12 +736,6 @@ internal class CascadePureDagLowering(
         val innerCtxParam = mapFn.addValueParameter {
             name = Name.identifier(CONTEXT_PARAM_NAME)
             type = ctxCls.typeWith()
-            origin = IrDeclarationOrigin.DEFINED
-            kind = IrParameterKind.Regular
-        }
-        mapFn.addValueParameter {
-            name = Name.identifier(KEY_PARAM_NAME)
-            type = pluginContext.irBuiltIns.intType
             origin = IrDeclarationOrigin.DEFINED
             kind = IrParameterKind.Regular
         }
@@ -826,10 +788,9 @@ internal class CascadePureDagLowering(
         val fnExpr = IrFunctionExpressionImpl(
             UNDEFINED_OFFSET,
             UNDEFINED_OFFSET,
-            pluginContext.irBuiltIns.functionN(3).typeWith(
+            pluginContext.irBuiltIns.functionN(2).typeWith(
                 lazyElemType,
                 ctxCls.typeWith(),
-                pluginContext.irBuiltIns.intType,
                 lazyResultElemType,
             ),
             mapFn,
@@ -847,9 +808,8 @@ internal class CascadePureDagLowering(
             typeArguments[1] = resultElemType
             arguments[0] = liftedItems
             arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
-            arguments[2] = symbols.buildNodeKeyExpr(enclosingFunction, contextParam, isDynamic)
-            arguments[3] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
-            arguments[4] = fnExpr
+            arguments[2] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
+            arguments[3] = fnExpr
         }
     }
 
@@ -860,7 +820,6 @@ internal class CascadePureDagLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         preStatements: MutableList<IrStatement>?,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression {
         val tapInternalFn = symbols.tapWithLazyInternalSymbol ?: return call
         val lazyCls = symbols.lazyValueClassSymbol ?: return call
@@ -881,7 +840,6 @@ internal class CascadePureDagLowering(
             lazyVars = lazyVars,
             preStatements = preStatements,
             locationHint = "$locationHint#stream",
-            isDynamic = isDynamic,
         )
         val liftedDep = liftExpressionToLazy(
             expr = depExpr,
@@ -891,7 +849,6 @@ internal class CascadePureDagLowering(
             lazyVars = lazyVars,
             preStatements = preStatements,
             locationHint = "$locationHint#dep",
-            isDynamic = isDynamic,
         )
 
         val metricLazyRefs = lazyReadRewriter.collectAllLazyVarRefs(metricExpr, lazyVars)
@@ -909,9 +866,8 @@ internal class CascadePureDagLowering(
                 arguments[0] = liftedStream
                 arguments[1] = liftedDep
                 arguments[2] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
-                arguments[3] = symbols.buildNodeKeyExpr(enclosingFunction, contextParam, isDynamic)
-                arguments[4] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
-                arguments[5] = metricExpr
+                arguments[3] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
+                arguments[4] = metricExpr
             }
         }
 
@@ -944,7 +900,7 @@ internal class CascadePureDagLowering(
         val rewrittenMetricExpr = if (metricExpr is IrFunctionExpression && !metricExpr.function.isSuspend) {
             lazyReadRewriter.hoistLazyCapturesForNonSuspendLambda(metricExpr, metricExpr, computeFn, lazyVars)
         } else {
-            lazyReadRewriter.rewriteExprLazyReads(metricExpr, computeFn, contextParam, lazyVars, isDynamic)
+            lazyReadRewriter.rewriteExprLazyReads(metricExpr, computeFn, contextParam, lazyVars)
         }
         val tapCall = IrCallImpl(
             call.startOffset,
@@ -959,9 +915,8 @@ internal class CascadePureDagLowering(
             arguments[0] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, streamVar.type, streamVar.symbol)
             arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, depVar.type, depVar.symbol)
             arguments[2] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
-            arguments[3] = symbols.buildNodeKeyExpr(enclosingFunction, contextParam, isDynamic)
-            arguments[4] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
-            arguments[5] = rewrittenMetricExpr
+            arguments[3] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
+            arguments[4] = rewrittenMetricExpr
         }
         computeFn.body = pluginContext.irFactory.createBlockBody(UNDEFINED_OFFSET, UNDEFINED_OFFSET).apply {
             statements.add(
@@ -985,7 +940,6 @@ internal class CascadePureDagLowering(
             computeFn = computeFn,
             enclosingFunction = enclosingFunction,
             nodeFn = nodeFn,
-            isDynamic = isDynamic,
         )
         val temps = listOf<IrStatement>(streamVar, depVar)
         return if (preStatements != null) {
@@ -1008,7 +962,6 @@ internal class CascadePureDagLowering(
         enclosingFunction: IrFunction,
         contextParam: IrValueParameter,
         lazyVars: Map<IrValueSymbol, IrType>,
-        isDynamic: Boolean = false,
     ): IrExpression {
         val explicitLoc = (call.arguments.getOrNull(0) as? IrConst)?.value as? String
         val resolvedLoc = explicitLoc?.takeIf { it.isNotBlank() } ?: symbols.defaultLocationForFunction(enclosingFunction)
@@ -1034,7 +987,6 @@ internal class CascadePureDagLowering(
             enclosingFunction = computeFn,
             contextParam = contextParam,
             lazyVars = lazyVars,
-            isDynamic = isDynamic,
         )
         newBody.patchDeclarationParents(computeFn)
         computeFn.body = newBody
@@ -1048,7 +1000,6 @@ internal class CascadePureDagLowering(
             computeFn = computeFn,
             enclosingFunction = enclosingFunction,
             nodeFn = nodeFn,
-            isDynamic = isDynamic,
         )
     }
 
@@ -1059,7 +1010,6 @@ internal class CascadePureDagLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         preStatements: MutableList<IrStatement>?,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression {
         val info = symbols.pureFns.getValue(call.symbol)
         val lazyCls = symbols.lazyValueClassSymbol!!
@@ -1086,7 +1036,6 @@ internal class CascadePureDagLowering(
                 lazyVars = lazyVars,
                 preStatements = preStatements,
                 locationHint = "$locationHint#recv",
-                isDynamic = isDynamic,
             )
             val blockStmts = mutableListOf<IrStatement>()
             val recvVar = builders.buildTempVariable(
@@ -1116,7 +1065,6 @@ internal class CascadePureDagLowering(
                         lazyVars = lazyVars,
                         preStatements = preStatements,
                         locationHint = "$locationHint#arg$idx",
-                        isDynamic = isDynamic,
                     )
                     val argVar = builders.buildTempVariable(
                         namePrefix = "_cascadeArg",
@@ -1163,8 +1111,6 @@ internal class CascadePureDagLowering(
             for ((idx, param) in targetFn.parameters.withIndex()) {
                 if (param.name.asString() == CONTEXT_PARAM_NAME) {
                     innerCall.arguments[idx] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
-                } else if (param.name.asString() == KEY_PARAM_NAME) {
-                    innerCall.arguments[idx] = symbols.buildNodeKeyExpr(enclosingFunction, contextParam, isDynamic)
                 }
             }
             computeFn.body = pluginContext.irFactory.createBlockBody(UNDEFINED_OFFSET, UNDEFINED_OFFSET).apply {
@@ -1187,7 +1133,6 @@ internal class CascadePureDagLowering(
                 computeFn = computeFn,
                 enclosingFunction = enclosingFunction,
                 nodeFn = nodeFn,
-                isDynamic = isDynamic,
             )
             return if (preStatements != null) {
                 preStatements.addAll(blockStmts)
@@ -1228,7 +1173,6 @@ internal class CascadePureDagLowering(
                     lazyVars = lazyVars,
                     preStatements = preStatements,
                     locationHint = "$locationHint#arg$idx",
-                    isDynamic = isDynamic,
                 )
             } else {
                 origArg
@@ -1243,8 +1187,6 @@ internal class CascadePureDagLowering(
                     contextParam.type,
                     contextParam.symbol,
                 )
-            } else if (param.name.asString() == KEY_PARAM_NAME) {
-                rebuilt.arguments[idx] = symbols.buildNodeKeyExpr(enclosingFunction, contextParam, isDynamic)
             }
         }
 
@@ -1259,13 +1201,12 @@ internal class CascadePureDagLowering(
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         prefetchVars: List<IrValueSymbol>,
         location: String,
-        isDynamic: Boolean = false,
     ): IrExpression {
         val nodeFn = symbols.graphNodeSymbol ?: return innerExpr
         val lazyCls = symbols.lazyValueClassSymbol ?: return innerExpr
         val computeFn = builders.buildSuspendComputeFn(enclosingFunction, innerType)
 
-        val rewrittenExpr = lazyReadRewriter.rewriteExprLazyReads(innerExpr, computeFn, contextParam, lazyVars, isDynamic)
+        val rewrittenExpr = lazyReadRewriter.rewriteExprLazyReads(innerExpr, computeFn, contextParam, lazyVars)
         computeFn.body = pluginContext.irFactory.createBlockBody(UNDEFINED_OFFSET, UNDEFINED_OFFSET).apply {
             statements.add(
                 IrReturnImpl(
@@ -1288,7 +1229,6 @@ internal class CascadePureDagLowering(
             computeFn = computeFn,
             enclosingFunction = enclosingFunction,
             nodeFn = nodeFn,
-            isDynamic = isDynamic,
         )
     }
 
@@ -1384,6 +1324,5 @@ internal class CascadePureDagLowering(
 
     companion object {
         const val CONTEXT_PARAM_NAME = "\$context"
-        const val KEY_PARAM_NAME = "\$key"
     }
 }

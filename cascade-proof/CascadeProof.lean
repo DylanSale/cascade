@@ -1037,7 +1037,6 @@ structure PureDagFnObl where
   isNonSuspend : Bool
   returnsLazyValue : Bool
   hasContextParam : Bool
-  hasKeyParam : Bool
   origParamCount : Nat
   liftedLazyParamCount : Nat
   numVars : Nat
@@ -1055,7 +1054,6 @@ def checkPureDagFn (f : PureDagFnObl) : Bool :=
   f.isNonSuspend &&
   f.returnsLazyValue &&
   f.hasContextParam &&
-  f.hasKeyParam &&
   (f.origParamCount == f.liftedLazyParamCount) &&
   checkAcyclicGraph f.numVars (fnNodeEdges f.nodes) f.varRanks &&
   f.nodes.all checkPureDagNode &&
@@ -1068,7 +1066,6 @@ def PureDagFnValid (f : PureDagFnObl) : Prop :=
   f.isNonSuspend = true ∧
   f.returnsLazyValue = true ∧
   f.hasContextParam = true ∧
-  f.hasKeyParam = true ∧
   f.origParamCount = f.liftedLazyParamCount ∧
   (∀ u, ¬ Reachable (fnNodeEdges f.nodes) u u) ∧
   (∀ n ∈ f.nodes, PureDagNodeValid n) ∧
@@ -1078,7 +1075,7 @@ def PureDagFnValid (f : PureDagFnObl) : Prop :=
 theorem verifyPureDagFn_sound {f : PureDagFnObl} (h : checkPureDagFn f = true) :
     PureDagFnValid f := by
   simp only [checkPureDagFn, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at h
-  refine ⟨h.1.1.1.1.1.1.1.1, h.1.1.1.1.1.1.1.2, h.1.1.1.1.1.1.2, h.1.1.1.1.1.2,
+  refine ⟨h.1.1.1.1.1.1.1, h.1.1.1.1.1.1.2, h.1.1.1.1.1.2,
     h.1.1.1.1.2, verifyAcyclicGraph_sound h.1.1.1.2, ?_, ?_, ?_⟩
   · intro n hn
     exact verifyPureDagNode_sound (h.1.1.2 n hn)

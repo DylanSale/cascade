@@ -298,7 +298,6 @@ internal class CascadeControlFlowLowering(
         contextParam: IrValueParameter,
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression {
         // Collect ONLY lazyVars referenced in the FIRST branch condition to preserve short-circuit
         // `when` / `else if` semantics and never speculatively prefetch later conditions or untaken branches!
@@ -318,7 +317,6 @@ internal class CascadeControlFlowLowering(
                 enclosingFunction = computeFn,
                 contextParam = contextParam,
                 lazyVars = lazyVars,
-                isDynamic = isDynamic,
             )
             val finalBranchExpr = lowerNestedBranchExpr(
                 rawResult = branch.result,
@@ -327,7 +325,6 @@ internal class CascadeControlFlowLowering(
                 contextParam = contextParam,
                 lazyVars = lazyVars,
                 locationHint = "$locationHint#branch",
-                isDynamic = isDynamic,
             )
             val isElse = branch.condition is IrConst && (branch.condition as IrConst).value == true
             if (isElse) {
@@ -367,7 +364,6 @@ internal class CascadeControlFlowLowering(
             computeFn = computeFn,
             enclosingFunction = enclosingFunction,
             nodeFn = nodeFn,
-            isDynamic = isDynamic,
         )
     }
 
@@ -378,7 +374,6 @@ internal class CascadeControlFlowLowering(
         contextParam: IrValueParameter,
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression {
         val branchStmts = mutableListOf<IrStatement>()
         val branchLazyVars = lazyVars.toMutableMap()
@@ -393,7 +388,6 @@ internal class CascadeControlFlowLowering(
                     contextParam = contextParam,
                     lazyVars = branchLazyVars,
                     expectedReturnInnerType = expectedInnerType,
-                    isDynamic = isDynamic,
                     outPendingEffects = pendingEffects,
                 )
                 branchStmts.addAll(leadStmts)
@@ -408,7 +402,6 @@ internal class CascadeControlFlowLowering(
                 lazyVars = branchLazyVars,
                 preStatements = branchStmts,
                 locationHint = locationHint,
-                isDynamic = isDynamic,
             )
         } else {
             rawResult.patchDeclarationParents(computeFn)
@@ -420,7 +413,6 @@ internal class CascadeControlFlowLowering(
                 lazyVars = branchLazyVars,
                 preStatements = branchStmts,
                 locationHint = locationHint,
-                isDynamic = isDynamic,
             )
         }
         val lazyCls = symbols.lazyValueClassSymbol!!
@@ -455,7 +447,6 @@ internal class CascadeControlFlowLowering(
         contextParam: IrValueParameter,
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         locationHint: String,
-        isDynamic: Boolean = false,
     ): IrExpression {
         val nodeFn = symbols.graphNodeSymbol ?: return tryExpr
         val lazyCls = symbols.lazyValueClassSymbol ?: return tryExpr
@@ -468,7 +459,6 @@ internal class CascadeControlFlowLowering(
             contextParam = contextParam,
             lazyVars = lazyVars,
             locationHint = "$locationHint#tryBody",
-            isDynamic = isDynamic,
         )
 
         val loweredCatches: List<IrCatch> = if (tryExpr.catches.isEmpty()) {
@@ -482,7 +472,6 @@ internal class CascadeControlFlowLowering(
                     contextParam = contextParam,
                     lazyVars = lazyVars,
                     locationHint = locationHint,
-                    isDynamic = isDynamic,
                 ),
             )
         }
@@ -495,7 +484,6 @@ internal class CascadeControlFlowLowering(
                 contextParam = contextParam,
                 lazyVars = lazyVars,
                 locationHint = "$locationHint#finally",
-                isDynamic = isDynamic,
             )
         }
 
@@ -530,7 +518,6 @@ internal class CascadeControlFlowLowering(
             computeFn = computeFn,
             enclosingFunction = enclosingFunction,
             nodeFn = nodeFn,
-            isDynamic = isDynamic,
         )
     }
 
@@ -541,7 +528,6 @@ internal class CascadeControlFlowLowering(
         contextParam: IrValueParameter,
         lazyVars: MutableMap<IrValueSymbol, IrType>,
         locationHint: String,
-        isDynamic: Boolean,
     ): IrCatch {
         val throwableType = pluginContext.irBuiltIns.throwableType
         val booleanType = pluginContext.irBuiltIns.booleanType
@@ -694,7 +680,6 @@ internal class CascadeControlFlowLowering(
                 contextParam = contextParam,
                 lazyVars = lazyVars,
                 locationHint = "$locationHint#catch",
-                isDynamic = isDynamic,
             )
             val branchBlock = IrBlockImpl(
                 c.startOffset,

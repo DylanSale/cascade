@@ -17,21 +17,13 @@
 package com.mindphunk.cascade.compiler.ir
 
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
-import org.jetbrains.kotlin.ir.IrElement
-import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
 import org.jetbrains.kotlin.ir.declarations.IrAnonymousInitializer
 import org.jetbrains.kotlin.ir.declarations.IrClass
-import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrTypeParameter
-import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.expressions.IrCall
-import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrReturn
-import org.jetbrains.kotlin.ir.expressions.impl.IrCallImpl
-import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
-import org.jetbrains.kotlin.ir.expressions.impl.IrGetValueImpl
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.IrSimpleType
@@ -41,7 +33,6 @@ import org.jetbrains.kotlin.ir.types.IrTypeProjection
 import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.isMarkedNullable
 import org.jetbrains.kotlin.ir.types.typeOrNull
-import org.jetbrains.kotlin.ir.util.fileOrNull
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.primaryConstructor
@@ -106,22 +97,9 @@ internal class CascadeIrSymbols(
     val graphNodeSymbol by lazy {
         builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("node"))).firstOrNull()
     }
-    val nextDynamicKeySymbol by lazy {
-        builtinsFinder.findFunctions(CallableId(graphContextClassId, Name.identifier("nextDynamicKey"))).firstOrNull()
-    }
     val throwableCauseGetterSymbol by lazy {
         builtinsFinder.findProperties(CallableId(ClassId.topLevel(FqName("kotlin.Throwable")), Name.identifier("cause")))
             .firstOrNull()?.owner?.getter?.symbol
-    }
-    val intXorSymbol by lazy {
-        builtinsFinder.findFunctions(CallableId(ClassId.topLevel(FqName("kotlin.Int")), Name.identifier("xor")))
-            .firstOrNull { it.owner.parameters.size == 2 }
-    }
-    val intTimesSymbol by lazy {
-        builtinsFinder.findFunctions(CallableId(ClassId.topLevel(FqName("kotlin.Int")), Name.identifier("times")))
-            .firstOrNull { fn ->
-                fn.owner.parameters.size == 2 && fn.owner.parameters[1].type == pluginContext.irBuiltIns.intType
-            }
     }
     val lazyAwaitSymbol by lazy {
         builtinsFinder.findFunctions(CallableId(lazyValueClassId, Name.identifier("await"))).firstOrNull()
@@ -145,9 +123,7 @@ internal class CascadeIrSymbols(
             }
     }
 
-    var moduleKeySalt: Int = 0x2000_0000
     var projVarSeq: Int = 0
-    private val perFnKeySeq = mutableMapOf<String, Int>()
 
     data class PureFnInfo(
         val originalReturnType: IrType,
@@ -156,10 +132,6 @@ internal class CascadeIrSymbols(
 
     val pureFns = mutableMapOf<IrSimpleFunctionSymbol, PureFnInfo>()
     val loweredPureFns = mutableSetOf<IrSimpleFunctionSymbol>()
-
-    fun resetKeySequences() {
-        perFnKeySeq.clear()
-    }
 
     fun hasTransitiveCascadeAnnotation(
         fn: IrSimpleFunction,
@@ -228,120 +200,5 @@ internal class CascadeIrSymbols(
         }
         val nullable = if (simple.isMarkedNullable()) "?" else ""
         return "$baseName$argsStr$nullable"
-    }
-
-    fun findKeyParam(fn: IrFunction): IrValueParameter? {
-        var current: IrElement? = fn
-        while (current != null) {
-            if (current is IrFunction) {
-                val found = current.parameters.firstOrNull {
-                    it.name.asString() == CascadePureDagLowering.KEY_PARAM_NAME
-                }
-                if (found != null) return found
-            }
-            current = (current as? IrDeclaration)?.parent
-        }
-        return null
-    }
-
-    private fun stableFunctionKeyIdentity(fn: IrFunction): String {
-        val parts = mutableListOf<String>()
-        var current: IrElement? = fn
-        while (current != null) {
-            when (current) {
-                is IrFunction -> {
-                    val paramSig = current.parameters.joinToString(",") { formatIrType(it.type) }
-                    parts.add("${current.name.asString()}($paramSig)")
-                }
-
-                is IrClass -> {
-                    parts.add(current.fqNameWhenAvailable?.asString() ?: current.name.asString())
-                }
-            }
-            current = (current as? IrDeclaration)?.parent
-        }
-        val fileName = (fn as? IrDeclaration)?.fileOrNull?.fileEntry?.name ?: ""
-        return "$fileName|${parts.asReversed().joinToString("/")}"
-    }
-
-    private fun nextLocalNodeKey(fn: IrFunction): Int {
-        val identity = stableFunctionKeyIdentity(fn)
-        val seq = (perFnKeySeq[identity] ?: 0) + 1
-        perFnKeySeq[identity] = seq
-        val fnSalt = identity.hashCode()
-        return (moduleKeySalt xor (fnSalt * 31) xor (seq * 0x9E3779B9.toInt()))
-    }
-
-    fun buildNodeKeyExpr(
-        enclosingFunction: IrFunction,
-        contextParam: IrValueParameter? = null,
-        isDynamic: Boolean = false,
-    ): IrExpression {
-        val localKey = IrConstImpl.int(
-            UNDEFINED_OFFSET,
-            UNDEFINED_OFFSET,
-            pluginContext.irBuiltIns.intType,
-            nextLocalNodeKey(enclosingFunction),
-        )
-        val keyParam = findKeyParam(enclosingFunction)
-        val xorSym = intXorSymbol
-        val timesSym = intTimesSymbol
-        val staticKeyExpr: IrExpression = if (keyParam != null && xorSym != null) {
-            val keyGet = IrGetValueImpl(
-                UNDEFINED_OFFSET,
-                UNDEFINED_OFFSET,
-                keyParam.type,
-                keyParam.symbol,
-            )
-            // Non-commutative mix: (keyParam * 31) xor localKey so (K, A, B) never collides with (K, B, A)
-            val mixedParent: IrExpression = if (timesSym != null) {
-                IrCallImpl(
-                    UNDEFINED_OFFSET,
-                    UNDEFINED_OFFSET,
-                    pluginContext.irBuiltIns.intType,
-                    timesSym,
-                    typeArgumentsCount = 0,
-                ).apply {
-                    dispatchReceiver = keyGet
-                    arguments[1] = IrConstImpl.int(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.intType, 31)
-                }
-            } else {
-                keyGet
-            }
-            IrCallImpl(
-                UNDEFINED_OFFSET,
-                UNDEFINED_OFFSET,
-                pluginContext.irBuiltIns.intType,
-                xorSym,
-                typeArgumentsCount = 0,
-            ).apply {
-                dispatchReceiver = mixedParent
-                arguments[1] = localKey
-            }
-        } else {
-            localKey
-        }
-
-        if (isDynamic && contextParam != null) {
-            val dynSym = nextDynamicKeySymbol
-            if (dynSym != null) {
-                return IrCallImpl(
-                    UNDEFINED_OFFSET,
-                    UNDEFINED_OFFSET,
-                    pluginContext.irBuiltIns.intType,
-                    dynSym,
-                    typeArgumentsCount = 0,
-                ).apply {
-                    dispatchReceiver = IrGetValueImpl(
-                        UNDEFINED_OFFSET,
-                        UNDEFINED_OFFSET,
-                        contextParam.type,
-                        contextParam.symbol,
-                    )
-                    arguments[1] = staticKeyExpr
-                }
-            }
-        }
-        return staticKeyExpr
     }
 }

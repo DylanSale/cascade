@@ -33,12 +33,12 @@ class CascadeMultiplatformTest {
     fun lazyValueMemoizationAndAwaitAllWorkAcrossPlatforms() = runTest {
         var evaluations = 0
         val results = cascadeWithContext { ctx ->
-            val shared = ctx.lazyValue(key = 1, location = "sharedNode") {
+            val shared = ctx.lazyValue(location = "sharedNode") {
                 evaluations++
                 42
             }
-            val a = ctx.lazyValue(key = 2, location = "branchA") { shared.await() + 1 }
-            val b = ctx.lazyValue(key = 3, location = "branchB") { shared.await() + 2 }
+            val a = ctx.lazyValue(location = "branchA") { shared.await() + 1 }
+            val b = ctx.lazyValue(location = "branchB") { shared.await() + 2 }
             listOf(a, b).awaitAll()
         }
         assertEquals(listOf(43, 44), results)
@@ -91,9 +91,9 @@ class CascadeMultiplatformTest {
         }
 
         val users = cascadeWithContext { ctx ->
-            val u1 = ctx.lazyValue(key = 1, location = "u1") { loader.load("alice") }
-            val u2 = ctx.lazyValue(key = 2, location = "u2") { loader.load("bob") }
-            val u3 = ctx.lazyValue(key = 3, location = "u3") { loader.load("carol") }
+            val u1 = ctx.lazyValue(location = "u1") { loader.load("alice") }
+            val u2 = ctx.lazyValue(location = "u2") { loader.load("bob") }
+            val u3 = ctx.lazyValue(location = "u3") { loader.load("carol") }
             listOf(u1, u2, u3).awaitAll()
         }
 
@@ -105,11 +105,11 @@ class CascadeMultiplatformTest {
     @Test
     fun cascadeProfiledAndPerfettoJsonExportWorkAcrossPlatforms() = runTest {
         val profiled = cascadeProfiledWithContext { ctx ->
-            val a = ctx.lazyValue(key = 1, location = "nodeA") {
+            val a = ctx.lazyValue(location = "nodeA") {
                 delay(10L)
                 "A"
             }
-            val b = ctx.lazyValue(key = 2, location = "nodeB") {
+            val b = ctx.lazyValue(location = "nodeB") {
                 val av = a.await()
                 "$av-B"
             }
@@ -131,7 +131,7 @@ class CascadeMultiplatformTest {
     fun cascadeExecutionExceptionPropagatesTraceAcrossPlatforms() = runTest {
         val ex = assertFailsWith<CascadeExecutionException> {
             cascadeWithContext { ctx ->
-                val broken = ctx.lazyValue(key = 1, location = "brokenNode") {
+                val broken = ctx.lazyValue(location = "brokenNode") {
                     throw IllegalStateException("kmp-boom")
                 }
                 broken.await()
@@ -155,7 +155,7 @@ class CascadeMultiplatformTest {
 
         val (first, second) = cascadeWithContext { ctx ->
             val memoKey = MemoizeKey("loadShared", listOf("k1"))
-            val a = ctx.lazyValue(key = 1, location = "memoCallerA") {
+            val a = ctx.lazyValue(location = "memoCallerA") {
                 val slot = ctx.acquireMemoSlot(memoKey)
                 if (slot.isOwner) {
                     ctx.completeMemoSlot(slot, loader.load("k1"))
@@ -163,7 +163,7 @@ class CascadeMultiplatformTest {
                     slot.awaitValue() as String
                 }
             }
-            val b = ctx.lazyValue(key = 2, location = "memoCallerB") {
+            val b = ctx.lazyValue(location = "memoCallerB") {
                 val slot = ctx.acquireMemoSlot(memoKey)
                 if (slot.isOwner) {
                     ctx.completeMemoSlot(slot, loader.load("k1"))
@@ -193,13 +193,13 @@ class CascadeMultiplatformTest {
         }
 
         val profiled = cascadeProfiledWithContext { ctx ->
-            val slow = ctx.lazyValue(key = 1, location = "slowNonBatch") {
+            val slow = ctx.lazyValue(location = "slowNonBatch") {
                 delay(200L)
                 slowFinished = true
                 "slow"
             }
-            val b1 = ctx.lazyValue(key = 2, location = "batchA") { loader.load("a") }
-            val b2 = ctx.lazyValue(key = 3, location = "batchB") { loader.load("b") }
+            val b1 = ctx.lazyValue(location = "batchA") { loader.load("a") }
+            val b2 = ctx.lazyValue(location = "batchB") { loader.load("b") }
             listOf(slow, b1, b2).awaitAll()
         }
 
@@ -215,14 +215,13 @@ class CascadeMultiplatformTest {
     fun lazyProductAndProjectLazyFieldPruneUnusedSiblingsAcrossPlatforms() = runTest {
         var unusedEvaluated = false
         val result = cascadeWithContext { ctx ->
-            val used = ctx.lazyValue(key = 1, location = "used") { "ok" }
-            val unused = ctx.lazyValue(key = 2, location = "unused") {
+            val used = ctx.lazyValue(location = "used") { "ok" }
+            val unused = ctx.lazyValue(location = "unused") {
                 unusedEvaluated = true
                 "boom"
             }
             val pairProduct = lazyProduct(
                 context = ctx,
-                key = 3,
                 location = "pair",
                 fields = arrayOf(used, unused),
                 materialize = { arr -> (arr[0].await() as String) to (arr[1].await() as String) },
@@ -231,7 +230,6 @@ class CascadeMultiplatformTest {
                 source = pairProduct,
                 fieldIndex = 0,
                 context = ctx,
-                key = 4,
                 location = "pair.first",
                 fallbackExtract = { it.first },
             )
@@ -245,7 +243,7 @@ class CascadeMultiplatformTest {
     fun tapWithEvaluatesDependencyOnlyWhenTelemetryCollectedAcrossPlatforms() = runTest {
         var depEvaluated = 0
         val onlyResults = cascadeWithContext { ctx ->
-            val dep = ctx.lazyValue(key = 1, location = "tapDep") {
+            val dep = ctx.lazyValue(location = "tapDep") {
                 depEvaluated++
                 "tag"
             }
@@ -260,7 +258,7 @@ class CascadeMultiplatformTest {
         assertEquals(0, depEvaluated, "tapWith must not evaluate dependency when telemetry stream is uncollected")
 
         val (items, telemetry) = cascadeWithContext { ctx ->
-            val dep = ctx.lazyValue(key = 2, location = "tapDep2") {
+            val dep = ctx.lazyValue(location = "tapDep2") {
                 depEvaluated++
                 "tag"
             }
@@ -269,8 +267,8 @@ class CascadeMultiplatformTest {
                 emit(20)
             }
             val (results, metrics) = src.tapWith(dep) { item, idx, _, tag -> "$tag:$idx:$item" }
-            val r = ctx.lazyValue(key = 3) { results.collectToList() }
-            val m = ctx.lazyValue(key = 4) { metrics.collectToList() }
+            val r = ctx.lazyValue() { results.collectToList() }
+            val m = ctx.lazyValue() { metrics.collectToList() }
             r.prefetch(ctx)
             m.prefetch(ctx)
             r.await() to m.await()
