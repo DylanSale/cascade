@@ -87,16 +87,17 @@ internal class CascadeIrGenerationExtension(
         val memoizeFq = FqName("com.mindphunk.cascade.runtime.Memoize")
         val cascadeFns = linkedMapOf<IrSimpleFunctionSymbol, IrSimpleFunction>()
 
+        fun isImplicitLeaf(fn: IrSimpleFunction): Boolean = (fn.body as? IrBlockBody)?.statements?.singleOrNull()
+            ?.let { (it as? IrReturn)?.value as? IrCall }
+            ?.symbol?.owner?.fqNameWhenAvailable == cascadeLeafFq
+
         moduleFragment.acceptChildrenVoid(object : IrVisitorVoid() {
             override fun visitElement(element: IrElement) {
                 element.acceptChildrenVoid(this)
             }
 
             override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                val isLeaf = (declaration.body as? IrBlockBody)?.statements?.singleOrNull()
-                    ?.let { (it as? IrReturn)?.value as? IrCall }
-                    ?.symbol?.owner?.fqNameWhenAvailable == cascadeLeafFq
-                if (hasTransitiveCascadeAnnotation(declaration, cascadeFq) || isLeaf) {
+                if (hasTransitiveCascadeAnnotation(declaration, cascadeFq) || isImplicitLeaf(declaration)) {
                     cascadeFns[declaration.symbol] = declaration
                 }
                 super.visitSimpleFunction(declaration)
@@ -115,7 +116,10 @@ internal class CascadeIrGenerationExtension(
                 }
 
                 override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                    // Local nested functions are checked as their own nodes
+                    // Stop only at nested @Cascade functions tracked as separate nodes;
+                    // descend into lambdas (e.g., cascadeMap { ... }) so cycles through lambdas are caught.
+                    if (declaration.symbol in cascadeFns) return
+                    super.visitSimpleFunction(declaration)
                 }
 
                 override fun visitCall(expression: IrCall) {
@@ -172,7 +176,7 @@ internal class CascadeIrGenerationExtension(
                 name = fn.name.asString(),
                 origParamCount = origParamCount,
                 hasDispatchReceiver = hasDispatch,
-                isMemoized = fn.hasAnnotation(memoizeFq),
+                isMemoized = fn.hasAnnotation(memoizeFq) || isImplicitLeaf(fn),
             )
         }
         val indexedEdges = mutableListOf<Pair<Int, Int>>()

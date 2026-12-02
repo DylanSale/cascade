@@ -17,16 +17,19 @@
 package com.mindphunk.cascade.compiler.ir
 
 import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
+import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrReturn
 import org.jetbrains.kotlin.ir.expressions.IrTry
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
@@ -43,6 +46,7 @@ import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.name.FqName
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 
 internal data class PreLoweringFnSnapshot(
     val symbol: IrSimpleFunctionSymbol,
@@ -146,6 +150,16 @@ internal class CascadeIrVerifier(
         )
     }
 
+    private fun isAnonymousLambda(fn: IrSimpleFunction): Boolean = fn.origin == IrDeclarationOrigin.LOCAL_FUNCTION_FOR_LAMBDA
+
+    private fun unwrapReceiverValue(expr: IrExpression?): IrGetValue? {
+        var cur = expr
+        while (cur is IrTypeOperatorCall) {
+            cur = cur.argument
+        }
+        return cur as? IrGetValue
+    }
+
     private fun extractFunctionObligation(fnSnap: PreLoweringFnSnapshot): ExtractedFnObl {
         val fn = fnSnap.symbol.owner
         val isNonSuspend = !fn.isSuspend
@@ -161,7 +175,8 @@ internal class CascadeIrVerifier(
                 p.type.classFqName == lazyValueFqName
         }
 
-        // Assign integer VarIds to every LazyValue parameter and local variable in fn's body.
+        // Assign integer VarIds to every LazyValue parameter and local variable in fn's body
+        // (including anonymous lambdas generated for branches/try/cascadeMap).
         val varToId = linkedMapOf<IrValueSymbol, Int>()
         var nextVarId = 0
         for (p in fn.parameters) {
@@ -175,7 +190,13 @@ internal class CascadeIrVerifier(
             }
 
             override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                // Stop at nested functions/lambdas; they have their own local scope.
+                if (!isAnonymousLambda(declaration)) return
+                for (p in declaration.parameters) {
+                    if (p.type.classFqName == lazyValueFqName && p.symbol !in varToId) {
+                        varToId[p.symbol] = nextVarId++
+                    }
+                }
+                super.visitSimpleFunction(declaration)
             }
 
             override fun visitVariable(declaration: IrVariable) {
@@ -186,7 +207,7 @@ internal class CascadeIrVerifier(
             }
         })
 
-        // Extract every top-level GraphContext.node(...) call, LazyProduct, and projectLazyField call.
+        // Extract every GraphContext.node(...) call, LazyProduct, and projectLazyField call.
         val nodes = mutableListOf<ExtractedNodeObl>()
         val productArityByVar = linkedMapOf<IrValueSymbol, Int>()
         val projectedByProductVar = linkedMapOf<IrValueSymbol, MutableList<Int>>()
@@ -211,7 +232,10 @@ internal class CascadeIrVerifier(
             val uncondAwaits = linkedSetOf<Int>()
             val condBranchAwaits = linkedSetOf<Int>()
             val computeFn = (call.arguments.getOrNull(5) as? IrFunctionExpression)?.function
-            if (computeFn?.body != null) {
+            if (computeFn?.body == null) {
+                // Malformed GraphContext.node without a compute lambda body must fail verification.
+                prefetchDeps.add(boundNodeId)
+            } else {
                 // Pass 1: unconditional awaits (skips IrWhen branch results / later conditions, IrTry, nested fns)
                 computeFn.body!!.acceptChildrenVoid(object : IrVisitorVoid() {
                     override fun visitElement(element: IrElement) {
@@ -219,7 +243,7 @@ internal class CascadeIrVerifier(
                     }
 
                     override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                        // Do not descend into nested lambdas
+                        // Do not descend into nested lambdas for outer node's unconditional awaits
                     }
 
                     override fun visitWhen(expression: IrWhen) {
@@ -232,7 +256,7 @@ internal class CascadeIrVerifier(
 
                     override fun visitCall(expression: IrCall) {
                         if (expression.symbol.owner.fqNameWhenAvailable == lazyAwaitFqName) {
-                            val recv = expression.dispatchReceiver as? IrGetValue
+                            val recv = unwrapReceiverValue(expression.dispatchReceiver)
                             if (recv != null) {
                                 varToId[recv.symbol]?.let { uncondAwaits.add(it) }
                             }
@@ -241,19 +265,20 @@ internal class CascadeIrVerifier(
                     }
                 })
 
-                // Pass 2: conditional-only awaits inside IrWhen branch results & non-first conditions
+                // Pass 2: conditional-only awaits inside IrWhen branch results, non-first conditions, and IrTry catches
                 val condOnlyCollector = object : IrVisitorVoid() {
                     override fun visitElement(element: IrElement) {
                         element.acceptChildrenVoid(this)
                     }
 
                     override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                        // Do not descend into nested lambdas
+                        if (!isAnonymousLambda(declaration)) return
+                        super.visitSimpleFunction(declaration)
                     }
 
                     override fun visitCall(expression: IrCall) {
                         if (expression.symbol.owner.fqNameWhenAvailable == lazyAwaitFqName) {
-                            val recv = expression.dispatchReceiver as? IrGetValue
+                            val recv = unwrapReceiverValue(expression.dispatchReceiver)
                             if (recv != null) {
                                 varToId[recv.symbol]?.let { id ->
                                     if (id !in uncondAwaits) {
@@ -271,7 +296,7 @@ internal class CascadeIrVerifier(
                     }
 
                     override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                        // Do not descend into nested lambdas
+                        // Outer node's conditional branches live directly in computeFn
                     }
 
                     override fun visitWhen(expression: IrWhen) {
@@ -280,6 +305,12 @@ internal class CascadeIrVerifier(
                                 branch.condition.accept(condOnlyCollector, null)
                             }
                             branch.result.accept(condOnlyCollector, null)
+                        }
+                    }
+
+                    override fun visitTry(aTry: IrTry) {
+                        for (c in aTry.catches) {
+                            c.result.accept(condOnlyCollector, null)
                         }
                     }
                 })
@@ -309,7 +340,10 @@ internal class CascadeIrVerifier(
             }
 
             override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-                // Stay in enclosing function body; nested compute lambdas are inspected by extractNodeCall
+                // Descend into anonymous lambdas (branch/try/cascadeMap bodies) so nested nodes
+                // and LazyProduct projections are verified, while skipping separately tracked local fns.
+                if (!isAnonymousLambda(declaration)) return
+                super.visitSimpleFunction(declaration)
             }
 
             override fun visitVariable(declaration: IrVariable) {
@@ -353,30 +387,34 @@ internal class CascadeIrVerifier(
                     }
 
                     projectLazyFieldFqName -> {
-                        val fieldIdx = (expression.arguments.getOrNull(4) as? IrConst)?.value as? Int
-                        val recv = expression.arguments.getOrNull(3)
-                        if (fieldIdx != null) {
-                            when {
-                                recv is IrGetValue && recv.symbol in productArityByVar -> {
-                                    projectedByProductVar.getOrPut(recv.symbol) { mutableListOf() }.add(fieldIdx)
-                                }
+                        // projectLazyField(0: source, 1: fieldIndex, 2: context, 3: key, 4: location, 5: fallbackExtract)
+                        val recv = expression.arguments.getOrNull(0)
+                        val fieldIdxConst = (expression.arguments.getOrNull(1) as? IrConst)?.value as? Int
+                        val unwrappedRecv = unwrapReceiverValue(recv)
+                        when {
+                            unwrappedRecv != null && unwrappedRecv.symbol in productArityByVar -> {
+                                val arity = productArityByVar.getValue(unwrappedRecv.symbol)
+                                val idxToRecord = fieldIdxConst ?: arity // non-constant index fails bounds check
+                                projectedByProductVar.getOrPut(unwrappedRecv.symbol) { mutableListOf() }.add(idxToRecord)
+                            }
 
-                                recv is IrCall && recv.symbol.owner.fqNameWhenAvailable == lazyProductFqName -> {
-                                    val arity = extractArrayArgCount(recv.arguments.getOrNull(3))
-                                    if (arity != null) {
-                                        seenProductCalls.add(recv)
-                                        standaloneProducts.add(ExtractedLazyProductObl(arity, listOf(fieldIdx)))
-                                    }
+                            recv is IrCall && recv.symbol.owner.fqNameWhenAvailable == lazyProductFqName -> {
+                                val arity = extractArrayArgCount(recv.arguments.getOrNull(3))
+                                if (arity != null) {
+                                    seenProductCalls.add(recv)
+                                    val idxToRecord = fieldIdxConst ?: arity
+                                    standaloneProducts.add(ExtractedLazyProductObl(arity, listOf(idxToRecord)))
                                 }
+                            }
 
-                                recv != null -> {
-                                    // Infer struct arity from the LazyValue<S> type argument's primary constructor
-                                    val structType = (recv.type as? IrSimpleType)?.arguments?.firstOrNull()?.typeOrNull
-                                    val arity = structType?.classOrNull?.owner?.primaryConstructor?.parameters
-                                        ?.count { it.kind == IrParameterKind.Regular }
-                                    if (arity != null && arity > 0) {
-                                        standaloneProducts.add(ExtractedLazyProductObl(arity, listOf(fieldIdx)))
-                                    }
+                            recv != null -> {
+                                // Infer struct arity from the LazyValue<S> type argument's primary constructor
+                                val structType = (recv.type as? IrSimpleType)?.arguments?.firstOrNull()?.typeOrNull
+                                val arity = structType?.classOrNull?.owner?.primaryConstructor?.parameters
+                                    ?.count { it.kind == IrParameterKind.Regular }
+                                if (arity != null && arity > 0) {
+                                    val idxToRecord = fieldIdxConst ?: arity
+                                    standaloneProducts.add(ExtractedLazyProductObl(arity, listOf(idxToRecord)))
                                 }
                             }
                         }
@@ -393,7 +431,7 @@ internal class CascadeIrVerifier(
             )
         } + standaloneProducts
 
-        // Extract real @Memoize wrapping & key-tuple arg counts across every IrReturn of fn.
+        // Extract real @Memoize / implicit cascadeLeaf wrapping & key-tuple arg counts across every IrReturn of fn.
         val memoObl = if (fnSnap.isMemoized && fn.body != null) {
             val expectedArgCount = (if (fnSnap.hasDispatchReceiver) 1 else 0) + fnSnap.origParamCount
             var allReturnsWrapped = true
@@ -501,7 +539,8 @@ internal class CascadeIrVerifier(
         appendLine("  functions := [")
         for ((idx, fn) in moduleObl.functions.withIndex()) {
             val comma = if (idx < moduleObl.functions.lastIndex) "," else ""
-            appendLine("    { -- ${fn.name}")
+            val safeCommentName = fn.name.replace('\r', ' ').replace('\n', ' ')
+            appendLine("    { -- $safeCommentName")
             appendLine("      isNonSuspend := ${fn.isNonSuspend},")
             appendLine("      returnsLazyValue := ${fn.returnsLazyValue},")
             appendLine("      hasContextParam := ${fn.hasContextParam},")
@@ -545,15 +584,32 @@ internal class CascadeIrVerifier(
         }
 
         val leanSource = renderLeanCertificate(moduleObl)
+        System.getProperty("cascade.verifyIr.dumpFile")?.takeIf { it.isNotBlank() }?.let { dumpPath ->
+            File(dumpPath).writeText(leanSource)
+        }
         val tmpFile = Files.createTempFile("cascade_verify_", ".lean").toFile()
+        val outFile = Files.createTempFile("cascade_verify_out_", ".log").toFile()
         try {
             tmpFile.writeText(leanSource)
             val pb = ProcessBuilder(leanExe, tmpFile.absolutePath)
-            pb.environment()["LEAN_PATH"] = proofDirFile.absolutePath
+            val existingLeanPath = pb.environment()["LEAN_PATH"]
+            pb.environment()["LEAN_PATH"] = if (existingLeanPath.isNullOrBlank()) {
+                proofDirFile.absolutePath
+            } else {
+                "${proofDirFile.absolutePath}${File.pathSeparator}$existingLeanPath"
+            }
             pb.redirectErrorStream(true)
+            pb.redirectOutput(outFile)
             val proc = pb.start()
-            val output = proc.inputStream.bufferedReader().readText()
-            val exitCode = proc.waitFor()
+            val finished = proc.waitFor(LEAN_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                throw IllegalStateException(
+                    "Lean 4 pure_dag_verify timed out after ${LEAN_TIMEOUT_SECONDS}s\n--- Generated Lean Certificate ---\n$leanSource",
+                )
+            }
+            val exitCode = proc.exitValue()
+            val output = outFile.readText()
             if (exitCode != 0) {
                 throw IllegalStateException(
                     "Lean 4 pure_dag_verify failed (exit=$exitCode):\n$output\n--- Generated Lean Certificate ---\n$leanSource",
@@ -561,6 +617,11 @@ internal class CascadeIrVerifier(
             }
         } finally {
             tmpFile.delete()
+            outFile.delete()
         }
+    }
+
+    private companion object {
+        const val LEAN_TIMEOUT_SECONDS = 60L
     }
 }

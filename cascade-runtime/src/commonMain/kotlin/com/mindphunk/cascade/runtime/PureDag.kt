@@ -16,14 +16,9 @@
 
 package com.mindphunk.cascade.runtime
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withContext
-import kotlin.coroutines.CoroutineContext
-import kotlin.coroutines.EmptyCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Constant, already-completed [LazyValue] used by the Cascade K2 compiler plugin to lift
@@ -161,19 +156,29 @@ public fun <T> memoizeLazyValue(
         for (arg in argValues) {
             resolvedArgs.add(arg.await())
         }
-        val slot = context.acquireMemoSlot(MemoizeKey(functionId, resolvedArgs))
-        if (slot.isOwner) {
-            try {
-                val value = inner.await()
-                context.completeMemoSlot(slot, value)
-            } catch (t: Throwable) {
-                context.failMemoSlot(slot, t)
-                throw t
+        val memoKey = MemoizeKey(functionId, resolvedArgs)
+        while (true) {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            val slot = context.acquireMemoSlot(memoKey)
+            if (slot.isOwner) {
+                try {
+                    val value = inner.await()
+                    return@node context.completeMemoSlot(slot, value)
+                } catch (t: Throwable) {
+                    context.failMemoSlot(slot, t)
+                    throw t
+                }
+            } else {
+                val res = slot.awaitValueOrRetry()
+                if (res !== MemoOwnerCancelledSentinel) {
+                    @Suppress("UNCHECKED_CAST")
+                    return@node res as T
+                }
+                // Previous owner was cancelled; re-loop to let a surviving caller acquire ownership.
             }
-        } else {
-            @Suppress("UNCHECKED_CAST")
-            slot.awaitValue() as T
         }
+        @Suppress("UNREACHABLE_CODE")
+        error("Unreachable")
     },
 )
 
@@ -351,58 +356,14 @@ public suspend fun <T> cascadeGraphInternal(
     onStall: ((CascadeStackTrace, Long) -> Unit)? = null,
     onProfile: ((CascadeProfileReport) -> Unit)? = null,
     build: (GraphContext) -> LazyValue<T>,
-): T = coroutineScope {
-    val profiler = if (onProfile != null) CascadeProfileCollector() else null
-    val context = DefaultGraphContext(
-        coroutineScope = this,
-        stallThresholdMs = stallThresholdMs,
-        onStall = onStall,
-        profiler = profiler,
-    )
-    val rootSpanId = profiler?.startNodeSpan("cascade.root", parentSpanId = null)
-    val roundDispatcher = context.roundDispatcher
-    val taskElement: CoroutineContext = if (roundDispatcher == null) {
-        CascadeTrackedTaskElement()
-    } else {
-        EmptyCoroutineContext
-    }
-    val traceElement: CoroutineContext = if (rootSpanId != null) {
-        CascadeTraceElement(CascadeStackTrace(listOf("cascade.root")), currentSpanId = rootSpanId)
-    } else {
-        EmptyCoroutineContext
-    }
-    val extraContext: CoroutineContext = CascadeContextElement(context) +
-        taskElement +
-        traceElement +
-        (roundDispatcher ?: EmptyCoroutineContext)
-    var status = ProfileSpanStatus.OK
-    if (roundDispatcher == null) {
-        context.roundCoordinator.onTaskStarted()
-    }
-    try {
-        withContext(extraContext) {
-            if (taskElement is CascadeTrackedTaskElement) {
-                taskElement.trackedJob = coroutineContext[Job]
-            }
-            val rootNode = build(context)
-            context.sealBlueprints()
-            rootNode.await()
-        }
-    } catch (e: CancellationException) {
-        status = ProfileSpanStatus.CANCELLED
-        throw e
-    } catch (t: Throwable) {
-        status = ProfileSpanStatus.FAILED
-        throw t
-    } finally {
-        if (roundDispatcher == null) {
-            context.roundCoordinator.onTaskFinished()
-        }
-        if (profiler != null && rootSpanId != null) {
-            profiler.finishNodeSpan(rootSpanId, status)
-            onProfile?.invoke(profiler.buildReport())
-        }
-    }
+): T = cascadeWithContext(
+    stallThresholdMs = stallThresholdMs,
+    onStall = onStall,
+    onProfile = onProfile,
+) { context ->
+    val rootNode = build(context)
+    context.sealBlueprints()
+    rootNode.await()
 }
 
 /**

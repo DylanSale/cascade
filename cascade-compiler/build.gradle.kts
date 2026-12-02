@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import org.gradle.testing.jacoco.tasks.JacocoReport
+
 plugins {
     alias(libs.plugins.kotlin.jvm)
     `maven-publish`
@@ -41,24 +43,56 @@ dependencies {
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.junit.jupiter)
-    testImplementation(libs.kotest.property)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
+val localLeanFile = file("${System.getProperty("user.home")}/.local/lean-4.36.0-linux/bin/lean")
+val resolvedLeanBinary = if (localLeanFile.exists()) localLeanFile.absolutePath else "lean"
+val leanProofDir = rootProject.layout.projectDirectory.dir("cascade-proof")
+val leanSourceFile = leanProofDir.file("CascadeProof.lean")
+val leanOleanFile = leanProofDir.file("CascadeProof.olean")
+
+val compileLeanProof =
+    tasks.register<Exec>("compileLeanProof") {
+        group = "verification"
+        description = "Compiles cascade-proof/CascadeProof.lean into CascadeProof.olean with Lean 4."
+        inputs.file(leanSourceFile)
+        outputs.file(leanOleanFile)
+        workingDir = rootProject.projectDir
+        commandLine(
+            resolvedLeanBinary,
+            "-o",
+            leanOleanFile.asFile.absolutePath,
+            leanSourceFile.asFile.absolutePath,
+        )
+    }
+
 tasks.test {
-    dependsOn(tasks.jar)
+    dependsOn(tasks.jar, compileLeanProof)
     useJUnitPlatform()
-    systemProperty(
-        "cascade.plugin.jar",
-        tasks.jar
-            .get()
-            .archiveFile
-            .get()
-            .asFile.absolutePath,
+    val jarFileProvider = tasks.jar.flatMap { it.archiveFile }
+    val proofDirPath = leanProofDir.asFile.absolutePath
+    val leanBinPath = resolvedLeanBinary
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            listOf(
+                "-Dcascade.plugin.jar=${jarFileProvider.get().asFile.absolutePath}",
+                "-Dcascade.lean.proof.dir=$proofDirPath",
+                "-Dcascade.lean.binary=$leanBinPath",
+            )
+        },
     )
-    systemProperty("cascade.lean.proof.dir", rootProject.file("cascade-proof").absolutePath)
-    val localLean = file("${System.getProperty("user.home")}/.local/lean-4.36.0-linux/bin/lean")
-    systemProperty("cascade.lean.binary", if (localLean.exists()) localLean.absolutePath else "lean")
+}
+
+if (providers.gradleProperty("cascade.coverage").map(String::toBoolean).getOrElse(false)) {
+    apply(plugin = "jacoco")
+    tasks.named<JacocoReport>("jacocoTestReport") {
+        dependsOn(tasks.test)
+        reports {
+            xml.required.set(true)
+            html.required.set(true)
+        }
+    }
 }
 
 publishing {

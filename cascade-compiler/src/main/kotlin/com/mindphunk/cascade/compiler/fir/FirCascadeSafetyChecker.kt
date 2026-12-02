@@ -24,25 +24,33 @@ import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
 import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirFileChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.declaration.FirNamedFunctionChecker
+import org.jetbrains.kotlin.fir.analysis.checkers.directOverriddenFunctionsSafe
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirCallableReferenceAccessChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirTryExpressionChecker
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirVariableAssignmentChecker
+import org.jetbrains.kotlin.fir.declarations.FirAnonymousFunction
+import org.jetbrains.kotlin.fir.declarations.FirClass
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
+import org.jetbrains.kotlin.fir.declarations.utils.isInline
+import org.jetbrains.kotlin.fir.declarations.utils.isOverride
 import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
 import org.jetbrains.kotlin.fir.declarations.utils.visibility
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
+import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
 import org.jetbrains.kotlin.fir.expressions.FirNamedArgumentExpression
 import org.jetbrains.kotlin.fir.expressions.FirThrowExpression
 import org.jetbrains.kotlin.fir.expressions.FirTryExpression
 import org.jetbrains.kotlin.fir.expressions.FirVariableAssignment
+import org.jetbrains.kotlin.fir.expressions.FirWhenExpression
 import org.jetbrains.kotlin.fir.expressions.arguments
 import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
 import org.jetbrains.kotlin.fir.references.toResolvedCallableSymbol
+import org.jetbrains.kotlin.fir.resolve.fullyExpandedType
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.symbols.impl.FirAnonymousFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirFunctionSymbol
@@ -58,7 +66,8 @@ import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
  * - Requires direct lambda literals for `cascade { ... }`, `cascadeProfiled { ... }`, and `cascadeMap { ... }`.
  * - Forbids mutable `var` reassignment inside pure `@Cascade` DAG wiring (allowed inside `cascadeLeaf { ... }`).
  * - Forbids direct and mutual recursion among `@Cascade` functions (acyclic DAG invariant).
- * - Forbids callable references (`::fn`) to `@Cascade` functions.
+ * - Forbids callable references (`::fn`) to `@Cascade` functions (including transitive overrides).
+ * - Forbids `@Cascade` override of non-`@Cascade` base methods, `vararg`, and `inline` `@Cascade` functions.
  * - Preserves structured-concurrency lints (cancellation swallowing, raw `withTimeout`, `Flow.toList`)
  *   inside `cascadeLeaf { ... }` suspend lambdas.
  */
@@ -88,9 +97,14 @@ internal object FirCascadeSafetyChecker {
 
             var handledCancellationBefore = false
             for (catchClause in expression.catches) {
-                val caughtFqName = catchClause.parameter.returnTypeRef.coneType.classId?.asSingleFqName()?.asString()
+                val expandedType = catchClause.parameter.returnTypeRef.coneType.fullyExpandedType()
+                val caughtFqName = expandedType.classId?.asSingleFqName()?.asString()
                 if (caughtFqName in cancellationFqNames) {
-                    handledCancellationBefore = true
+                    if (containsRethrowOfCancellation(catchClause.block, catchClause.parameter.symbol)) {
+                        handledCancellationBefore = true
+                    } else {
+                        reporter.reportOn(catchClause.source, CascadeDiagnostics.CANCELLATION_SWALLOWED_IN_CASCADE)
+                    }
                     continue
                 }
                 if (caughtFqName in broadCatchFqNames && !handledCancellationBefore) {
@@ -111,8 +125,35 @@ internal object FirCascadeSafetyChecker {
                     if (!rethrowsCaughtParam) element.acceptChildren(this)
                 }
 
+                override fun visitAnonymousFunction(anonymousFunction: FirAnonymousFunction) {
+                    // Do not treat `throw e` inside a nested lambda as rethrowing from the catch block.
+                }
+
+                override fun visitNamedFunction(namedFunction: FirNamedFunction) {
+                    // Do not descend into local functions.
+                }
+
+                override fun visitClass(klass: FirClass) {
+                    // Do not descend into local classes/objects.
+                }
+
+                override fun visitWhenExpression(whenExpression: FirWhenExpression) {
+                    if (rethrowsCaughtParam) return
+                    whenExpression.subjectVariable?.accept(this)
+                    for (branch in whenExpression.branches) {
+                        val cond = branch.condition
+                        if (cond is FirLiteralExpression && cond.value == false) {
+                            continue
+                        }
+                        branch.accept(this)
+                        if (rethrowsCaughtParam) return
+                    }
+                }
+
                 override fun visitThrowExpression(throwExpression: FirThrowExpression) {
-                    val thrown = throwExpression.exception
+                    val rawThrown = throwExpression.exception
+                    val thrown = (rawThrown as? org.jetbrains.kotlin.fir.expressions.FirSmartCastExpression)
+                        ?.originalExpression ?: rawThrown
                     val thrownRef = (thrown as? org.jetbrains.kotlin.fir.expressions.FirPropertyAccessExpression)
                         ?.calleeReference
                         ?.toResolvedCallableSymbol()
@@ -180,9 +221,25 @@ internal object FirCascadeSafetyChecker {
         override fun check(declaration: FirNamedFunction) {
             val hasDirectCascade = declaration.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)
             val overridesCascade = declaration.symbol.hasTransitiveCascadeAnnotation(context)
+            val isCascadeFn = hasDirectCascade || overridesCascade || declaration.isCascadeLeafFunction()
 
             if ((hasDirectCascade || overridesCascade) && declaration.isSuspend) {
                 reporter.reportOn(declaration.source, CascadeDiagnostics.CASCADE_CANNOT_BE_SUSPEND)
+            }
+
+            if (hasDirectCascade && declaration.isOverride) {
+                val overridden = with(context) { declaration.symbol.directOverriddenFunctionsSafe() }
+                if (overridden.isNotEmpty() && overridden.none { it.hasTransitiveCascadeAnnotation(context) }) {
+                    reporter.reportOn(declaration.source, CascadeDiagnostics.CASCADE_OVERRIDE_MISMATCH)
+                }
+            }
+
+            if (isCascadeFn && declaration.valueParameters.any { it.isVararg }) {
+                reporter.reportOn(declaration.source, CascadeDiagnostics.CASCADE_VARARG_UNSUPPORTED)
+            }
+
+            if (isCascadeFn && declaration.isInline) {
+                reporter.reportOn(declaration.source, CascadeDiagnostics.CASCADE_INLINE_UNSUPPORTED)
             }
 
             if (declaration.isCascadeLeafFunction() && !hasDirectCascade) {
@@ -205,7 +262,8 @@ internal object FirCascadeSafetyChecker {
             if (!isInsideCascadeContext(context)) return
             // Allow imperative local `var` mutation inside `cascadeLeaf { ... }` suspend lambdas
             val inSuspendLeafLambda = context.containingDeclarations.any { decl ->
-                decl is FirAnonymousFunctionSymbol && decl.fir.isSuspend
+                decl is FirAnonymousFunctionSymbol &&
+                    (decl.fir.isSuspend || isLambdaPassedToCascadeLeaf(decl.fir, context))
             }
             if (inSuspendLeafLambda) return
             reporter.reportOn(expression.source, CascadeDiagnostics.CASCADE_MUTABLE_VAR_UNSUPPORTED)
@@ -291,7 +349,7 @@ internal object FirCascadeSafetyChecker {
         override fun check(expression: FirCallableReferenceAccess) {
             val target = expression.calleeReference.toResolvedCallableSymbol() ?: return
             val isCascadeTarget = target.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session) ||
-                (target is FirFunctionSymbol<*> && target.isImplicitCascadeLeaf())
+                (target is FirFunctionSymbol<*> && (target.hasTransitiveCascadeAnnotation(context) || target.isImplicitCascadeLeaf()))
             if (isCascadeTarget) {
                 reporter.reportOn(expression.source, CascadeDiagnostics.CASCADE_CALLABLE_REFERENCE_UNSUPPORTED)
             }

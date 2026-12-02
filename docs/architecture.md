@@ -15,29 +15,29 @@ Cascade (`com.mindphunk.cascade`) is a standalone Kotlin K2 compiler plugin, mul
 ## K2 Compiler Pipeline
 
 ### 1. Frontend (FIR) Checkers
-- **`FirCascadeCallChecker`**: Enforces call-graph coloring (including transitive interface overrides) — `@Cascade` and `cascadeLeaf` functions may only be called from another `@Cascade` function or inside the `block` / `transform` lambda of `cascade { ... }`, `cascadeProfiled { ... }`, or `cascadeMap { ... }`. Calling a `@Cascade` function from plain Kotlin or from a non-lambda argument of `cascade(...)` is a compile-time error.
+- **`FirCascadeCallChecker`**: Walks `containingDeclarations` innermost-outward to enforce call-graph coloring (including transitive interface overrides) — `@Cascade` and `cascadeLeaf` functions may only be called from another `@Cascade` function or inside the `block` / `transform` lambda of `cascade { ... }`, `cascadeProfiled { ... }`, or `cascadeMap { ... }`, stepping only through `InlineStatus.Inline` lambdas (never leaking across non-inline lambdas, non-`@Cascade` sibling lambda parameters, or local classes).
 - **`FirCascadeSafetyChecker`**: Enforces pure-DAG and structured-concurrency safety by rejecting:
-  - `suspend` modifiers on `@Cascade` functions or transitive overrides (`CASCADE_CANNOT_BE_SUSPEND`).
+  - `suspend`, `inline`, and `vararg` modifiers on `@Cascade` / `cascadeLeaf` functions, as well as `@Cascade` overrides of non-`@Cascade` base methods.
   - Non-expression-body `cascadeLeaf { ... }` calls and unannotated non-private `cascadeLeaf` functions.
   - Non-lambda-literal arguments passed to `cascade`, `cascadeProfiled`, or `cascadeMap` (resolved via `resolvedArgumentMapping` so named arguments work in any order).
   - Mutable `var` reassignment inside pure `@Cascade` DAG wiring (imperative local `var` mutation remains allowed inside `cascadeLeaf { ... }` suspend lambdas).
-  - Direct and mutual recursion among `@Cascade` functions.
-  - Callable references (`::fn`) to `@Cascade` functions.
-  - Catching `Exception`, `Throwable`, `RuntimeException`, or `IllegalStateException` without rethrowing the caught `CancellationException` parameter, raw `withTimeout`, and eager `Flow.toList()` inside `cascadeLeaf { ... }` blocks.
+  - Direct and mutual recursion among `@Cascade` functions (including cross-file lambda cycles caught in IR).
+  - Callable references (`::fn`) to `@Cascade` functions (including transitive overrides).
+  - Swallowing `CancellationException` (explicit or via broad/typealiased `Exception`/`Throwable`/`RuntimeException`/`IllegalStateException` catches without a live rethrow), raw `withTimeout`, and eager `Flow.toList()` inside `cascadeLeaf { ... }` blocks.
 
 ### 2. Backend (IR) Lowering Passes
 Passes run in deterministic order inside `CascadeIrGenerationExtension`:
 
-1. **Acyclic Call-Graph Check & Pre-Lowering Snapshot**: Verifies module-wide call-graph acyclicity across all `@Cascade` (including transitive overrides) and implicit `= cascadeLeaf { ... }` functions, and records pre-lowering signatures and edges for `CascadeIrVerifier`.
-2. **`CascadeDagExporter` (optional)**: When `dagOutputDir` is configured by the Gradle plugin, exports static DAG nodes, edges, and source file/line metadata to JSON for `cascadeDagDiagram`.
-3. **`CascadePureDagLowering`**:
-   - Rewrites `@Cascade` and implicit `cascadeLeaf` functions (including transitive overrides and extension receivers) to return `LazyValue<T>`, lift regular & extension-receiver parameters to `LazyValue<P>`, and thread hidden `$context: GraphContext` and `$key: Int`.
+1. **Acyclic Call-Graph Check & Pre-Lowering Snapshot**: Verifies module-wide call-graph acyclicity across all `@Cascade` (including transitive overrides and lambda bodies) and implicit `= cascadeLeaf { ... }` functions, and records pre-lowering signatures and edges for `CascadeIrVerifier`.
+2. **`CascadeDagExporter` (optional)**: When `dagOutputDir` is configured by the Gradle plugin, exports per-source-file incremental static DAG metadata JSON (`<module>-<hash>.cascade-dag.json`, including transitive `@Cascade` overrides) for `cascadeDagDiagram`.
+3. **`CascadePureDagLowering`** (decomposed across `CascadeIrSymbols`, `CascadeIrBuilders`, `CascadeStructLowering`, `CascadeControlFlowLowering`, `CascadeLazyReadRewriter`, and `CascadePureDagLowering`):
+   - Rewrites `@Cascade` and implicit `cascadeLeaf` functions (including transitive overrides, local nested `@Cascade` functions, `Unit`-returning functions without explicit `return`, and extension receivers) to return `LazyValue<T>`, lift regular & extension-receiver parameters to `LazyValue<P>`, and thread hidden `$context: GraphContext` and `$key: Int` (with dynamic keys via `GraphContext.nextDynamicKey` inside loops and non-`cascadeMap` lambdas).
    - Lowers `cascadeLeaf { ... }` into `$context.node(key, location, prefetch = ...) { ... }` wrapped in automatic request-scoped `memoizeLazyValue(...)` (no `@Memoize` annotation required). Because memoization computes its cache key from the full argument tuple, **all parameters of a `cascadeLeaf` (or `@Memoize`) function are pulled in parallel whenever its returned value is demanded**, whether or not they are used in the body (pruned leaves never evaluate any parameters).
-   - Lowers `Pair`, `Triple`, `to`, and `data class` constructors into `LazyProduct<T>` and rewrites field/destructuring reads (`.first`, `.second`, `.prop`, `componentN()`) into `projectLazyField(...)` so unread sibling fields are never evaluated.
-   - Lowers `if`/`when` into lazy selector nodes that evaluate only the first condition unconditionally (preserving short-circuit `when` semantics) and pull only the taken branch, and lowers `try`/`catch`/`finally` and bare side-effect statements into lazy DAG nodes sequenced before return.
-   - Lowers `cascadeMap { ... }`, `tapWithLazy(...)`, default parameters referencing earlier parameters, lazy dispatch receivers, and opt-in `@Memoize` on composite (non-leaf) `@Cascade` functions (keyed by unique overloaded signature ID + receiver & resolved arguments).
+   - Lowers `Pair`, `Triple`, `to`, and pure `data class` constructors (excluding data classes with `init { ... }` validation blocks, and remapping dependent constructor default arguments) into `LazyProduct<T>`, rewriting field/destructuring reads into `projectLazyField(...)` so unread sibling fields are never evaluated.
+   - Lowers `if`/`when` (including nested early-return fallthroughs and `IMPLICIT_COERCION_TO_UNIT`-wrapped branches) into lazy selector nodes that evaluate only the first condition unconditionally and pull only the taken branch; lowers `try`/`catch`/`finally` with transparent `CascadeExecutionException` cause unwrapping for domain catches; hoists outer `lazyVars` captured by non-inline non-suspend lambdas and SAM conversions.
+   - Lowers `cascadeMap { ... }`, `tapWithLazy(...)` (including `computeMetric` closures capturing outer `lazyVars`), default parameters referencing earlier parameters, lazy dispatch receivers (without eagerly prefetching unused arguments), and opt-in `@Memoize` on composite (non-leaf) `@Cascade` functions (keyed by full recursive `IrType` signature ID + receiver & resolved arguments with fresh per-return IR nodes).
    - Lowers `cascade { ... }` and `cascadeProfiled { ... }` entry points into `cascadeGraphInternal` / `cascadeGraphProfiledInternal`.
-4. **`CascadeIrVerifier` (optional `-P plugin:com.mindphunk.cascade.compiler:verifyIr=true`)**: Extracts real pre/post-lowering IR obligations (module call-graph edges + topological ranks, lowered signatures, per-`GraphContext.node` `prefetch` vs unconditional/conditional-only `.await()` sets, `LazyProduct` arities & `projectLazyField` indices, and `@Memoize` return coverage & key-tuple arity) and invokes Lean 4's `pure_dag_verify` tactic to machine-check them inside Lean's kernel.
+4. **`CascadeIrVerifier` (optional `-P plugin:com.mindphunk.cascade.compiler:verifyIr=true`)**: Extracts real pre/post-lowering IR obligations (module call-graph edges + topological ranks, lowered signatures, per-`GraphContext.node` `prefetch` vs unconditional/conditional-only `.await()` sets across lambdas and catch blocks, `LazyProduct` arities & `projectLazyField` indices, and `@Memoize` / implicit-leaf return coverage & key-tuple arity) and invokes Lean 4's `pure_dag_verify` tactic to machine-check them inside Lean's kernel.
 
 ## Runtime Concurrency & Memory Architecture
 
@@ -45,17 +45,17 @@ Every concurrency primitive in `:cascade-runtime` maps 1-to-1 to a state machine
 
 - **`LazyValueImpl`**:
   - Stores a `@Volatile` `CompletableDeferred<T>?` for a lock-free fast path in `prefetchWithTrace` and synchronous `def.getCompleted()` hot-hit reads in `await()`.
-  - Uses `synchronized(lock)` solely to publish a single `CompletableDeferred<T>` and record trace metadata, then **releases the lock before recursing** into `prefetchDeps()` (eliminating AB-BA monitor deadlocks).
-  - Isolates domain exceptions into `resultDeferred.completeExceptionally(t)` so a fast-failing sibling prefetch never cancels an earlier node (preserving exact sequential exception order) while propagating `CancellationException`.
+  - Uses `withLock(lock)` (JVM `ReentrantLock`, Native POSIX recursive `pthread_mutex_t`) solely to publish a single `CompletableDeferred<T>` and record trace metadata, then **releases the lock before recursing** into `prefetchDeps()` (eliminating AB-BA monitor deadlocks).
+  - Propagates `resultDeferred` cancellation to the background job, completes/cancels `resultDeferred` if post-publish dependency prefetch throws, isolates domain exceptions into `resultDeferred.completeExceptionally(t)`, and never wraps JVM `Error`s.
 - **`ValueGateImpl`**:
   - Uses a single `AtomicReference<GateState>` (`RESERVED` -> `OPENED` | `RELEASED`) to guarantee mutual exclusion between `triggerEarlyPrefetch()`/`openAndAwait()` and `releaseUnused()`.
 - **`MemoSlot` (`DefaultGraphContext`)**:
   - Backed by `ConcurrentHashMap<MemoizeKey, CompletableDeferred<Any?>>` with a zero-allocation `get` fast path on hot hits.
-  - Prevents thundering-herd duplicate execution, caches `null` return values natively, keeps domain failures sticky, and **evicts cancelled slots** (`CancellationException`) so subsequent live callers can recover.
+  - Prevents thundering-herd duplicate execution, caches `null` return values natively, keeps domain failures sticky, and **evicts cancelled slots** (`CancellationException`) while completing with `MemoOwnerCancelledSentinel` so both concurrent live waiters and subsequent callers recover cleanly.
 - **`WarmStream` & `GatedEvictingLog`**:
-  - Composable Functor (`map`), Applicative (`zip`), `take`/`skip` (with O(1) structural `skip(n)` push-down to `RandomAccessSource` and clamped `TakeWarmStream.skip`).
-  - Reference-counted sliding-window buffer discards items immediately when zero consumers hold tickets, evicts items behind the slowest active ticket (`maxWindowSizeObserved <= 1` for single-consumer streams), uses direct single-consumer continuation handoff outside locks, drains all buffered items before surfacing errors, and wakes all parked readers/writers on failure or producer cancellation.
+  - Composable Functor (`map`), Applicative (`zip`), `take`/`skip` (with O(1) structural `skip(n)` push-down to `RandomAccessSource`, saturating offset arithmetic, and clamped `TakeWarmStream.skip`).
+  - Bounded reference-counted sliding-window buffer discards items immediately when zero consumers hold tickets, clamps late ticket registrations to `baseOffset`, evicts items behind the slowest active ticket (`maxWindowSizeObserved <= 1` for single-consumer streams), uses direct single-consumer continuation handoff outside locks, cancels producers when the last consumer closes, drains all buffered items before surfacing errors, and terminates `append()` cleanly on failure/completion without livelock.
 - **`BatchLoader` / `BatchGroupScheduler`**:
-  - Coalesces concurrent requests into a single quiescent batch `batchFn(keys)` call, deduplicates identical keys, preserves explicit `null` map values via `containsKey`, isolates partial/failed batches, and cancels all pending `CompletableDeferred` waiters on `CancellationException`.
+  - Coalesces concurrent requests into a single quiescent batch `batchFn(keys)` call (including calls invoked from `withContext(Dispatchers.IO)` and nested `BatchLoader` calls inside `batchFn`), deduplicates identical keys, preserves explicit `null` map values via `containsKey`, isolates partial/failed batches, and cancels all pending `CompletableDeferred` waiters on `CancellationException`.
 - **Diagnostics**:
-  - `withTraceFrame` chains multi-hop `CascadeExecutionException` traces without double-wrapping, supports optional stall watchdogs (`stallThresholdMs`, `onStall`), and records parent-linked spans in `CascadeProfiler`.
+  - `withTraceFrameAndSpan` chains multi-hop `CascadeExecutionException` traces without double-wrapping or wrapping `Error`s, supports optional stall watchdogs (`stallThresholdMs`, `onStall`), and records parent-linked spans with exact await-interval self-time attribution in `CascadeProfiler`.

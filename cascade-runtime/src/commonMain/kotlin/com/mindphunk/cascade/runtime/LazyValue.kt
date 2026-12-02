@@ -133,49 +133,114 @@ internal class LazyValueImpl<T>(
             profileSpanId = spanId
             deferred = resultDeferred
         }
-        // Recurse into dependencies OUTSIDE withLock(lock) to prevent AB-BA monitor deadlocks
-        for (dep in depsToPrefetch) {
-            if (dep is LazyValueImpl<*>) {
-                dep.prefetchWithTrace(context, childTrace, callerSpanId = spanId)
-            } else {
-                dep.prefetch(context)
+        // Recurse into dependencies OUTSIDE withLock(lock) to prevent AB-BA monitor deadlocks.
+        // If any dependency prefetch or coroutine launch fails after `deferred` was published,
+        // complete/cancel `resultDeferred` so concurrent awaiters never hang indefinitely.
+        try {
+            for (dep in depsToPrefetch) {
+                if (dep is LazyValueImpl<*>) {
+                    dep.prefetchWithTrace(context, childTrace, callerSpanId = spanId)
+                } else {
+                    dep.prefetch(context)
+                }
             }
-        }
-        val roundDispatcher = defaultCtx?.roundDispatcher
-        if (roundDispatcher != null) {
-            val coordinator = defaultCtx.roundCoordinator
-            coordinator.onTaskStarted()
-            val job = try {
-                context.coroutineScope.launch(
-                    CascadeContextElement(context) + roundDispatcher,
-                    start = CoroutineStart.UNDISPATCHED,
-                ) {
-                    val fullLoc = (traceForJob + location).joinToString(" -> ")
-                    try {
-                        val value = defaultCtx.withTraceFrameAndSpan(fullLoc, spanId) {
-                            compute(tickets)
+            val roundDispatcher = defaultCtx?.roundDispatcher
+            if (roundDispatcher != null) {
+                val coordinator = defaultCtx.roundCoordinator
+                coordinator.onTaskStarted()
+                val job = try {
+                    context.coroutineScope.launch(
+                        CascadeContextElement(context) + roundDispatcher,
+                        start = CoroutineStart.UNDISPATCHED,
+                    ) {
+                        val fullLoc = (traceForJob + location).joinToString(" -> ")
+                        try {
+                            val value = defaultCtx.withTraceFrameAndSpan(fullLoc, spanId) {
+                                compute(tickets)
+                            }
+                            if (profiler != null && spanId != null) {
+                                profiler.finishNodeSpan(spanId, ProfileSpanStatus.OK)
+                            }
+                            resultDeferred.complete(value)
+                        } catch (e: CancellationException) {
+                            if (profiler != null && spanId != null) {
+                                profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
+                            }
+                            resultDeferred.cancel(e)
+                            throw e
+                        } catch (t: Throwable) {
+                            if (profiler != null && spanId != null) {
+                                profiler.finishNodeSpan(spanId, ProfileSpanStatus.FAILED)
+                            }
+                            resultDeferred.completeExceptionally(t)
                         }
-                        if (profiler != null && spanId != null) {
-                            profiler.finishNodeSpan(spanId, ProfileSpanStatus.OK)
-                        }
-                        resultDeferred.complete(value)
-                    } catch (e: CancellationException) {
+                    }
+                } finally {
+                    coordinator.onTaskFinished()
+                }
+                job.invokeOnCompletion { cause ->
+                    if (!resultDeferred.isCompleted) {
                         if (profiler != null && spanId != null) {
                             profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
                         }
-                        resultDeferred.cancel(e)
-                        throw e
-                    } catch (t: Throwable) {
-                        if (profiler != null && spanId != null) {
-                            profiler.finishNodeSpan(spanId, ProfileSpanStatus.FAILED)
-                        }
-                        resultDeferred.completeExceptionally(t)
+                        val cancelCause = cause as? CancellationException
+                            ?: CancellationException("Cascade node cancelled", cause)
+                        resultDeferred.cancel(cancelCause)
                     }
                 }
-            } finally {
-                coordinator.onTaskFinished()
+                resultDeferred.invokeOnCompletion { cause ->
+                    if (cause is CancellationException && job.isActive) {
+                        job.cancel(cause)
+                    }
+                }
+                return resultDeferred
+            }
+            val coordinator = defaultCtx?.roundCoordinator
+            val taskElement = CascadeTrackedTaskElement()
+            val taskFinished = CascadeAtomicBoolean(false)
+            coordinator?.onTaskStarted()
+            val job = context.coroutineScope.launch(
+                CascadeContextElement(context) + taskElement,
+                start = CoroutineStart.UNDISPATCHED,
+            ) {
+                taskElement.trackedJob = coroutineContext[Job]
+                val fullLoc = (traceForJob + location).joinToString(" -> ")
+                try {
+                    val value = if (defaultCtx != null) {
+                        defaultCtx.withTraceFrameAndSpan(fullLoc, spanId) {
+                            compute(tickets)
+                        }
+                    } else {
+                        context.withTraceFrame(fullLoc) {
+                            compute(tickets)
+                        }
+                    }
+                    if (profiler != null && spanId != null) {
+                        profiler.finishNodeSpan(spanId, ProfileSpanStatus.OK)
+                    }
+                    drainWaitersOnCompletion().forEach { it.transferToActive() }
+                    resultDeferred.complete(value)
+                } catch (e: CancellationException) {
+                    if (profiler != null && spanId != null) {
+                        profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
+                    }
+                    drainWaitersOnCompletion().forEach { it.transferToActive() }
+                    resultDeferred.cancel(e)
+                    throw e
+                } catch (t: Throwable) {
+                    if (profiler != null && spanId != null) {
+                        profiler.finishNodeSpan(spanId, ProfileSpanStatus.FAILED)
+                    }
+                    drainWaitersOnCompletion().forEach { it.transferToActive() }
+                    resultDeferred.completeExceptionally(t)
+                } finally {
+                    if (taskFinished.compareAndSet(false, true)) {
+                        coordinator?.onTaskFinished()
+                    }
+                }
             }
             job.invokeOnCompletion { cause ->
+                drainWaitersOnCompletion().forEach { it.transferToActive() }
                 if (!resultDeferred.isCompleted) {
                     if (profiler != null && spanId != null) {
                         profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
@@ -184,68 +249,35 @@ internal class LazyValueImpl<T>(
                         ?: CancellationException("Cascade node cancelled", cause)
                     resultDeferred.cancel(cancelCause)
                 }
-            }
-            return resultDeferred
-        }
-        val coordinator = defaultCtx?.roundCoordinator
-        val taskElement = CascadeTrackedTaskElement()
-        val taskFinished = CascadeAtomicBoolean(false)
-        coordinator?.onTaskStarted()
-        val job = context.coroutineScope.launch(
-            CascadeContextElement(context) + taskElement,
-            start = CoroutineStart.UNDISPATCHED,
-        ) {
-            taskElement.trackedJob = coroutineContext[Job]
-            val fullLoc = (traceForJob + location).joinToString(" -> ")
-            try {
-                val value = if (defaultCtx != null) {
-                    defaultCtx.withTraceFrameAndSpan(fullLoc, spanId) {
-                        compute(tickets)
-                    }
-                } else {
-                    context.withTraceFrame(fullLoc) {
-                        compute(tickets)
-                    }
-                }
-                if (profiler != null && spanId != null) {
-                    profiler.finishNodeSpan(spanId, ProfileSpanStatus.OK)
-                }
-                drainWaitersOnCompletion().forEach { it.transferToActive() }
-                resultDeferred.complete(value)
-            } catch (e: CancellationException) {
-                if (profiler != null && spanId != null) {
-                    profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
-                }
-                drainWaitersOnCompletion().forEach { it.transferToActive() }
-                resultDeferred.cancel(e)
-                throw e
-            } catch (t: Throwable) {
-                if (profiler != null && spanId != null) {
-                    profiler.finishNodeSpan(spanId, ProfileSpanStatus.FAILED)
-                }
-                drainWaitersOnCompletion().forEach { it.transferToActive() }
-                resultDeferred.completeExceptionally(t)
-            } finally {
                 if (taskFinished.compareAndSet(false, true)) {
                     coordinator?.onTaskFinished()
                 }
             }
-        }
-        job.invokeOnCompletion { cause ->
+            resultDeferred.invokeOnCompletion { cause ->
+                if (cause is CancellationException && job.isActive) {
+                    job.cancel(cause)
+                }
+            }
+            return resultDeferred
+        } catch (e: CancellationException) {
             drainWaitersOnCompletion().forEach { it.transferToActive() }
             if (!resultDeferred.isCompleted) {
                 if (profiler != null && spanId != null) {
                     profiler.finishNodeSpan(spanId, ProfileSpanStatus.CANCELLED)
                 }
-                val cancelCause = cause as? CancellationException
-                    ?: CancellationException("Cascade node cancelled", cause)
-                resultDeferred.cancel(cancelCause)
+                resultDeferred.cancel(e)
             }
-            if (taskFinished.compareAndSet(false, true)) {
-                coordinator?.onTaskFinished()
+            throw e
+        } catch (t: Throwable) {
+            drainWaitersOnCompletion().forEach { it.transferToActive() }
+            if (!resultDeferred.isCompleted) {
+                if (profiler != null && spanId != null) {
+                    profiler.finishNodeSpan(spanId, ProfileSpanStatus.FAILED)
+                }
+                resultDeferred.completeExceptionally(t)
             }
+            throw t
         }
-        return resultDeferred
     }
 
     override fun prefetch(context: GraphContext): Deferred<T> = prefetchWithTrace(context, emptyList())
@@ -284,9 +316,16 @@ internal class LazyValueImpl<T>(
         if (def.isCompleted) {
             return def.await()
         }
+        val awaitStartNanos = if (profiler != null && callerSpanId != null) profiler.currentTimestampNanos() else -1L
         val coordinator = defaultCtx?.roundCoordinator
         if (coordinator == null || defaultCtx.roundDispatcher != null || !isCurrentCoroutineTracked(coroutineContext)) {
-            return def.await()
+            return try {
+                def.await()
+            } finally {
+                if (awaitStartNanos >= 0L && profiler != null && callerSpanId != null) {
+                    profiler.recordAwaitInterval(callerSpanId, awaitStartNanos, profiler.currentTimestampNanos())
+                }
+            }
         }
         val token = RoundWaitToken(coordinator, isTracked = true)
         val registered = withLock(lock) {
@@ -299,13 +338,22 @@ internal class LazyValueImpl<T>(
             }
         }
         if (!registered) {
-            return def.await()
+            return try {
+                def.await()
+            } finally {
+                if (awaitStartNanos >= 0L && profiler != null && callerSpanId != null) {
+                    profiler.recordAwaitInterval(callerSpanId, awaitStartNanos, profiler.currentTimestampNanos())
+                }
+            }
         }
         coordinator.checkQuiescence()
         return try {
             def.await()
         } finally {
             token.ensureResumed()
+            if (awaitStartNanos >= 0L && profiler != null && callerSpanId != null) {
+                profiler.recordAwaitInterval(callerSpanId, awaitStartNanos, profiler.currentTimestampNanos())
+            }
         }
     }
 }

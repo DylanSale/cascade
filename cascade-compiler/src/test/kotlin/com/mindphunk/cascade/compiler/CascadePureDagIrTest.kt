@@ -37,24 +37,28 @@ class CascadePureDagIrTest {
                 import com.mindphunk.cascade.runtime.Cascade
                 import com.mindphunk.cascade.runtime.cascade
                 import com.mindphunk.cascade.runtime.cascadeLeaf
-                import kotlinx.coroutines.delay
+                import kotlinx.coroutines.CompletableDeferred
                 import java.util.concurrent.atomic.AtomicInteger
 
                 class PureDashboardSample(
                     val userCalls: AtomicInteger,
                     val feedCalls: AtomicInteger,
                     val unusedCalls: AtomicInteger,
+                    val userEntered: CompletableDeferred<Unit>,
+                    val feedEntered: CompletableDeferred<Unit>,
                 ) {
                     // Private leaf functions are implicitly @Cascade and auto-inferred location!
                     private fun loadUser(userId: String): String = cascadeLeaf {
                         userCalls.incrementAndGet()
-                        delay(80L)
+                        userEntered.complete(Unit)
+                        feedEntered.await()
                         "User(${'$'}userId)"
                     }
 
                     private fun loadFeed(userId: String): String = cascadeLeaf {
                         feedCalls.incrementAndGet()
-                        delay(80L)
+                        feedEntered.complete(Unit)
+                        userEntered.await()
                         "Feed(${'$'}userId)"
                     }
 
@@ -85,22 +89,30 @@ class CascadePureDagIrTest {
         val userCalls = AtomicInteger(0)
         val feedCalls = AtomicInteger(0)
         val unusedCalls = AtomicInteger(0)
+        val userEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val feedEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
         val instance = clazz
-            .getDeclaredConstructor(AtomicInteger::class.java, AtomicInteger::class.java, AtomicInteger::class.java)
-            .newInstance(userCalls, feedCalls, unusedCalls)
+            .getDeclaredConstructor(
+                AtomicInteger::class.java,
+                AtomicInteger::class.java,
+                AtomicInteger::class.java,
+                kotlinx.coroutines.CompletableDeferred::class.java,
+                kotlinx.coroutines.CompletableDeferred::class.java,
+            )
+            .newInstance(userCalls, feedCalls, unusedCalls, userEntered, feedEntered)
 
         val executeMethod = clazz.getMethod("execute", String::class.java, kotlin.coroutines.Continuation::class.java)
-        val startMs = System.currentTimeMillis()
-        val output = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
-            executeMethod.invoke(instance, "dylan", cont)
+        val output = kotlinx.coroutines.withTimeout(2_000L) {
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String> { cont ->
+                executeMethod.invoke(instance, "dylan", cont)
+            }
         }
-        val elapsedMs = System.currentTimeMillis() - startMs
 
         assertEquals("User(dylan) + Feed(dylan)", output)
         assertEquals(1, userCalls.get())
         assertEquals(1, feedCalls.get())
         assertEquals(0, unusedCalls.get(), "Unused binding in pure @Cascade function must be lazily pruned")
-        assertTrue(elapsedMs < 150L, "Expected parallel execution (<150ms for two 80ms leaves), took ${elapsedMs}ms")
+        assertTrue(userEntered.isCompleted && feedEntered.isCompleted, "Both leaves must rendezvous concurrently")
     }
 
     @Test

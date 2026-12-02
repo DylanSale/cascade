@@ -337,18 +337,19 @@ theorem evicting_log_append_no_consumers_zero_buf (s : EvictingLogState) (hEmpty
     (logAppend s).bufLen = 0 := by
   simp [logAppend, hEmpty]
 
-/-- Atomic consumer `registerTicket` at the current `baseOffset`. -/
-def logRegisterTicket (s : EvictingLogState) : EvictingLogState where
+/-- Atomic consumer `registerTicket` clamped to `max requestedOffset baseOffset`,
+matching `GatedEvictingLog.registerTicketFromBase` in `WarmStream.kt`. -/
+def logRegisterTicket (s : EvictingLogState) (requestedOffset : Nat := 0) : EvictingLogState where
   baseOffset := s.baseOffset
   totalEmitted := s.totalEmitted
   bufLen := s.bufLen
-  tickets := s.baseOffset :: s.tickets
+  tickets := max requestedOffset s.baseOffset :: s.tickets
   invBuf := s.invBuf
   invBase := s.invBase
   invTickets := by
     intro t ht
     rcases List.mem_cons.mp ht with rfl | htail
-    · exact Nat.le_refl _
+    · exact Nat.le_max_right requestedOffset s.baseOffset
     · exact s.invTickets t htail
 
 /-- Atomic sliding-window eviction up to a new `newBase` bounded by all active tickets. -/
@@ -366,7 +367,8 @@ def logEvict (s : EvictingLogState) (newBase : Nat)
 /-- Small-step concurrent transitions on `GatedEvictingLog`. -/
 inductive LogStep : EvictingLogState → EvictingLogState → Prop where
   | append (s : EvictingLogState) : LogStep s (logAppend s)
-  | register (s : EvictingLogState) : LogStep s (logRegisterTicket s)
+  | register (s : EvictingLogState) (requestedOffset : Nat) :
+      LogStep s (logRegisterTicket s requestedOffset)
   | evict (s : EvictingLogState) (newBase : Nat)
       (ht : newBase ≤ s.totalEmitted)
       (hk : ∀ t ∈ s.tickets, newBase ≤ t) :
@@ -611,26 +613,50 @@ theorem log_markFailed_wakes_all (s : FallibleLogState) :
     (logMarkFailed s).waiters = 0 ∧ (logMarkFailed s).spaceWaiters = 0 :=
   ⟨rfl, rfl⟩
 
-/-- Atomic `@Memoize` slot lifecycle with cancellation eviction vs. sticky domain failure. -/
+/-- Outcome of `GatedEvictingLog.append` in the presence of upstream/downstream failure. -/
+inductive LogAppendOutcome where
+  | appended
+  | parked
+  | failedExit
+  deriving Repr, DecidableEq
+
+/-- Models the loop-top guard of `GatedEvictingLog.append`: checks `failed` BEFORE parking,
+eliminating spin-livelock after `markFailed` wakes a parked writer. -/
+def evictingLogAppendStep (s : FallibleLogState) (bufferFull : Bool) : LogAppendOutcome :=
+  if s.failed then .failedExit
+  else if bufferFull then .parked
+  else .appended
+
+/-- **Theorem (No Producer Spin-Livelock After Failure)**:
+Once `logMarkFailed` runs, any subsequent `append` loop iteration exits with `.failedExit`
+even when `bufferFull = true` (never re-parking or spinning). -/
+theorem log_append_terminates_on_failure (s : FallibleLogState) (bufferFull : Bool) :
+    evictingLogAppendStep (logMarkFailed s) bufferFull = .failedExit := by
+  simp [evictingLogAppendStep, logMarkFailed]
+
+/-- Atomic `@Memoize` slot lifecycle with concurrent waiter tracking (`MemoOwnerCancelledSentinel`). -/
 inductive MemoSlotState where
-  | empty
-  | computing
+  | empty (retryingWaiters : Nat)
+  | computing (liveWaiters : Nat)
   | completed (v : Nat)
   | failed (e : Err)
   deriving Repr, DecidableEq
 
 inductive MemoStep : MemoSlotState → MemoSlotState → Prop where
-  | acquire : MemoStep .empty .computing
-  | complete (v : Nat) : MemoStep .computing (.completed v)
-  | failDomain (e : Err) : MemoStep .computing (.failed e)
-  | cancelEvict : MemoStep .computing .empty
+  | acquire (w : Nat) : MemoStep (.empty w) (.computing w)
+  | joinWaiter (w : Nat) : MemoStep (.computing w) (.computing (w + 1))
+  | complete (w : Nat) (v : Nat) : MemoStep (.computing w) (.completed v)
+  | failDomain (w : Nat) (e : Err) : MemoStep (.computing w) (.failed e)
+  | cancelEvict (w : Nat) : MemoStep (.computing w) (.empty w)
 
-/-- **Theorem (MemoSlot Cancellation Recovery)**:
-If an owner is cancelled (`cancelEvict`), the slot returns to `.empty`, allowing a subsequent
-live caller to re-acquire and complete with `.completed v` (no cancellation poisoning). -/
-theorem memo_cancel_allows_recovery (v : Nat) :
-    ∃ s1 s2, MemoStep .computing s1 ∧ MemoStep s1 s2 ∧ MemoStep s2 (.completed v) :=
-  ⟨.empty, .computing, MemoStep.cancelEvict, MemoStep.acquire, MemoStep.complete v⟩
+/-- **Theorem (MemoSlot Cancellation Recovery & Live-Waiter Preservation)**:
+If an owner is cancelled (`cancelEvict`) while `w` live concurrent waiters are attached,
+the slot returns to `.empty w` (signalling retry via `MemoOwnerCancelledSentinel` without
+cancelling the `w` live waiters), allowing a surviving caller to acquire ownership and
+complete with `.completed v`. -/
+theorem memo_cancel_allows_recovery (w : Nat) (v : Nat) :
+    ∃ s1 s2, MemoStep (.computing w) s1 ∧ MemoStep s1 s2 ∧ MemoStep s2 (.completed v) :=
+  ⟨.empty w, .computing w, MemoStep.cancelEvict w, MemoStep.acquire w, MemoStep.complete w v⟩
 
 /-- **Theorem (MemoSlot Domain Failure Stickiness)**:
 A domain failure `.failed e` is terminal and never re-executes the producer. -/

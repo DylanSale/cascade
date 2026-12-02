@@ -81,6 +81,15 @@ internal class CascadeDagExporter(
         val fanOut: Boolean,
     )
 
+    private fun hasTransitiveCascadeAnnotation(
+        fn: IrSimpleFunction,
+        visited: MutableSet<IrSimpleFunctionSymbol> = mutableSetOf(),
+    ): Boolean {
+        if (!visited.add(fn.symbol)) return false
+        if (fn.hasAnnotation(cascadeFq)) return true
+        return fn.overriddenSymbols.any { hasTransitiveCascadeAnnotation(it.owner, visited) }
+    }
+
     fun export(moduleFragment: IrModuleFragment) {
         val nodes = linkedMapOf<String, DagNode>()
         val symbolToId = linkedMapOf<IrSimpleFunctionSymbol, String>()
@@ -95,7 +104,7 @@ internal class CascadeDagExporter(
 
                 override fun visitSimpleFunction(declaration: IrSimpleFunction) {
                     val leafCall = findLeafExpressionCall(declaration)
-                    val isCascade = declaration.hasAnnotation(cascadeFq) || leafCall != null
+                    val isCascade = hasTransitiveCascadeAnnotation(declaration) || leafCall != null
                     if (isCascade) {
                         cascadeFns[declaration.symbol] = declaration to irFile
                     } else if (containsCascadeEntryPoint(declaration)) {
@@ -202,7 +211,7 @@ internal class CascadeDagExporter(
 
                     if (inEntryDepth > 0 && calleeFq != cascadeLeafFq && calleeFq !in cascadeEntryFqs) {
                         val isRuntimeIntrinsic = calleeFq?.asString()?.startsWith("com.mindphunk.cascade.runtime.") == true
-                        val targetId = symbolToId[calleeSym] ?: if (!isRuntimeIntrinsic && calleeFn.hasAnnotation(cascadeFq)) {
+                        val targetId = symbolToId[calleeSym] ?: if (!isRuntimeIntrinsic && hasTransitiveCascadeAnnotation(calleeFn)) {
                             val extId = computeNodeId(calleeFn, nodes.keys)
                             symbolToId[calleeSym] = extId
                             val extFile = calleeFn.fileOrNull
@@ -267,7 +276,22 @@ internal class CascadeDagExporter(
             collectEdgesFromBody(fromId, body, irFile, onlyInsideEntryBlocks = false)
         }
 
-        writeJson(moduleFragment.name.asString(), nodes.values.toList(), edges.toList())
+        // Emit per-source-file JSON descriptors so incremental compilation updates only recompiled
+        // files without clobbering untouched files' DAG metadata.
+        val moduleName = moduleFragment.name.asString()
+        val filesWithNodes = (rootFns.values.map { it.second } + cascadeFns.values.map { it.second })
+            .distinctBy { it.fileEntry.name }
+        for (irFile in filesWithNodes) {
+            val filePath = irFile.fileEntry.name
+            val fileEdges = edges.filter { it.callFilePath == filePath }
+            val referencedExternalIds = fileEdges.map { it.to }.toSet()
+            val fileNodes = nodes.values.filter { n ->
+                n.filePath == filePath || (n.kind == "EXTERNAL" && n.id in referencedExternalIds)
+            }
+            if (fileNodes.isNotEmpty() || fileEdges.isNotEmpty()) {
+                writeJson(moduleName, filePath, fileNodes, fileEdges)
+            }
+        }
     }
 
     private fun findLeafExpressionCall(declaration: IrSimpleFunction): IrCall? {
@@ -325,11 +349,12 @@ internal class CascadeDagExporter(
         return line.coerceAtLeast(1) to col.coerceAtLeast(1)
     }
 
-    private fun writeJson(moduleName: String, nodes: List<DagNode>, edges: List<DagEdge>) {
+    private fun writeJson(moduleName: String, sourceFilePath: String, nodes: List<DagNode>, edges: List<DagEdge>) {
         val dir = File(outputDir)
         dir.mkdirs()
         val safeModule = moduleName.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_').ifEmpty { "module" }
-        val outFile = File(dir, "$safeModule.cascade-dag.json")
+        val fileHash = Integer.toUnsignedString(sourceFilePath.hashCode(), 16).padStart(8, '0')
+        val outFile = File(dir, "$safeModule-$fileHash.cascade-dag.json")
         val json = buildString {
             appendLine("{")
             appendLine("  \"module\": \"${escapeJson(moduleName)}\",")
@@ -370,11 +395,24 @@ internal class CascadeDagExporter(
         for (ch in value) {
             when (ch) {
                 '\\' -> append("\\\\")
+
                 '"' -> append("\\\"")
+
+                '\b' -> append("\\b")
+
+                '\u000C' -> append("\\f")
+
                 '\n' -> append("\\n")
+
                 '\r' -> append("\\r")
+
                 '\t' -> append("\\t")
-                else -> append(ch)
+
+                else -> if (ch.code < 0x20) {
+                    append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                } else {
+                    append(ch)
+                }
             }
         }
     }

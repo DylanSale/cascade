@@ -14,54 +14,68 @@
  * limitations under the License.
  */
 
-@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+@file:OptIn(
+    kotlin.concurrent.atomics.ExperimentalAtomicApi::class,
+    kotlinx.cinterop.ExperimentalForeignApi::class,
+    kotlin.experimental.ExperimentalNativeApi::class,
+)
 
 package com.mindphunk.cascade.runtime
 
-import platform.posix.sched_yield
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.free
+import kotlinx.cinterop.nativeHeap
+import kotlinx.cinterop.ptr
+import platform.posix.PTHREAD_MUTEX_RECURSIVE
+import platform.posix.pthread_mutex_destroy
+import platform.posix.pthread_mutex_init
+import platform.posix.pthread_mutex_lock
+import platform.posix.pthread_mutex_t
+import platform.posix.pthread_mutex_unlock
+import platform.posix.pthread_mutexattr_destroy
+import platform.posix.pthread_mutexattr_init
+import platform.posix.pthread_mutexattr_settype
+import platform.posix.pthread_mutexattr_t
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
-import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.AtomicReference
-import kotlin.native.concurrent.ThreadLocal
+import kotlin.native.ref.createCleaner
 import kotlin.time.TimeSource
 
 private val nativeMonotonicOrigin = TimeSource.Monotonic.markNow()
 
-@ThreadLocal
-private var nativeThreadIdLocal: Long = 0L
+private class NativeMutexHandle {
+    val mutex: pthread_mutex_t = nativeHeap.alloc()
+    val attr: pthread_mutexattr_t = nativeHeap.alloc()
 
-private val nextNativeThreadId = AtomicLong(1L)
+    init {
+        pthread_mutexattr_init(attr.ptr)
+        @Suppress("REDUNDANT_CALL_OF_CONVERSION_METHOD")
+        val recursiveType: Int = PTHREAD_MUTEX_RECURSIVE.toInt()
+        pthread_mutexattr_settype(attr.ptr, recursiveType)
+        pthread_mutex_init(mutex.ptr, attr.ptr)
+    }
 
-private fun currentNativeThreadId(): Long {
-    val existing = nativeThreadIdLocal
-    if (existing != 0L) return existing
-    val assigned = nextNativeThreadId.fetchAndAdd(1L)
-    nativeThreadIdLocal = assigned
-    return assigned
+    fun dispose() {
+        pthread_mutex_destroy(mutex.ptr)
+        pthread_mutexattr_destroy(attr.ptr)
+        nativeHeap.free(mutex)
+        nativeHeap.free(attr)
+    }
 }
 
 internal actual class CascadeLock actual constructor() {
-    private val ownerThreadId = AtomicLong(0L)
-    private var reentryCount: Int = 0
+    private val handle = NativeMutexHandle()
+
+    @Suppress("unused")
+    private val cleaner = createCleaner(handle) { it.dispose() }
 
     actual fun lock() {
-        val self = currentNativeThreadId()
-        if (ownerThreadId.load() == self) {
-            reentryCount++
-            return
-        }
-        while (!ownerThreadId.compareAndSet(0L, self)) {
-            sched_yield()
-        }
-        reentryCount = 1
+        pthread_mutex_lock(handle.mutex.ptr)
     }
 
     actual fun unlock() {
-        reentryCount--
-        if (reentryCount == 0) {
-            ownerThreadId.store(0L)
-        }
+        pthread_mutex_unlock(handle.mutex.ptr)
     }
 }
 

@@ -17,6 +17,7 @@
 package com.mindphunk.cascade.runtime
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -123,9 +124,11 @@ class CascadeErrorRecoveryTest {
     @Test
     fun `WarmStreamBlueprint producer cancellation wakes parked consumer instead of hanging`() = runBlocking(Dispatchers.Default) {
         val producerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val producerStarted = CompletableDeferred<Unit>()
         val ctx = DefaultGraphContext(producerScope)
         val blueprint = ctx.memoizeStream<Int>(1, "cancel-stream") {
             RandomAccessSource(1) {
+                producerStarted.complete(Unit)
                 delay(5_000)
                 1
             }
@@ -136,7 +139,7 @@ class CascadeErrorRecoveryTest {
         val reader = async(Dispatchers.Default) {
             runCatching { cursor.next() }.exceptionOrNull()
         }
-        delay(30)
+        producerStarted.await()
         producerScope.cancel("producer scope cancelled")
 
         val err = withTimeout(1_500) { reader.await() }
@@ -152,6 +155,7 @@ class CascadeErrorRecoveryTest {
         cascadeWithContext { ctx ->
             val key = MemoizeKey("recover.fn", listOf("x"))
             val attempts = AtomicInteger(0)
+            val ownerEntered = CompletableDeferred<Unit>()
 
             // Owner 1 gets cancelled mid-flight
             val cancelledJob = launch(Dispatchers.Default) {
@@ -159,6 +163,7 @@ class CascadeErrorRecoveryTest {
                 assertTrue(slot.isOwner)
                 try {
                     attempts.incrementAndGet()
+                    ownerEntered.complete(Unit)
                     delay(5_000)
                     ctx.completeMemoSlot(slot, "never")
                 } catch (t: Throwable) {
@@ -166,7 +171,7 @@ class CascadeErrorRecoveryTest {
                     throw t
                 }
             }
-            delay(30)
+            ownerEntered.await()
             cancelledJob.cancel()
             cancelledJob.join()
 

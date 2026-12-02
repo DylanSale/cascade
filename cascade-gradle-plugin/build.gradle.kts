@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import org.gradle.testing.jacoco.tasks.JacocoReport
+
 plugins {
     alias(libs.plugins.kotlin.jvm)
     `java-gradle-plugin`
@@ -45,15 +47,50 @@ gradlePlugin {
     }
 }
 
+val generatedResourcesDir = layout.buildDirectory.dir("generated/resources/cascade")
+
+val generateCascadeVersionProperties =
+    tasks.register("generateCascadeVersionProperties") {
+        val outDir = generatedResourcesDir
+        val pluginVersion = project.version.toString()
+        inputs.property("version", pluginVersion)
+        outputs.dir(outDir)
+        doLast {
+            val target = outDir.get().file("cascade-version.properties").asFile
+            target.parentFile.mkdirs()
+            target.writeText("version=$pluginVersion\n")
+        }
+    }
+
+sourceSets.main {
+    resources.srcDir(generateCascadeVersionProperties)
+}
+
 dependencies {
     compileOnly(libs.kotlin.gradle.plugin.api)
 
+    testImplementation(gradleTestKit())
     testImplementation(libs.kotlin.gradle.plugin.api)
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
+tasks.pluginUnderTestMetadata {
+    pluginClasspath.from(configurations.compileClasspath)
+}
+
 tasks.test {
     useJUnitPlatform()
+}
+
+if (providers.gradleProperty("cascade.coverage").map(String::toBoolean).getOrElse(false)) {
+    apply(plugin = "jacoco")
+    tasks.named<JacocoReport>("jacocoTestReport") {
+        dependsOn(tasks.test)
+        reports {
+            xml.required.set(true)
+            html.required.set(true)
+        }
+    }
 }

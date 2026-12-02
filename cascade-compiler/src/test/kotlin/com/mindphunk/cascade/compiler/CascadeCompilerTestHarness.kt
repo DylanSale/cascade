@@ -37,9 +37,11 @@ data class CompilationResult(
     val exitCode: ExitCode,
     val outputDir: File,
     val messages: List<CompilationMessage>,
-) {
+    private val tempRootDir: File? = null,
+) : AutoCloseable {
     val isSuccess: Boolean get() = exitCode == ExitCode.OK
     val errors: List<CompilationMessage> get() = messages.filter { it.severity.isError }
+    private val openedLoaders = mutableListOf<URLClassLoader>()
 
     fun loadClass(fqName: String, extraClasspath: List<String> = emptyList()): Class<*> {
         val cpUrls = buildList {
@@ -51,11 +53,35 @@ data class CompilationResult(
                 .forEach { add(File(it).toURI().toURL()) }
         }.toTypedArray()
         val loader = URLClassLoader(cpUrls, javaClass.classLoader)
+        synchronized(openedLoaders) {
+            openedLoaders.add(loader)
+        }
         return loader.loadClass(fqName)
+    }
+
+    override fun close() {
+        synchronized(openedLoaders) {
+            openedLoaders.forEach { runCatching { it.close() } }
+            openedLoaders.clear()
+        }
+        tempRootDir?.deleteRecursively()
     }
 }
 
 object CascadeCompilerTestHarness {
+
+    private val createdTempDirs = java.util.concurrent.ConcurrentLinkedQueue<File>()
+
+    init {
+        Runtime.getRuntime().addShutdownHook(
+            Thread {
+                while (true) {
+                    val dir = createdTempDirs.poll() ?: break
+                    runCatching { dir.deleteRecursively() }
+                }
+            },
+        )
+    }
 
     fun compile(
         sourceCode: String,
@@ -70,6 +96,7 @@ object CascadeCompilerTestHarness {
         extraSources: Map<String, String> = emptyMap(),
     ): CompilationResult {
         val tempDir = Files.createTempDirectory("cascade-compiler-test").toFile()
+        createdTempDirs.add(tempDir)
         val srcDir = File(tempDir, "src").apply { mkdirs() }
         val outDir = File(tempDir, "out").apply { mkdirs() }
         val srcFile = File(srcDir, fileName).apply { writeText(sourceCode) }
@@ -127,6 +154,6 @@ object CascadeCompilerTestHarness {
         }
 
         val exitCode = K2JVMCompiler().exec(collector, Services.EMPTY, args)
-        return CompilationResult(exitCode, outDir, collected)
+        return CompilationResult(exitCode, outDir, collected, tempDir)
     }
 }

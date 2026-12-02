@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import org.gradle.testing.jacoco.tasks.JacocoReport
+
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
     `maven-publish`
@@ -78,5 +80,30 @@ kotlin {
             implementation(libs.lincheck)
             runtimeOnly(libs.junit.platform.launcher)
         }
+    }
+}
+
+if (providers.gradleProperty("cascade.coverage").map(String::toBoolean).getOrElse(false)) {
+    apply(plugin = "jacoco")
+    tasks.register<JacocoReport>("jacocoTestReport") {
+        dependsOn("jvmTest")
+        group = "verification"
+        description = "Generates JaCoCo code coverage reports for cascade-runtime JVM tests."
+        reports {
+            xml.required.set(true)
+            html.required.set(true)
+        }
+        sourceDirectories.setFrom(
+            files(
+                "src/commonMain/kotlin",
+                "src/jvmMain/kotlin",
+            ),
+        )
+        classDirectories.setFrom(
+            fileTree(layout.buildDirectory.dir("classes/kotlin/jvm/main")),
+        )
+        executionData.setFrom(
+            fileTree(layout.buildDirectory.dir("jacoco")).include("*.exec"),
+        )
     }
 }

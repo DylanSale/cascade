@@ -91,8 +91,8 @@ class PricingService {
 
 ```kotlin
 suspend fun fetchPage(includeTelemetry: Boolean): List<String> = cascade {
-    val ids = cascadeRandomAccessStream(size = 100_000, key = "ids") { idx -> "item-$idx" }
-    val scores = cascadeRandomAccessStream(size = 100_000, key = "scores") { idx -> idx * 10 }
+    val ids = randomAccessStream(size = 100_000) { idx -> "item-$idx" }
+    val scores = randomAccessStream(size = 100_000) { idx -> idx * 10 }
 
     // Pushes skip(99_990) down in O(1) — fetches only 10 elements from each source
     ids.zip(scores) { id, score -> "$id:$score" }
@@ -119,15 +119,14 @@ class CatalogService(private val repo: CatalogRepo) {
 
 ## 6. In-Graph Error Recovery
 
-Because `FirCascadeSafetyChecker` bans catching broad supertypes of `CancellationException` without rethrowing the caught parameter, recover from node failures by catching `CascadeExecutionException` (or a specific non-cancellation domain exception):
+Because `FirCascadeSafetyChecker` bans catching broad supertypes of `CancellationException` without rethrowing the caught parameter, recover from node failures by catching either a specific non-cancellation domain exception directly (Cascade transparently unwraps `CascadeExecutionException.cause` in `@Cascade` `try/catch` blocks) or `CascadeExecutionException`:
 
 ```kotlin
 @Cascade
 fun loadWithFallback(id: String): Config =
     try {
         loadPrimaryConfig(id)
-    } catch (e: CascadeExecutionException) {
-        if (e.cause !is IllegalArgumentException) throw e
+    } catch (e: IllegalArgumentException) {
         loadFallbackConfig(id)
     }
 ```

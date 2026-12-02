@@ -22,15 +22,22 @@ import org.jetbrains.kotlin.fir.analysis.checkers.MppCheckerKind
 import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
 import org.jetbrains.kotlin.fir.analysis.checkers.directOverriddenFunctionsSafe
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirFunctionCallChecker
+import org.jetbrains.kotlin.fir.declarations.FirAnonymousFunction
 import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
+import org.jetbrains.kotlin.fir.declarations.InlineStatus
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
 import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
+import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
+import org.jetbrains.kotlin.fir.expressions.FirNamedArgumentExpression
 import org.jetbrains.kotlin.fir.expressions.FirReturnExpression
+import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
 import org.jetbrains.kotlin.fir.references.toResolvedCallableSymbol
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.symbols.impl.FirAnonymousFunctionSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirClassLikeSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirFunctionSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.types.customAnnotations
@@ -70,9 +77,64 @@ internal fun FirFunctionSymbol<*>.hasTransitiveCascadeAnnotation(
 ): Boolean {
     if (!visited.add(this)) return false
     if (hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session)) return true
-    if (this is org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol) {
+    if (this is FirNamedFunctionSymbol) {
         val overridden = with(context) { directOverriddenFunctionsSafe() }
         if (overridden.any { it.hasTransitiveCascadeAnnotation(context, visited) }) return true
+    }
+    return false
+}
+
+@OptIn(SymbolInternals::class)
+internal fun isLambdaPassedToCascadeLeaf(
+    anonFn: FirAnonymousFunction,
+    context: CheckerContext,
+    currentCall: FirFunctionCall? = null,
+): Boolean {
+    for (call in context.callsOrAssignments) {
+        val fnCall = call as? FirFunctionCall ?: continue
+        if (fnCall === currentCall) continue
+        val callee = fnCall.calleeReference.toResolvedCallableSymbol() ?: continue
+        val calleeFq = callee.callableId?.asSingleFqName()
+        if (calleeFq != CASCADE_LEAF_FQ_NAME) continue
+        val mapping = fnCall.resolvedArgumentMapping ?: continue
+        for ((argExpr, param) in mapping) {
+            val unwrapped = (argExpr as? FirNamedArgumentExpression)?.expression ?: argExpr
+            val argAnon = (unwrapped as? FirAnonymousFunctionExpression)?.anonymousFunction
+            if (argAnon === anonFn && param.name.asString() == "block") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+@OptIn(SymbolInternals::class)
+private fun isLambdaPassedToCascadeOrLeafParam(
+    anonFn: FirAnonymousFunction,
+    context: CheckerContext,
+    currentCall: FirFunctionCall?,
+): Boolean {
+    if (isLambdaPassedToCascadeLeaf(anonFn, context, currentCall)) return true
+    for (call in context.callsOrAssignments) {
+        val fnCall = call as? FirFunctionCall ?: continue
+        if (fnCall === currentCall) continue
+        val callee = fnCall.calleeReference.toResolvedCallableSymbol() ?: continue
+        val calleeFq = callee.callableId?.asSingleFqName()
+        val mapping = fnCall.resolvedArgumentMapping
+        if (mapping != null) {
+            for ((argExpr, param) in mapping) {
+                val unwrapped = (argExpr as? FirNamedArgumentExpression)?.expression ?: argExpr
+                val argAnon = (unwrapped as? FirAnonymousFunctionExpression)?.anonymousFunction
+                if (argAnon === anonFn) {
+                    if (calleeFq in CASCADE_ENTRY_FQ_NAMES && param.name.asString() == "block") return true
+                    val hasCascadeParamAnnotation = param.returnTypeRef.coneType.customAnnotations.any {
+                        it.annotationTypeRef.coneType.classId == CASCADE_ANNOTATION_CLASS_ID
+                    }
+                    if (hasCascadeParamAnnotation) return true
+                    return false
+                }
+            }
+        }
     }
     return false
 }
@@ -81,54 +143,45 @@ internal fun FirFunctionSymbol<*>.hasTransitiveCascadeAnnotation(
  * Returns true if the current FIR checker position is inside:
  * - a `@Cascade` function (or transitive override / implicit `= cascadeLeaf { ... }` function),
  * - an anonymous lambda whose parameter/function type is annotated with `@Cascade`
- *   (including `cascade { ... }`, `cascadeProfiled { ... }`, and `cascadeMap { ... }`).
- *
- * Non-lambda arguments of `cascade(...)` (such as `stallThresholdMs = ...`) are NOT inside
- * Cascade context.
+ *   (including `cascade { ... }`, `cascadeProfiled { ... }`, `cascadeMap { ... }`), or
+ * - a `cascadeLeaf { ... }` lambda,
+ * walking innermost-outward and only stepping through `InlineStatus.Inline` lambdas (never crossing
+ * local classes, non-`@Cascade` named functions, or non-inline / non-`@Cascade` lambdas).
  */
 @OptIn(SymbolInternals::class)
 internal fun isInsideCascadeContext(context: CheckerContext, currentCall: FirFunctionCall? = null): Boolean {
-    val inAnnotatedDecl = context.containingDeclarations.any { decl ->
-        when (decl) {
+    val decls = context.containingDeclarations
+    for (i in decls.lastIndex downTo 0) {
+        when (val decl = decls[i]) {
             is FirAnonymousFunctionSymbol -> {
-                decl.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session) ||
-                    decl.fir.typeRef.coneType.customAnnotations.any {
-                        it.annotationTypeRef.coneType.classId == CASCADE_ANNOTATION_CLASS_ID
-                    }
+                val anonFn = decl.fir
+                val isDirectCascadeLambda =
+                    decl.hasAnnotation(CASCADE_ANNOTATION_CLASS_ID, context.session) ||
+                        anonFn.typeRef.coneType.customAnnotations.any {
+                            it.annotationTypeRef.coneType.classId == CASCADE_ANNOTATION_CLASS_ID
+                        } ||
+                        isLambdaPassedToCascadeOrLeafParam(anonFn, context, currentCall)
+                if (isDirectCascadeLambda) return true
+                if (anonFn.inlineStatus == InlineStatus.Inline) {
+                    continue
+                }
+                return false
             }
 
-            is FirFunctionSymbol<*> -> decl.hasTransitiveCascadeAnnotation(context) || decl.isImplicitCascadeLeaf()
-
-            else -> false
-        }
-    }
-    if (inAnnotatedDecl) return true
-
-    // Fallback: check whether an enclosing anonymous lambda is passed as a @Cascade-typed parameter
-    // (never treat non-lambda arguments like `stallThresholdMs = ...` as Cascade context).
-    val enclosingLambdas = context.containingDeclarations
-        .filterIsInstance<FirAnonymousFunctionSymbol>()
-        .map { it.fir }
-        .toSet()
-    if (enclosingLambdas.isEmpty()) return false
-
-    return context.callsOrAssignments.any { call ->
-        val fnCall = call as? FirFunctionCall ?: return@any false
-        if (fnCall === currentCall) return@any false
-        val callee = fnCall.calleeReference.toResolvedCallableSymbol() ?: return@any false
-        val isEntry = callee.callableId?.asSingleFqName() in CASCADE_ENTRY_FQ_NAMES
-        val hasCascadeLambdaParam = isEntry || (callee as? FirFunctionSymbol<*>)?.valueParameterSymbols?.any { param ->
-            param.resolvedReturnTypeRef.coneType.customAnnotations.any {
-                it.annotationTypeRef.coneType.classId == CASCADE_ANNOTATION_CLASS_ID
+            is FirNamedFunctionSymbol -> {
+                return decl.hasTransitiveCascadeAnnotation(context) || decl.isImplicitCascadeLeaf()
             }
-        } == true
-        if (!hasCascadeLambdaParam) return@any false
-        fnCall.argumentList.arguments.any { arg ->
-            val unwrapped = (arg as? org.jetbrains.kotlin.fir.expressions.FirNamedArgumentExpression)?.expression ?: arg
-            val anon = (unwrapped as? org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression)?.anonymousFunction
-            anon != null && anon in enclosingLambdas
+
+            is FirClassLikeSymbol<*> -> {
+                return false
+            }
+
+            else -> {
+                // Local property / initializer inside enclosing scope: continue walking outward.
+            }
         }
     }
+    return false
 }
 
 /**

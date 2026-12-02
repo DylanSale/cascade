@@ -92,8 +92,11 @@ class PetShopSseServer(
         exchange.responseBody.use { out ->
             val report = runBlocking(Dispatchers.Default) {
                 service.streamCatalogSse(request) { sseEvent ->
-                    out.write(sseEvent.toWireFormat().toByteArray(StandardCharsets.UTF_8))
-                    out.flush()
+                    val bytes = sseEvent.toWireFormat().toByteArray(StandardCharsets.UTF_8)
+                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        out.write(bytes)
+                        out.flush()
+                    }
                 }
             }
             lastProfile.set(report)

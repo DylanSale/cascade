@@ -210,4 +210,112 @@ class CascadeMultiplatformTest {
         assertEquals(BatchFlushReason.QUIESCENT, round.flushReason)
         assertEquals(2, round.keyCount)
     }
+
+    @Test
+    fun lazyProductAndProjectLazyFieldPruneUnusedSiblingsAcrossPlatforms() = runTest {
+        var unusedEvaluated = false
+        val result = cascadeWithContext { ctx ->
+            val used = ctx.lazyValue(key = 1, location = "used") { "ok" }
+            val unused = ctx.lazyValue(key = 2, location = "unused") {
+                unusedEvaluated = true
+                "boom"
+            }
+            val pairProduct = lazyProduct(
+                context = ctx,
+                key = 3,
+                location = "pair",
+                fields = arrayOf(used, unused),
+                materialize = { arr -> (arr[0].await() as String) to (arr[1].await() as String) },
+            )
+            val projected = projectLazyField<Pair<String, String>, String>(
+                source = pairProduct,
+                fieldIndex = 0,
+                context = ctx,
+                key = 4,
+                location = "pair.first",
+                fallbackExtract = { it.first },
+            )
+            projected.await()
+        }
+        assertEquals("ok", result)
+        assertTrue(!unusedEvaluated, "Unused LazyProduct sibling field must never be evaluated")
+    }
+
+    @Test
+    fun tapWithEvaluatesDependencyOnlyWhenTelemetryCollectedAcrossPlatforms() = runTest {
+        var depEvaluated = 0
+        val onlyResults = cascadeWithContext { ctx ->
+            val dep = ctx.lazyValue(key = 1, location = "tapDep") {
+                depEvaluated++
+                "tag"
+            }
+            val src = warmStream { emit ->
+                emit(10)
+                emit(20)
+            }
+            val (results, _) = src.tapWith(dep) { item, idx, _, tag -> "$tag:$idx:$item" }
+            results.collectToList()
+        }
+        assertEquals(listOf(10, 20), onlyResults)
+        assertEquals(0, depEvaluated, "tapWith must not evaluate dependency when telemetry stream is uncollected")
+
+        val (items, telemetry) = cascadeWithContext { ctx ->
+            val dep = ctx.lazyValue(key = 2, location = "tapDep2") {
+                depEvaluated++
+                "tag"
+            }
+            val src = warmStream { emit ->
+                emit(10)
+                emit(20)
+            }
+            val (results, metrics) = src.tapWith(dep) { item, idx, _, tag -> "$tag:$idx:$item" }
+            val r = ctx.lazyValue(key = 3) { results.collectToList() }
+            val m = ctx.lazyValue(key = 4) { metrics.collectToList() }
+            r.prefetch(ctx)
+            m.prefetch(ctx)
+            r.await() to m.await()
+        }
+        assertEquals(listOf(10, 20), items)
+        assertEquals(listOf("tag:0:10", "tag:1:20"), telemetry)
+        assertEquals(1, depEvaluated)
+    }
+
+    @Test
+    fun gatedEvictingLogClampsLateTicketsAndUnblocksAppendOnFailureAcrossPlatforms() = runTest {
+        val log = GatedEvictingLog<Int>()
+        val t1 = log.registerTicket(0)
+        // Single consumer enforces maxWindowSize = 1 backpressure: read & advance between appends.
+        log.append(10)
+        assertEquals(10, log.readAt(t1, 0).value)
+        log.advanceTicket(t1, 1)
+        log.append(20)
+        assertEquals(20, log.readAt(t1, 1).value)
+        log.advanceTicket(t1, 2)
+        // Late ticket registration clamps to current baseOffset (>= 2) instead of throwing underflow
+        val (t2, startOffset) = log.registerTicketFromBase(0)
+        assertEquals(2, startOffset)
+        log.append(30)
+        assertEquals(30, log.readAt(t2, 2).value)
+        log.markFailed(IllegalStateException("log-failed"))
+        // Subsequent append after failure must terminate immediately with the failure instead of livelocking
+        val appendErr = assertFailsWith<IllegalStateException> { log.append(40) }
+        assertEquals("log-failed", appendErr.message)
+        log.releaseTicket(t1)
+        log.releaseTicket(t2)
+        assertEquals(0, log.currentWindowSize)
+    }
+
+    @Test
+    fun memoSlotCancelAllowsRetryAcrossPlatforms() = runTest {
+        val res = cascadeWithContext { ctx ->
+            val key = MemoizeKey("retryFn", listOf("k"))
+            val slot1 = ctx.acquireMemoSlot(key)
+            assertTrue(slot1.isOwner)
+            ctx.failMemoSlot(slot1, kotlinx.coroutines.CancellationException("cancelled"))
+            val slot2 = ctx.acquireMemoSlot(key)
+            assertTrue(slot2.isOwner, "Evicted cancelled slot must allow a subsequent caller to acquire ownership")
+            ctx.completeMemoSlot(slot2, "recovered")
+        }
+        assertEquals("recovered", res)
+    }
 }

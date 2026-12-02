@@ -202,7 +202,11 @@ public object CascadeDagDiagramGenerator {
         val layout = computeLayeredLayout(graph)
         val svgWidth = layout.width.coerceAtLeast(640)
         val svgHeight = layout.height.coerceAtLeast(240)
-        val customTemplateJs = if (sourceLinkTemplate != null) "\"${escapeJson(sourceLinkTemplate)}\"" else "null"
+        val customTemplateJs = if (sourceLinkTemplate != null) {
+            "\"${escapeJsStringInScript(sourceLinkTemplate)}\""
+        } else {
+            "null"
+        }
 
         val svgNodes = buildString {
             for (edge in graph.edges) {
@@ -575,156 +579,225 @@ public object CascadeDagDiagramGenerator {
         .replace("\"", "'")
         .replace("\n", " ")
 
+    private fun escapeJsStringInScript(value: String): String = escapeJson(value)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+
     private fun escapeJson(value: String): String = buildString(value.length + 8) {
         for (ch in value) {
             when (ch) {
                 '\\' -> append("\\\\")
+
                 '"' -> append("\\\"")
+
+                '\b' -> append("\\b")
+
+                '\u000C' -> append("\\f")
+
                 '\n' -> append("\\n")
+
                 '\r' -> append("\\r")
+
                 '\t' -> append("\\t")
-                else -> append(ch)
-            }
-        }
-    }
 
-    // Zero-dependency string-aware parser for compiler-emitted JSON objects.
-    private val stringFieldRegex = Regex("\"([A-Za-z0-9_]+)\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
-    private val numberFieldRegex = Regex("\"([A-Za-z0-9_]+)\"\\s*:\\s*(-?\\d+)")
-    private val boolFieldRegex = Regex("\"([A-Za-z0-9_]+)\"\\s*:\\s*(true|false)")
-
-    private fun extractJsonObjects(section: String): List<String> {
-        val objects = mutableListOf<String>()
-        var depth = 0
-        var objStart = -1
-        var inString = false
-        var escaped = false
-        for (i in section.indices) {
-            val ch = section[i]
-            if (escaped) {
-                escaped = false
-                continue
-            }
-            if (ch == '\\' && inString) {
-                escaped = true
-                continue
-            }
-            if (ch == '"') {
-                inString = !inString
-                continue
-            }
-            if (!inString) {
-                if (ch == '{') {
-                    if (depth == 0) objStart = i
-                    depth++
-                } else if (ch == '}') {
-                    depth--
-                    if (depth == 0 && objStart >= 0) {
-                        objects.add(section.substring(objStart, i + 1))
-                        objStart = -1
-                    }
+                else -> if (ch.code < 0x20) {
+                    append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                } else {
+                    append(ch)
                 }
             }
         }
-        return objects
     }
 
     private fun parseNodes(json: String): List<DagNodeModel> {
-        val section = extractArraySection(json, "nodes") ?: return emptyList()
-        return extractJsonObjects(section).mapNotNull { obj ->
-            val strings = extractStrings(obj)
-            val nums = extractNumbers(obj)
-            val id = strings["id"] ?: return@mapNotNull null
+        val root = MiniJsonParser(json).parseObjectOrNull() ?: return emptyList()
+        val rawNodes = root["nodes"] as? List<*> ?: return emptyList()
+        return rawNodes.mapNotNull { entry ->
+            val obj = entry as? Map<*, *> ?: return@mapNotNull null
+            val id = obj["id"] as? String ?: return@mapNotNull null
+            val name = obj["name"] as? String ?: id
             DagNodeModel(
                 id = id,
-                name = strings["name"] ?: id,
-                fqName = strings["fqName"] ?: id,
-                kind = strings["kind"] ?: "NODE",
-                filePath = strings["filePath"] ?: "",
-                line = nums["line"] ?: 1,
-                column = nums["column"] ?: 1,
-                location = strings["location"] ?: strings["name"] ?: id,
+                name = name,
+                fqName = obj["fqName"] as? String ?: id,
+                kind = obj["kind"] as? String ?: "NODE",
+                filePath = obj["filePath"] as? String ?: "",
+                line = (obj["line"] as? Number)?.toInt() ?: 1,
+                column = (obj["column"] as? Number)?.toInt() ?: 1,
+                location = obj["location"] as? String ?: name,
             )
         }
     }
 
     private fun parseEdges(json: String): List<DagEdgeModel> {
-        val section = extractArraySection(json, "edges") ?: return emptyList()
-        return extractJsonObjects(section).mapNotNull { obj ->
-            val strings = extractStrings(obj)
-            val nums = extractNumbers(obj)
-            val bools = extractBooleans(obj)
-            val from = strings["from"] ?: return@mapNotNull null
-            val to = strings["to"] ?: return@mapNotNull null
+        val root = MiniJsonParser(json).parseObjectOrNull() ?: return emptyList()
+        val rawEdges = root["edges"] as? List<*> ?: return emptyList()
+        return rawEdges.mapNotNull { entry ->
+            val obj = entry as? Map<*, *> ?: return@mapNotNull null
+            val from = obj["from"] as? String ?: return@mapNotNull null
+            val to = obj["to"] as? String ?: return@mapNotNull null
             DagEdgeModel(
                 from = from,
                 to = to,
-                callFilePath = strings["callFilePath"] ?: "",
-                callLine = nums["callLine"] ?: 1,
-                conditional = bools["conditional"] ?: false,
-                fanOut = bools["fanOut"] ?: false,
+                callFilePath = obj["callFilePath"] as? String ?: "",
+                callLine = (obj["callLine"] as? Number)?.toInt() ?: 1,
+                conditional = obj["conditional"] as? Boolean ?: false,
+                fanOut = obj["fanOut"] as? Boolean ?: false,
             )
         }
     }
 
-    private fun extractArraySection(json: String, key: String): String? {
-        val keyIdx = json.indexOf("\"$key\"")
-        if (keyIdx < 0) return null
-        val start = json.indexOf('[', keyIdx)
-        if (start < 0) return null
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in start until json.length) {
-            val ch = json[i]
-            if (escaped) {
-                escaped = false
-                continue
-            }
-            if (ch == '\\' && inString) {
-                escaped = true
-                continue
-            }
-            if (ch == '"') {
-                inString = !inString
-                continue
-            }
-            if (!inString) {
-                if (ch == '[') {
-                    depth++
-                } else if (ch == ']') {
-                    depth--
-                    if (depth == 0) return json.substring(start + 1, i)
-                }
+    /**
+     * Zero-dependency RFC 8259 recursive-descent JSON parser for compiler-emitted DAG metadata.
+     */
+    private class MiniJsonParser(private val input: String) {
+        private var pos = 0
+
+        fun parseObjectOrNull(): Map<String, Any?>? = runCatching {
+            skipWhitespace()
+            if (pos >= input.length || input[pos] != '{') return null
+            parseObject()
+        }.getOrNull()
+
+        private fun parseValue(): Any? {
+            skipWhitespace()
+            if (pos >= input.length) error("Unexpected EOF at $pos")
+            return when (input[pos]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                't' -> parseLiteral("true", true)
+                'f' -> parseLiteral("false", false)
+                'n' -> parseLiteral("null", null)
+                else -> parseNumber()
             }
         }
-        return null
-    }
 
-    private fun extractStrings(obj: String): Map<String, String> = stringFieldRegex.findAll(obj).associate { it.groupValues[1] to unescapeJson(it.groupValues[2]) }
-
-    private fun extractNumbers(obj: String): Map<String, Int> = numberFieldRegex.findAll(obj).associate { it.groupValues[1] to (it.groupValues[2].toIntOrNull() ?: 1) }
-
-    private fun extractBooleans(obj: String): Map<String, Boolean> = boolFieldRegex.findAll(obj).associate { it.groupValues[1] to (it.groupValues[2] == "true") }
-
-    private fun unescapeJson(value: String): String = buildString(value.length) {
-        var i = 0
-        while (i < value.length) {
-            val ch = value[i]
-            if (ch == '\\' && i + 1 < value.length) {
-                when (value[i + 1]) {
-                    '\\' -> append('\\')
-                    '"' -> append('"')
-                    'n' -> append('\n')
-                    'r' -> append('\r')
-                    't' -> append('\t')
-                    else -> append(value[i + 1])
-                }
-                i += 2
-            } else {
-                append(ch)
-                i++
+        private fun parseObject(): Map<String, Any?> {
+            expect('{')
+            val map = LinkedHashMap<String, Any?>()
+            skipWhitespace()
+            if (pos < input.length && input[pos] == '}') {
+                pos++
+                return map
             }
+            while (true) {
+                skipWhitespace()
+                val key = parseString()
+                skipWhitespace()
+                expect(':')
+                val value = parseValue()
+                map[key] = value
+                skipWhitespace()
+                if (pos < input.length && input[pos] == ',') {
+                    pos++
+                    continue
+                }
+                expect('}')
+                return map
+            }
+        }
+
+        private fun parseArray(): List<Any?> {
+            expect('[')
+            val list = ArrayList<Any?>()
+            skipWhitespace()
+            if (pos < input.length && input[pos] == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                list.add(parseValue())
+                skipWhitespace()
+                if (pos < input.length && input[pos] == ',') {
+                    pos++
+                    continue
+                }
+                expect(']')
+                return list
+            }
+        }
+
+        private fun parseString(): String {
+            expect('"')
+            val sb = StringBuilder()
+            while (pos < input.length) {
+                val ch = input[pos++]
+                when (ch) {
+                    '"' -> return sb.toString()
+
+                    '\\' -> {
+                        if (pos >= input.length) error("Unterminated escape")
+                        when (val esc = input[pos++]) {
+                            '"' -> sb.append('"')
+
+                            '\\' -> sb.append('\\')
+
+                            '/' -> sb.append('/')
+
+                            'b' -> sb.append('\b')
+
+                            'f' -> sb.append('\u000C')
+
+                            'n' -> sb.append('\n')
+
+                            'r' -> sb.append('\r')
+
+                            't' -> sb.append('\t')
+
+                            'u' -> {
+                                if (pos + 4 > input.length) error("Invalid unicode escape")
+                                val code = input.substring(pos, pos + 4).toInt(16)
+                                pos += 4
+                                sb.append(code.toChar())
+                            }
+
+                            else -> sb.append(esc)
+                        }
+                    }
+
+                    else -> sb.append(ch)
+                }
+            }
+            error("Unterminated JSON string")
+        }
+
+        private fun parseLiteral(literal: String, value: Any?): Any? {
+            if (!input.startsWith(literal, pos)) error("Expected $literal at $pos")
+            pos += literal.length
+            return value
+        }
+
+        private fun parseNumber(): Number {
+            val start = pos
+            if (pos < input.length && input[pos] == '-') pos++
+            while (pos < input.length && input[pos].isDigit()) pos++
+            var isFloat = false
+            if (pos < input.length && input[pos] == '.') {
+                isFloat = true
+                pos++
+                while (pos < input.length && input[pos].isDigit()) pos++
+            }
+            if (pos < input.length && (input[pos] == 'e' || input[pos] == 'E')) {
+                isFloat = true
+                pos++
+                if (pos < input.length && (input[pos] == '+' || input[pos] == '-')) pos++
+                while (pos < input.length && input[pos].isDigit()) pos++
+            }
+            val raw = input.substring(start, pos)
+            return if (isFloat) raw.toDouble() else raw.toLong()
+        }
+
+        private fun expect(ch: Char) {
+            if (pos >= input.length || input[pos] != ch) {
+                error("Expected '$ch' at $pos")
+            }
+            pos++
+        }
+
+        private fun skipWhitespace() {
+            while (pos < input.length && input[pos].isWhitespace()) pos++
         }
     }
 }

@@ -266,6 +266,13 @@ public class CascadeExecutionException(
 ) : RuntimeException("Cascade node execution failed:\n  at ${cascadeTrace.format()}", cause)
 
 /**
+ * Private zero-allocation sentinel completed on a [MemoSlot]'s deferred when its owner is
+ * cancelled, allowing concurrent surviving waiters to retry acquisition instead of being
+ * poisoned by the owner's [CancellationException].
+ */
+internal object MemoOwnerCancelledSentinel
+
+/**
  * Atomic per-request memoization slot preventing thundering-herd duplicate execution,
  * caching `null` return values, and propagating exceptions to concurrent waiters.
  */
@@ -275,7 +282,23 @@ public class MemoSlot(
     internal val key: MemoizeKey,
     internal val deferred: CompletableDeferred<Any?>,
 ) {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     public suspend fun awaitValue(): Any? {
+        if (deferred.isCompleted) {
+            val v = deferred.getCompleted()
+            if (v === MemoOwnerCancelledSentinel) {
+                throw CancellationException("MemoSlot owner cancelled")
+            }
+            return v
+        }
+        val v = awaitValueOrRetry()
+        if (v === MemoOwnerCancelledSentinel) {
+            throw CancellationException("MemoSlot owner cancelled")
+        }
+        return v
+    }
+
+    internal suspend fun awaitValueOrRetry(): Any? {
         if (deferred.isCompleted) return deferred.await()
         val ctx = coroutineContext
         val defaultCtx = ctx[CascadeContextElement]?.graphContext as? DefaultGraphContext
@@ -299,6 +322,10 @@ public class MemoSlot(
 
     internal fun fail(error: Throwable) {
         deferred.completeExceptionally(error)
+    }
+
+    internal fun notifyOwnerCancelled() {
+        deferred.complete(MemoOwnerCancelledSentinel)
     }
 
     internal fun cancel(error: CancellationException) {
@@ -335,18 +362,26 @@ public class BatchGroupScheduler<K, V>(
     private val pendingWaiters = ArrayList<RoundWaitToken>()
     private val pendingCallerSpanIds = ArrayList<Int>()
     private var timerJob: Job? = null
+    private var scheduledWindowMs: Long = Long.MAX_VALUE
 
     public suspend fun request(key: K): V {
         val defaultCtx = context as? DefaultGraphContext
         val coordinator = defaultCtx?.roundCoordinator
         val roundDispatcher = defaultCtx?.roundDispatcher
         val isOnRoundDispatcher = roundDispatcher != null && coroutineContext[ContinuationInterceptor] === roundDispatcher
+        val isOffRoundDispatcherInGraph = roundDispatcher != null && !isOnRoundDispatcher &&
+            coroutineContext[CascadeContextElement]?.graphContext === context
         val isTracked = coordinator != null && roundDispatcher == null && isCurrentCoroutineTracked(coroutineContext)
         val token = if (isTracked) RoundWaitToken(coordinator, isTracked = true) else null
         val callerSpanId = if (defaultCtx?.profiler != null) {
             coroutineContext[CascadeTraceElement.Key]?.currentSpanId
         } else {
             null
+        }
+        val effectiveWindowMs = if (isOffRoundDispatcherInGraph) {
+            minOf(windowMs, OFF_DISPATCHER_COALESCE_WINDOW_MS)
+        } else {
+            windowMs
         }
         val deferred: CompletableDeferred<V>
         mutex.withLock {
@@ -360,7 +395,7 @@ public class BatchGroupScheduler<K, V>(
             } else if (isOnRoundDispatcher) {
                 coordinator?.registerPendingBatch(this)
             }
-            ensureTimerScheduledLocked()
+            ensureTimerScheduledLocked(effectiveWindowMs)
         }
         if (token != null) {
             coordinator?.checkQuiescence()
@@ -378,12 +413,19 @@ public class BatchGroupScheduler<K, V>(
         val coordinator = defaultCtx?.roundCoordinator
         val roundDispatcher = defaultCtx?.roundDispatcher
         val isOnRoundDispatcher = roundDispatcher != null && coroutineContext[ContinuationInterceptor] === roundDispatcher
+        val isOffRoundDispatcherInGraph = roundDispatcher != null && !isOnRoundDispatcher &&
+            coroutineContext[CascadeContextElement]?.graphContext === context
         val isTracked = coordinator != null && roundDispatcher == null && isCurrentCoroutineTracked(coroutineContext)
         val token = if (isTracked) RoundWaitToken(coordinator, isTracked = true) else null
         val callerSpanId = if (defaultCtx?.profiler != null) {
             coroutineContext[CascadeTraceElement.Key]?.currentSpanId
         } else {
             null
+        }
+        val effectiveWindowMs = if (isOffRoundDispatcherInGraph) {
+            minOf(windowMs, OFF_DISPATCHER_COALESCE_WINDOW_MS)
+        } else {
+            windowMs
         }
         val deferreds = LinkedHashMap<K, CompletableDeferred<V>>(keys.size)
         mutex.withLock {
@@ -399,7 +441,7 @@ public class BatchGroupScheduler<K, V>(
             } else if (isOnRoundDispatcher) {
                 coordinator?.registerPendingBatch(this)
             }
-            ensureTimerScheduledLocked()
+            ensureTimerScheduledLocked(effectiveWindowMs)
         }
         if (token != null) {
             coordinator?.checkQuiescence()
@@ -415,21 +457,28 @@ public class BatchGroupScheduler<K, V>(
         }
     }
 
-    private fun ensureTimerScheduledLocked() {
-        if (timerJob == null && pendingKeys.isNotEmpty()) {
-            timerJob = context.coroutineScope.launch {
-                if (windowMs > 0L) {
-                    delay(windowMs)
-                }
-                context.coroutineScope.launch {
-                    flushBatch(BatchFlushReason.TIMER_FALLBACK)
-                }
+    private fun flushCoroutineContext(): CoroutineContext {
+        val defaultCtx = context as? DefaultGraphContext
+        return CascadeContextElement(context) + (defaultCtx?.roundDispatcher ?: EmptyCoroutineContext)
+    }
+
+    private fun ensureTimerScheduledLocked(effectiveWindowMs: Long) {
+        if (pendingKeys.isEmpty()) return
+        if (timerJob != null && effectiveWindowMs >= scheduledWindowMs) return
+        timerJob?.cancel()
+        scheduledWindowMs = effectiveWindowMs
+        timerJob = context.coroutineScope.launch {
+            if (effectiveWindowMs > 0L) {
+                delay(effectiveWindowMs)
+            }
+            context.coroutineScope.launch(flushCoroutineContext()) {
+                flushBatch(BatchFlushReason.TIMER_FALLBACK)
             }
         }
     }
 
     internal fun triggerImmediateFlush() {
-        context.coroutineScope.launch {
+        context.coroutineScope.launch(flushCoroutineContext()) {
             flushBatch(BatchFlushReason.QUIESCENT)
         }
     }
@@ -448,6 +497,7 @@ public class BatchGroupScheduler<K, V>(
             pendingCallerSpanIds.clear()
             timerJob?.cancel()
             timerJob = null
+            scheduledWindowMs = Long.MAX_VALUE
         }
 
         val defaultCtx = context as? DefaultGraphContext
@@ -504,6 +554,10 @@ public class BatchGroupScheduler<K, V>(
             }
         }
     }
+
+    private companion object {
+        const val OFF_DISPATCHER_COALESCE_WINDOW_MS: Long = 10L
+    }
 }
 
 /**
@@ -552,6 +606,13 @@ public interface GraphContext {
     @InternalCascadeApi
     public fun sealBlueprints()
 
+    /**
+     * Generates a fresh per-invocation node key derived from [baseKey] for loops and dynamic
+     * collection lambdas so repeated iterations at the same call site never collide.
+     */
+    @InternalCascadeApi
+    public fun nextDynamicKey(baseKey: Int): Int
+
     @InternalCascadeApi
     public suspend fun <T> withTraceFrame(location: String, block: suspend () -> T): T
 }
@@ -575,6 +636,9 @@ internal class DefaultGraphContext(
     private val streamBlueprints = CascadeConcurrentMap<Int, WarmStreamBlueprint<*>>()
     private val memoSlotCache = CascadeConcurrentMap<MemoizeKey, CompletableDeferred<Any?>>()
     private val batchSchedulers = CascadeConcurrentMap<String, BatchGroupScheduler<*, *>>()
+    private val dynamicKeySeq = CascadeAtomicInt(0)
+
+    override fun nextDynamicKey(baseKey: Int): Int = baseKey xor (dynamicKeySeq.incrementAndGet() * 0x9E3779B9.toInt())
 
     @Suppress("UNCHECKED_CAST")
     override fun <T> node(
@@ -626,7 +690,7 @@ internal class DefaultGraphContext(
     override fun failMemoSlot(slot: MemoSlot, error: Throwable) {
         if (error is CancellationException) {
             memoSlotCache.remove(slot.key, slot.deferred)
-            slot.cancel(error)
+            slot.notifyOwnerCancelled()
         } else {
             slot.fail(error)
         }
@@ -669,27 +733,27 @@ internal class DefaultGraphContext(
         val outerTracked = coroutineContext[CascadeTrackedTaskElement.Key]
         val outerJob = coroutineContext[Job]
         val propagateTracked = outerTracked != null && outerJob != null && outerTracked.trackedJob === outerJob
+        val childTracked = if (propagateTracked) CascadeTrackedTaskElement() else null
+        val traceCtx: CoroutineContext = if (childTracked != null) {
+            CascadeTraceElement(updated, currentSpanId = spanId) + childTracked
+        } else {
+            CascadeTraceElement(updated, currentSpanId = spanId)
+        }
 
         return try {
-            withContext(CascadeTraceElement(updated, currentSpanId = spanId)) {
-                if (propagateTracked) {
-                    outerTracked.trackedJob = coroutineContext[Job]
+            withContext(traceCtx) {
+                if (childTracked != null) {
+                    childTracked.trackedJob = coroutineContext[Job]
                 }
-                try {
-                    block()
-                } finally {
-                    if (propagateTracked) {
-                        outerTracked.trackedJob = outerJob
-                    }
-                }
+                block()
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: CascadeExecutionException) {
             val chained = CascadeStackTrace(listOf(location) + e.cascadeTrace.frames)
             throw CascadeExecutionException(chained, e.cause ?: e)
-        } catch (t: Throwable) {
-            throw CascadeExecutionException(updated, t)
+        } catch (e: Exception) {
+            throw CascadeExecutionException(updated, e)
         } finally {
             watchdog?.cancel()
         }

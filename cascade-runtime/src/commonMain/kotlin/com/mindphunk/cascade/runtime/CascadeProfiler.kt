@@ -419,15 +419,15 @@ public data class CascadeProfileReport(
     }
 }
 
+private val COMPONENT_ACCESSOR_REGEX = Regex("\\.component\\d+$")
+
 internal fun isInternalCompilerNode(location: String): Boolean = location.startsWith("memo:") ||
     location.contains("#field") ||
     location.contains("#branch") ||
     location.contains(".<get-") ||
     location.startsWith("<get-") ||
     location.contains(".<destruct>") ||
-    location.endsWith(".component1") ||
-    location.endsWith(".component2") ||
-    location.endsWith(".component3") ||
+    COMPONENT_ACCESSOR_REGEX.containsMatchIn(location) ||
     location.startsWith("<anonymous>#return")
 
 internal fun escapeJsonString(value: String): String {
@@ -480,13 +480,29 @@ internal class CascadeProfileCollector {
 
         val dependencies = CascadeConcurrentSet<Int>()
         val batchRounds = CascadeAtomicInt(0)
+        private val awaitLock = CascadeLock()
+        private val awaitIntervals = ArrayList<Pair<Long, Long>>()
+
+        fun addAwaitInterval(startNanos: Long, endNanos: Long) {
+            if (endNanos <= startNanos) return
+            withLock(awaitLock) {
+                awaitIntervals.add(startNanos to endNanos)
+            }
+        }
+
+        fun awaitIntervalsSnapshot(): List<Pair<Long, Long>> = withLock(awaitLock) {
+            awaitIntervals.toList()
+        }
     }
 
     private val nodeRecords = CascadeConcurrentMap<Int, MutableNodeRecord>()
-    private val batchRecords = CascadeCopyOnWriteList<ProfileBatchRound>()
-    private val memoRecords = CascadeCopyOnWriteList<ProfileMemoEvent>()
+    private val recordsLock = CascadeLock()
+    private val batchRecords = ArrayList<ProfileBatchRound>()
+    private val memoRecords = ArrayList<ProfileMemoEvent>()
 
     private fun relativeNanos(): Long = maxOf(0L, monotonicTimeNanos() - originNanos)
+
+    fun currentTimestampNanos(): Long = relativeNanos()
 
     fun startNodeSpan(location: String, parentSpanId: Int?): Int {
         val id = spanSeq.getAndIncrement()
@@ -511,14 +527,19 @@ internal class CascadeProfileCollector {
         nodeRecords[consumerSpanId]?.dependencies?.add(dependencySpanId)
     }
 
+    fun recordAwaitInterval(consumerSpanId: Int, startNanos: Long, endNanos: Long) {
+        nodeRecords[consumerSpanId]?.addAwaitInterval(startNanos, endNanos)
+    }
+
     fun recordMemoEvent(functionId: String, hit: Boolean) {
-        memoRecords.add(
-            ProfileMemoEvent(
-                functionId = functionId,
-                hit = hit,
-                timestampNanos = relativeNanos(),
-            ),
+        val event = ProfileMemoEvent(
+            functionId = functionId,
+            hit = hit,
+            timestampNanos = relativeNanos(),
         )
+        withLock(recordsLock) {
+            memoRecords.add(event)
+        }
     }
 
     fun startBatchTimestamp(): Long = relativeNanos()
@@ -536,19 +557,20 @@ internal class CascadeProfileCollector {
         for (callerId in uniqueCallers) {
             nodeRecords[callerId]?.batchRounds?.incrementAndGet()
         }
-        batchRecords.add(
-            ProfileBatchRound(
-                roundId = batchSeq.incrementAndGet(),
-                groupName = groupName,
-                startNanos = startNanos,
-                endNanos = endNanos,
-                durationNanos = endNanos - startNanos,
-                keyCount = keyCount,
-                flushReason = flushReason,
-                status = status,
-                callerSpanIds = uniqueCallers,
-            ),
+        val round = ProfileBatchRound(
+            roundId = batchSeq.incrementAndGet(),
+            groupName = groupName,
+            startNanos = startNanos,
+            endNanos = endNanos,
+            durationNanos = endNanos - startNanos,
+            keyCount = keyCount,
+            flushReason = flushReason,
+            status = status,
+            callerSpanIds = uniqueCallers,
         )
+        withLock(recordsLock) {
+            batchRecords.add(round)
+        }
     }
 
     /**
@@ -654,8 +676,9 @@ internal class CascadeProfileCollector {
         }
 
         val criticalPathIds = topoOrder.filter { it in criticalSet }
-        val memos = memoRecords.toList()
-        val batches = batchRecords.toList()
+        val (memos, batches) = withLock(recordsLock) {
+            memoRecords.toList() to batchRecords.toList()
+        }
         return CascadeProfileReport(
             totalDurationNanos = maxOf(totalDuration, finalNodes.maxOfOrNull { it.endNanos } ?: 0L),
             nodes = finalNodes,
@@ -710,13 +733,24 @@ internal class CascadeProfileCollector {
     ): Long {
         val inclusive = maxOf(0L, rec.endNanos - rec.startNanos)
         if (inclusive == 0L || deps.isEmpty()) return inclusive
-        val clipped = ArrayList<Pair<Long, Long>>(deps.size)
-        for (depId in deps) {
-            val dep = recordById[depId] ?: continue
-            val s = maxOf(rec.startNanos, dep.startNanos)
-            val e = minOf(rec.endNanos, dep.endNanos)
-            if (e > s) {
-                clipped.add(s to e)
+        val explicitWaits = rec.awaitIntervalsSnapshot()
+        val clipped = ArrayList<Pair<Long, Long>>(if (explicitWaits.isNotEmpty()) explicitWaits.size else deps.size)
+        if (explicitWaits.isNotEmpty()) {
+            for ((ws, we) in explicitWaits) {
+                val s = maxOf(rec.startNanos, ws)
+                val e = minOf(rec.endNanos, we)
+                if (e > s) {
+                    clipped.add(s to e)
+                }
+            }
+        } else {
+            for (depId in deps) {
+                val dep = recordById[depId] ?: continue
+                val s = maxOf(rec.startNanos, dep.startNanos)
+                val e = minOf(rec.endNanos, dep.endNanos)
+                if (e > s) {
+                    clipped.add(s to e)
+                }
             }
         }
         if (clipped.isEmpty()) return inclusive

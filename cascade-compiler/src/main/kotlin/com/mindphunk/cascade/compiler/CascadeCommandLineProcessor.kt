@@ -42,7 +42,7 @@ public class CascadeCommandLineProcessor : CommandLineProcessor {
         CliOption(
             optionName = "verifyIr",
             valueDescription = "<true|false>",
-            description = "Run Lean 4 translation validation (cascade_verify) on every lowered @Cascade function.",
+            description = "Run Lean 4 translation validation (pure_dag_verify) on every lowered @Cascade function.",
             required = false,
         ),
         CliOption(

@@ -271,6 +271,7 @@ class CascadeConcurrencyTest {
             for (i in wave1.indices) {
                 assertEquals("v-${i % 4}", wave1[i])
             }
+            assertTrue(batchCalls.get() >= 1, "At least one batch round must have executed")
             assertTrue(totalKeysSent.get() <= 8, "Duplicate keys must coalesce within windows")
 
             // Wave 2: immediately after flush, new requests must cleanly open a fresh window
@@ -314,5 +315,85 @@ class CascadeConcurrencyTest {
             }
             assertEquals((0 until 8).map { "ok-$it" }, recoveredWave)
         }
+    }
+
+    @Test
+    fun `Lincheck verifies GatedEvictingLog concurrent append, readAt, advance, release, and failure termination`() = Lincheck.runConcurrentTest(invocations = 100) {
+        val log = GatedEvictingLog<Int>()
+        val t1 = log.registerTicket(0)
+        val readItems = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val readerFailed = AtomicBoolean(false)
+
+        val producer = thread {
+            runBlocking(Dispatchers.Unconfined) {
+                log.append(10)
+                log.append(20)
+                log.markCompleted()
+            }
+        }
+        val consumer = thread {
+            runBlocking(Dispatchers.Unconfined) {
+                var idx = 0
+                try {
+                    while (true) {
+                        val r = log.readAt(t1, idx)
+                        if (r.isDone) break
+                        readItems.add(r.value)
+                        idx++
+                        log.advanceTicket(t1, idx)
+                    }
+                } catch (_: Throwable) {
+                    readerFailed.set(true)
+                } finally {
+                    log.releaseTicket(t1)
+                }
+            }
+        }
+        producer.join()
+        consumer.join()
+
+        assertFalse(readerFailed.get(), "Consumer must never observe underflow or unexpected failure")
+        assertEquals(listOf(10, 20), readItems.toList())
+        assertEquals(0, log.currentWindowSize, "Buffer window must drain to 0 once all tickets release")
+    }
+
+    @Test
+    fun `Lincheck verifies MemoSlot owner cancellation recovers cleanly for concurrent waiter`() = Lincheck.runConcurrentTest(invocations = 100) {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Unconfined)
+        val ctx = DefaultGraphContext(scope)
+        val key = MemoizeKey("cancelRecover", listOf("k"))
+        val waiterResult = AtomicInteger(-1)
+
+        val t1 = thread {
+            runBlocking(Dispatchers.Unconfined) {
+                val slot = ctx.acquireMemoSlot(key)
+                if (slot.isOwner) {
+                    ctx.failMemoSlot(slot, kotlinx.coroutines.CancellationException("owner-cancelled"))
+                } else {
+                    slot.awaitValueOrRetry()
+                }
+            }
+        }
+        val t2 = thread {
+            runBlocking(Dispatchers.Unconfined) {
+                while (true) {
+                    val slot = ctx.acquireMemoSlot(key)
+                    if (slot.isOwner) {
+                        waiterResult.set(ctx.completeMemoSlot(slot, 42))
+                        break
+                    } else {
+                        val res = slot.awaitValueOrRetry()
+                        if (res !== MemoOwnerCancelledSentinel) {
+                            waiterResult.set(res as Int)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        t1.join()
+        t2.join()
+
+        assertEquals(42, waiterResult.get(), "Surviving thread must always recover and observe 42")
     }
 }

@@ -57,6 +57,15 @@ internal object CascadeDiagnostics : KtDiagnosticsContainer() {
     val CASCADE_LAMBDA_LITERAL_REQUIRED by error0<KtElement>(
         SourceElementPositioningStrategies.DEFAULT,
     )
+    val CASCADE_OVERRIDE_MISMATCH by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
+    val CASCADE_VARARG_UNSUPPORTED by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
+    val CASCADE_INLINE_UNSUPPORTED by error0<KtElement>(
+        SourceElementPositioningStrategies.DEFAULT,
+    )
 
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = CascadeDiagnosticMessages
 }
@@ -106,6 +115,18 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         map.put(
             CascadeDiagnostics.CASCADE_LAMBDA_LITERAL_REQUIRED,
             "cascade { ... }, cascadeProfiled { ... }, and cascadeMap { ... } require a direct lambda literal argument so the Cascade compiler plugin can lower the DAG.",
+        )
+        map.put(
+            CascadeDiagnostics.CASCADE_OVERRIDE_MISMATCH,
+            "@Cascade cannot be added to an override whose base declaration is not annotated with @Cascade.",
+        )
+        map.put(
+            CascadeDiagnostics.CASCADE_VARARG_UNSUPPORTED,
+            "vararg parameters are not supported on @Cascade functions; pass a List instead.",
+        )
+        map.put(
+            CascadeDiagnostics.CASCADE_INLINE_UNSUPPORTED,
+            "'inline' functions cannot be annotated with @Cascade.",
         )
     }
 }

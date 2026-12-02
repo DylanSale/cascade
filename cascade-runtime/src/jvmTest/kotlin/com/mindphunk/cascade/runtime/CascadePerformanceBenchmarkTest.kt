@@ -137,7 +137,7 @@ class CascadePerformanceBenchmarkTest {
     @Test
     fun `Micro 3 - WarmStream O(1) structural skip over 100k items`() = runBlocking {
         // Warmup
-        repeat(20) {
+        repeat(200) {
             cascadeWithContext { ctx ->
                 val src = RandomAccessSource(100_000) { idx -> idx * 2 }
                 src.skip(99_990).take(10).awaitCollectToList(ctx)

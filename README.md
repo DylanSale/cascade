@@ -113,8 +113,8 @@ For 50 items, `priceCatalog` makes **1** `fxApi.fetchRate` call (automatically d
 
 ```kotlin
 suspend fun fetchPage(): List<String> = cascade {
-    val ids = cascadeRandomAccessStream(size = 100_000, key = "ids") { idx -> "item-$idx" }
-    val scores = cascadeRandomAccessStream(size = 100_000, key = "scores") { idx -> idx * 10 }
+    val ids = randomAccessStream(size = 100_000) { idx -> "item-$idx" }
+    val scores = randomAccessStream(size = 100_000) { idx -> idx * 10 }
 
     // Pushes skip(99_990) down in O(1) — fetches only 10 elements from each source
     ids.zip(scores) { id, score -> "$id:$score" }
@@ -167,11 +167,11 @@ cascade {
 ### Building & Verifying Locally
 
 ```bash
-# 1. Build the Lean 4 proof library (required once before running verifyIr tests)
-lean -o cascade-proof/CascadeProof.olean cascade-proof/CascadeProof.lean
-
-# 2. Run the full verification suite (JVM, JS, Native, compiler, Lean verifyIr, Lincheck, benchmarks, Pet Shop, Spotless)
+# 1. Run the full verification suite (compiles CascadeProof.olean automatically, plus JVM, JS, Native, compiler, Lean verifyIr, Lincheck, benchmarks, Pet Shop, Spotless)
 ./gradlew clean check
+
+# 2. Generate JaCoCo coverage reports across runtime, compiler, and Gradle plugin
+./gradlew -Pcascade.coverage=true jacocoTestReport
 
 # 3. Generate interactive HTML + Mermaid DAG diagrams for a module
 ./gradlew cascadeDagDiagram
