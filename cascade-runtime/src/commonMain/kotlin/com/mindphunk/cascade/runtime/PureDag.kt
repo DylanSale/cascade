@@ -276,6 +276,194 @@ public fun <T, M, D> tapWithLazyInternal(
     )
 }
 
+@OptIn(InternalCascadeApi::class)
+private suspend fun <T> memoizedInContext(
+    context: GraphContext,
+    memoKey: MemoizeKey,
+    compute: suspend () -> T,
+): T {
+    while (true) {
+        kotlin.coroutines.coroutineContext.ensureActive()
+        val slot = context.acquireMemoSlot(memoKey)
+        if (slot.isOwner) {
+            try {
+                val value = compute()
+                return context.completeMemoSlot(slot, value)
+            } catch (t: Throwable) {
+                context.failMemoSlot(slot, t)
+                throw t
+            }
+        } else {
+            val res = slot.awaitValueOrRetry()
+            if (res !== MemoOwnerCancelledSentinel) {
+                @Suppress("UNCHECKED_CAST")
+                return res as T
+            }
+            // Previous owner was cancelled; re-loop to let a surviving caller acquire ownership.
+        }
+    }
+    @Suppress("UNREACHABLE_CODE")
+    error("Unreachable")
+}
+
+/**
+ * Compiler-lowered runtime implementation of [BatchLoader.load].
+ * Automatically deduplicates repeated lookups for the same `(loader, key)` within a request
+ * via [GraphContext.acquireMemoSlot] while coalescing distinct keys into quiescent batch rounds.
+ */
+@InternalCascadeApi
+public fun <K, V> batchLoaderLoadInternal(
+    loader: LazyValue<BatchLoader<K, V>>,
+    key: LazyValue<K>,
+    context: GraphContext,
+    location: String,
+): LazyValue<V> = context.node(
+    location = location,
+    prefetch = { listOf(loader, key) },
+    compute = {
+        val resolvedLoader = loader.await()
+        val resolvedKey = key.await()
+        memoizedInContext(
+            context = context,
+            memoKey = MemoizeKey("batchLoader:${resolvedLoader.groupName}", listOf(resolvedLoader, resolvedKey)),
+        ) {
+            resolvedLoader.loadWithContext(context, resolvedKey)
+        }
+    },
+)
+
+/**
+ * Compiler-lowered runtime implementation of [BatchLoader.loadAll].
+ * Automatically deduplicates repeated lookups for the same `(loader, keys)` within a request.
+ */
+@InternalCascadeApi
+public fun <K, V> batchLoaderLoadAllInternal(
+    loader: LazyValue<BatchLoader<K, V>>,
+    keys: LazyValue<List<K>>,
+    context: GraphContext,
+    location: String,
+): LazyValue<Map<K, V>> = context.node(
+    location = location,
+    prefetch = { listOf(loader, keys) },
+    compute = {
+        val resolvedLoader = loader.await()
+        val resolvedKeys = keys.await()
+        memoizedInContext(
+            context = context,
+            memoKey = MemoizeKey("batchLoaderAll:${resolvedLoader.groupName}", listOf(resolvedLoader, resolvedKeys)),
+        ) {
+            resolvedLoader.loadAllWithContext(context, resolvedKeys)
+        }
+    },
+)
+
+/**
+ * Compiler-lowered runtime implementation of [cascadeBatch].
+ */
+@InternalCascadeApi
+public fun <K, V> cascadeBatchInternal(
+    groupName: LazyValue<String>,
+    key: LazyValue<K>,
+    windowMs: LazyValue<Long>,
+    batchFn: suspend (List<K>) -> Map<K, V>,
+    context: GraphContext,
+    location: String,
+): LazyValue<V> = context.node(
+    location = location,
+    prefetch = { listOf(groupName, key, windowMs) },
+    compute = {
+        val g = groupName.await()
+        val k = key.await()
+        val w = windowMs.await()
+        memoizedInContext(
+            context = context,
+            memoKey = MemoizeKey("cascadeBatch:$g", listOf(k)),
+        ) {
+            context.batchQueue(g, w, batchFn).request(k)
+        }
+    },
+)
+
+/**
+ * Compiler-lowered runtime implementation of [cascadeBatchAll].
+ */
+@InternalCascadeApi
+public fun <K, V> cascadeBatchAllInternal(
+    groupName: LazyValue<String>,
+    keys: LazyValue<List<K>>,
+    windowMs: LazyValue<Long>,
+    batchFn: suspend (List<K>) -> Map<K, V>,
+    context: GraphContext,
+    location: String,
+): LazyValue<Map<K, V>> = context.node(
+    location = location,
+    prefetch = { listOf(groupName, keys, windowMs) },
+    compute = {
+        val g = groupName.await()
+        val ks = keys.await()
+        val w = windowMs.await()
+        memoizedInContext(
+            context = context,
+            memoKey = MemoizeKey("cascadeBatchAll:$g", listOf(ks)),
+        ) {
+            context.batchQueue(g, w, batchFn).requestAll(ks)
+        }
+    },
+)
+
+/**
+ * Compiler-lowered runtime implementation of [WarmStream.collectToList].
+ */
+@InternalCascadeApi
+public fun <T> collectToListInternal(
+    stream: LazyValue<WarmStream<T>>,
+    context: GraphContext,
+    location: String,
+): LazyValue<List<T>> = context.node(
+    location = location,
+    prefetch = { listOf(stream) },
+    compute = {
+        val resolvedStream = stream.await()
+        context.sealBlueprints()
+        resolvedStream.awaitCollectToList(context)
+    },
+)
+
+/**
+ * Pure `@Cascade` random-access [WarmStream] supporting O(1) structural `skip(n)` push-down
+ * and parallel bounded `take(n)` prefetching where each element is computed by a `@Cascade` lambda
+ * (e.g., `randomAccessStream(size = 10_000) { idx -> catalogLoader.load(idx) }`).
+ */
+@Cascade
+public fun <T> randomAccessStream(
+    @Suppress("UNUSED_PARAMETER") size: Int,
+    @Suppress("UNUSED_PARAMETER") fetch: @Cascade (Int) -> T,
+): WarmStream<T> = error(
+    "randomAccessStream(@Cascade) must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascade { ... } block.",
+)
+
+/**
+ * Compiler-lowered runtime implementation of `@Cascade` [randomAccessStream].
+ */
+@InternalCascadeApi
+public fun <T> randomAccessStreamInternal(
+    size: LazyValue<Int>,
+    context: GraphContext,
+    location: String,
+    fetch: (LazyValue<Int>, GraphContext) -> LazyValue<T>,
+): LazyValue<WarmStream<T>> = context.node(
+    location = location,
+    prefetch = { listOf(size) },
+    compute = {
+        val resolvedSize = size.await()
+        randomAccessStreamSuspend(size = resolvedSize) { idx ->
+            val node = fetch(pureLazyValue(idx), context)
+            node.prefetch(context)
+            node.await()
+        }
+    },
+)
+
 /**
  * Leaf I/O bridge defining an async leaf function via expression-body syntax:
  * `fun loadUser(id: String): User = cascadeLeaf { userApi.fetch(id) }`.

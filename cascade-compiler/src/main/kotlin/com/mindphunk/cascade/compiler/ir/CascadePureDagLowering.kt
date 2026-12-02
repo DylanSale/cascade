@@ -51,8 +51,10 @@ import org.jetbrains.kotlin.ir.expressions.impl.IrReturnImpl
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrValueSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.classFqName
+import org.jetbrains.kotlin.ir.types.typeOrNull
 import org.jetbrains.kotlin.ir.types.typeWith
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
 import org.jetbrains.kotlin.ir.util.hasAnnotation
@@ -604,14 +606,12 @@ internal class CascadePureDagLowering(
             return lowerCascadeLeafCall(expr, expectedInnerType, enclosingFunction, contextParam, lazyVars)
         }
 
-        // 2b. `list.cascadeMap { item -> ... }` -> `cascadeMapInternal(...)`
-        if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.cascadeMapFqName) {
-            return lowerCascadeMapCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
-        }
-
-        // 2c. `stream.tapWithLazy(dep) { ... }` -> `tapWithLazyInternal(...)`
-        if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.tapWithLazyFqName) {
-            return lowerTapWithLazyCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        // 2b. Built-in `@Cascade` runtime combinators (`cascadeMap`, `tapWithLazy`, `BatchLoader.load`/`loadAll`,
+        //     `cascadeBatch`/`cascadeBatchAll`, `WarmStream.collectToList`, `@Cascade randomAccessStream`)
+        if (expr is IrCall) {
+            tryLowerBuiltinCascadeCall(expr, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)?.let {
+                return it
+            }
         }
 
         // 3. Call to another pure `@Cascade` function -> lift each argument and return its LazyValue<T>
@@ -676,6 +676,505 @@ internal class CascadePureDagLowering(
             prefetchVars = referencedLazy,
             location = locationHint,
         )
+    }
+
+    internal fun tryLowerBuiltinCascadeCall(
+        call: IrCall,
+        enclosingFunction: IrFunction,
+        contextParam: IrValueParameter,
+        lazyVars: MutableMap<IrValueSymbol, IrType>,
+        preStatements: MutableList<IrStatement>?,
+        locationHint: String,
+    ): IrExpression? = when (call.symbol.owner.fqNameWhenAvailable) {
+        symbols.cascadeMapFqName -> lowerCascadeMapCall(call, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        symbols.tapWithLazyFqName -> lowerTapWithLazyCall(call, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        symbols.batchLoaderLoadFqName -> lowerBatchLoaderLoadCall(call, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        symbols.batchLoaderLoadAllFqName -> lowerBatchLoaderLoadAllCall(call, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        symbols.cascadeBatchFqName -> lowerCascadeBatchCall(call, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        symbols.cascadeBatchAllFqName -> lowerCascadeBatchAllCall(call, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        symbols.collectToListFqName -> lowerCollectToListCall(call, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        symbols.randomAccessStreamFqName -> lowerRandomAccessStreamCall(call, enclosingFunction, contextParam, lazyVars, preStatements, locationHint)
+        else -> null
+    }
+
+    private fun extractBatchLoaderKeyValueTypes(
+        loaderType: IrType,
+        fallbackKeyType: IrType,
+        fallbackValueType: IrType,
+    ): Pair<IrType, IrType> {
+        val simple = symbols.unwrapLazyType(loaderType) as? IrSimpleType
+        val kType = simple?.arguments?.getOrNull(0)?.typeOrNull ?: fallbackKeyType
+        val vType = simple?.arguments?.getOrNull(1)?.typeOrNull ?: fallbackValueType
+        return kType to vType
+    }
+
+    private fun inferBatchLoaderLocation(loaderExpr: IrExpression, methodName: String, fallback: String): String {
+        val name = when (loaderExpr) {
+            is IrCall -> {
+                val fnName = loaderExpr.symbol.owner.name.asString()
+                if (fnName.startsWith("<get-") && fnName.endsWith(">")) {
+                    fnName.removePrefix("<get-").removeSuffix(">")
+                } else {
+                    fnName
+                }
+            }
+
+            is IrGetValue -> loaderExpr.symbol.owner.name.asString()
+
+            else -> null
+        }
+        return if (!name.isNullOrBlank() && !name.startsWith("<")) "$name.$methodName" else fallback
+    }
+
+    internal fun lowerBatchLoaderLoadCall(
+        call: IrCall,
+        enclosingFunction: IrFunction,
+        contextParam: IrValueParameter,
+        lazyVars: MutableMap<IrValueSymbol, IrType>,
+        preStatements: MutableList<IrStatement>?,
+        locationHint: String,
+    ): IrExpression {
+        val internalFn = symbols.batchLoaderLoadInternalSymbol ?: return call
+        val lazyCls = symbols.lazyValueClassSymbol ?: return call
+        val loaderExpr = call.arguments.getOrNull(0) ?: return call
+        val keyExpr = call.arguments.getOrNull(1) ?: return call
+        val resolvedLocation = inferBatchLoaderLocation(loaderExpr, "load", locationHint)
+
+        val loaderInnerType = symbols.unwrapLazyType(loaderExpr.type)
+        val (kType, vType) = extractBatchLoaderKeyValueTypes(
+            loaderType = loaderInnerType,
+            fallbackKeyType = symbols.unwrapLazyType(keyExpr.type),
+            fallbackValueType = symbols.unwrapLazyType(call.type),
+        )
+
+        val liftedLoader = liftExpressionToLazy(
+            expr = loaderExpr,
+            expectedInnerType = loaderInnerType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#loader",
+        )
+        val liftedKey = liftExpressionToLazy(
+            expr = keyExpr,
+            expectedInnerType = kType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#key",
+        )
+
+        return IrCallImpl(
+            call.startOffset,
+            call.endOffset,
+            lazyCls.typeWith(vType),
+            internalFn,
+            typeArgumentsCount = 2,
+        ).apply {
+            typeArguments[0] = kType
+            typeArguments[1] = vType
+            arguments[0] = liftedLoader
+            arguments[1] = liftedKey
+            arguments[2] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
+            arguments[3] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, resolvedLocation)
+        }
+    }
+
+    internal fun lowerBatchLoaderLoadAllCall(
+        call: IrCall,
+        enclosingFunction: IrFunction,
+        contextParam: IrValueParameter,
+        lazyVars: MutableMap<IrValueSymbol, IrType>,
+        preStatements: MutableList<IrStatement>?,
+        locationHint: String,
+    ): IrExpression {
+        val internalFn = symbols.batchLoaderLoadAllInternalSymbol ?: return call
+        val lazyCls = symbols.lazyValueClassSymbol ?: return call
+        val loaderExpr = call.arguments.getOrNull(0) ?: return call
+        val keysExpr = call.arguments.getOrNull(1) ?: return call
+        val resolvedLocation = inferBatchLoaderLocation(loaderExpr, "loadAll", locationHint)
+
+        val loaderInnerType = symbols.unwrapLazyType(loaderExpr.type)
+        val (kType, vType) = extractBatchLoaderKeyValueTypes(
+            loaderType = loaderInnerType,
+            fallbackKeyType = pluginContext.irBuiltIns.anyNType,
+            fallbackValueType = pluginContext.irBuiltIns.anyNType,
+        )
+        val keysListType = pluginContext.irBuiltIns.listClass.typeWith(kType)
+        val returnMapType = symbols.unwrapLazyType(call.type)
+
+        val liftedLoader = liftExpressionToLazy(
+            expr = loaderExpr,
+            expectedInnerType = loaderInnerType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#loader",
+        )
+        val liftedKeys = liftExpressionToLazy(
+            expr = keysExpr,
+            expectedInnerType = keysListType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#keys",
+        )
+
+        return IrCallImpl(
+            call.startOffset,
+            call.endOffset,
+            lazyCls.typeWith(returnMapType),
+            internalFn,
+            typeArgumentsCount = 2,
+        ).apply {
+            typeArguments[0] = kType
+            typeArguments[1] = vType
+            arguments[0] = liftedLoader
+            arguments[1] = liftedKeys
+            arguments[2] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
+            arguments[3] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, resolvedLocation)
+        }
+    }
+
+    private fun rewriteSuspendBatchFn(
+        batchFnExpr: IrExpression,
+        contextParam: IrValueParameter,
+        lazyVars: Map<IrValueSymbol, IrType>,
+    ): IrExpression {
+        if (batchFnExpr is IrFunctionExpression && lazyReadRewriter.collectAllLazyVarRefs(batchFnExpr.function, lazyVars).isNotEmpty()) {
+            val fn = batchFnExpr.function
+            fn.body?.let { body ->
+                lazyReadRewriter.rewriteReturnsAndLazyReads(
+                    element = body,
+                    oldReturnTarget = fn.symbol,
+                    newReturnTarget = fn.symbol,
+                    enclosingFunction = fn,
+                    contextParam = contextParam,
+                    lazyVars = lazyVars,
+                )
+            }
+        }
+        return batchFnExpr
+    }
+
+    internal fun lowerCascadeBatchCall(
+        call: IrCall,
+        enclosingFunction: IrFunction,
+        contextParam: IrValueParameter,
+        lazyVars: MutableMap<IrValueSymbol, IrType>,
+        preStatements: MutableList<IrStatement>?,
+        locationHint: String,
+    ): IrExpression {
+        val internalFn = symbols.cascadeBatchInternalSymbol ?: return call
+        val lazyCls = symbols.lazyValueClassSymbol ?: return call
+        val groupExpr = call.arguments.getOrNull(0) ?: return call
+        val keyExpr = call.arguments.getOrNull(1) ?: return call
+        val windowExpr = call.arguments.getOrNull(2)
+        val batchFnExpr = call.arguments.getOrNull(3) ?: return call
+
+        val kType = call.typeArguments.getOrNull(0) ?: symbols.unwrapLazyType(keyExpr.type)
+        val vType = call.typeArguments.getOrNull(1) ?: symbols.unwrapLazyType(call.type)
+
+        val liftedGroup = liftExpressionToLazy(
+            expr = groupExpr,
+            expectedInnerType = pluginContext.irBuiltIns.stringType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#group",
+        )
+        val liftedKey = liftExpressionToLazy(
+            expr = keyExpr,
+            expectedInnerType = kType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#key",
+        )
+        val liftedWindow = if (windowExpr != null) {
+            liftExpressionToLazy(
+                expr = windowExpr,
+                expectedInnerType = pluginContext.irBuiltIns.longType,
+                enclosingFunction = enclosingFunction,
+                contextParam = contextParam,
+                lazyVars = lazyVars,
+                preStatements = preStatements,
+                locationHint = "$locationHint#windowMs",
+            )
+        } else {
+            builders.buildPureLazyValueCall(
+                IrConstImpl.long(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.longType, 2L),
+                pluginContext.irBuiltIns.longType,
+            )
+        }
+        val rewrittenBatchFn = rewriteSuspendBatchFn(batchFnExpr, contextParam, lazyVars)
+
+        return IrCallImpl(
+            call.startOffset,
+            call.endOffset,
+            lazyCls.typeWith(vType),
+            internalFn,
+            typeArgumentsCount = 2,
+        ).apply {
+            typeArguments[0] = kType
+            typeArguments[1] = vType
+            arguments[0] = liftedGroup
+            arguments[1] = liftedKey
+            arguments[2] = liftedWindow
+            arguments[3] = rewrittenBatchFn
+            arguments[4] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
+            arguments[5] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
+        }
+    }
+
+    internal fun lowerCascadeBatchAllCall(
+        call: IrCall,
+        enclosingFunction: IrFunction,
+        contextParam: IrValueParameter,
+        lazyVars: MutableMap<IrValueSymbol, IrType>,
+        preStatements: MutableList<IrStatement>?,
+        locationHint: String,
+    ): IrExpression {
+        val internalFn = symbols.cascadeBatchAllInternalSymbol ?: return call
+        val lazyCls = symbols.lazyValueClassSymbol ?: return call
+        val groupExpr = call.arguments.getOrNull(0) ?: return call
+        val keysExpr = call.arguments.getOrNull(1) ?: return call
+        val windowExpr = call.arguments.getOrNull(2)
+        val batchFnExpr = call.arguments.getOrNull(3) ?: return call
+
+        val kType = call.typeArguments.getOrNull(0) ?: pluginContext.irBuiltIns.anyNType
+        val vType = call.typeArguments.getOrNull(1) ?: pluginContext.irBuiltIns.anyNType
+        val keysListType = pluginContext.irBuiltIns.listClass.typeWith(kType)
+        val returnMapType = symbols.unwrapLazyType(call.type)
+
+        val liftedGroup = liftExpressionToLazy(
+            expr = groupExpr,
+            expectedInnerType = pluginContext.irBuiltIns.stringType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#group",
+        )
+        val liftedKeys = liftExpressionToLazy(
+            expr = keysExpr,
+            expectedInnerType = keysListType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#keys",
+        )
+        val liftedWindow = if (windowExpr != null) {
+            liftExpressionToLazy(
+                expr = windowExpr,
+                expectedInnerType = pluginContext.irBuiltIns.longType,
+                enclosingFunction = enclosingFunction,
+                contextParam = contextParam,
+                lazyVars = lazyVars,
+                preStatements = preStatements,
+                locationHint = "$locationHint#windowMs",
+            )
+        } else {
+            builders.buildPureLazyValueCall(
+                IrConstImpl.long(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.longType, 2L),
+                pluginContext.irBuiltIns.longType,
+            )
+        }
+        val rewrittenBatchFn = rewriteSuspendBatchFn(batchFnExpr, contextParam, lazyVars)
+
+        return IrCallImpl(
+            call.startOffset,
+            call.endOffset,
+            lazyCls.typeWith(returnMapType),
+            internalFn,
+            typeArgumentsCount = 2,
+        ).apply {
+            typeArguments[0] = kType
+            typeArguments[1] = vType
+            arguments[0] = liftedGroup
+            arguments[1] = liftedKeys
+            arguments[2] = liftedWindow
+            arguments[3] = rewrittenBatchFn
+            arguments[4] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
+            arguments[5] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
+        }
+    }
+
+    internal fun lowerCollectToListCall(
+        call: IrCall,
+        enclosingFunction: IrFunction,
+        contextParam: IrValueParameter,
+        lazyVars: MutableMap<IrValueSymbol, IrType>,
+        preStatements: MutableList<IrStatement>?,
+        locationHint: String,
+    ): IrExpression {
+        val internalFn = symbols.collectToListInternalSymbol ?: return call
+        val lazyCls = symbols.lazyValueClassSymbol ?: return call
+        val streamExpr = call.arguments.getOrNull(0) ?: return call
+        val elemType = call.typeArguments.getOrNull(0) ?: pluginContext.irBuiltIns.anyNType
+        val returnListType = pluginContext.irBuiltIns.listClass.typeWith(elemType)
+
+        val liftedStream = liftExpressionToLazy(
+            expr = streamExpr,
+            expectedInnerType = symbols.unwrapLazyType(streamExpr.type),
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#stream",
+        )
+
+        return IrCallImpl(
+            call.startOffset,
+            call.endOffset,
+            lazyCls.typeWith(returnListType),
+            internalFn,
+            typeArgumentsCount = 1,
+        ).apply {
+            typeArguments[0] = elemType
+            arguments[0] = liftedStream
+            arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
+            arguments[2] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
+        }
+    }
+
+    internal fun lowerRandomAccessStreamCall(
+        call: IrCall,
+        enclosingFunction: IrFunction,
+        contextParam: IrValueParameter,
+        lazyVars: MutableMap<IrValueSymbol, IrType>,
+        preStatements: MutableList<IrStatement>?,
+        locationHint: String,
+    ): IrExpression {
+        val internalFn = symbols.randomAccessStreamInternalSymbol ?: return call
+        val lazyCls = symbols.lazyValueClassSymbol ?: return call
+        val ctxCls = symbols.graphContextClassSymbol ?: return call
+
+        val sizeExpr = call.arguments.getOrNull(0) ?: return call
+        val fetchExpr = call.arguments.getOrNull(1) as? IrFunctionExpression ?: return call
+        val elemType = call.typeArguments.getOrNull(0) ?: pluginContext.irBuiltIns.anyNType
+        val intType = pluginContext.irBuiltIns.intType
+        val lazyIntType = lazyCls.typeWith(intType)
+        val lazyElemType = lazyCls.typeWith(elemType)
+        val returnStreamType = symbols.unwrapLazyType(call.type)
+
+        val liftedSize = liftExpressionToLazy(
+            expr = sizeExpr,
+            expectedInnerType = intType,
+            enclosingFunction = enclosingFunction,
+            contextParam = contextParam,
+            lazyVars = lazyVars,
+            preStatements = preStatements,
+            locationHint = "$locationHint#size",
+        )
+
+        val origLambda = fetchExpr.function
+        val origBody = origLambda.body as? IrBlockBody ?: return call
+        val origParam = origLambda.parameters.firstOrNull { it.kind == IrParameterKind.Regular } ?: return call
+
+        val fetchFn = pluginContext.irFactory.buildFun {
+            startOffset = UNDEFINED_OFFSET
+            endOffset = UNDEFINED_OFFSET
+            origin = IrDeclarationOrigin.LOCAL_FUNCTION_FOR_LAMBDA
+            name = SpecialNames.ANONYMOUS
+            visibility = DescriptorVisibilities.LOCAL
+            modality = Modality.FINAL
+            returnType = lazyElemType
+            isSuspend = false
+        }.apply {
+            parent = enclosingFunction
+        }
+
+        val idxLazyParam = fetchFn.addValueParameter {
+            name = origParam.name
+            type = lazyIntType
+            origin = IrDeclarationOrigin.DEFINED
+            kind = IrParameterKind.Regular
+        }
+        val innerCtxParam = fetchFn.addValueParameter {
+            name = Name.identifier(CONTEXT_PARAM_NAME)
+            type = ctxCls.typeWith()
+            origin = IrDeclarationOrigin.DEFINED
+            kind = IrParameterKind.Regular
+        }
+
+        val newBody = pluginContext.irFactory.createBlockBody(UNDEFINED_OFFSET, UNDEFINED_OFFSET).apply {
+            statements.addAll(origBody.statements)
+        }
+        newBody.patchDeclarationParents(fetchFn)
+
+        newBody.transformChildren(
+            object : IrElementTransformerVoid() {
+                override fun visitGetValue(expression: IrGetValue): IrExpression {
+                    if (expression.symbol == origParam.symbol) {
+                        return IrGetValueImpl(
+                            expression.startOffset,
+                            expression.endOffset,
+                            intType,
+                            idxLazyParam.symbol,
+                            expression.origin,
+                        )
+                    }
+                    return super.visitGetValue(expression)
+                }
+
+                override fun visitReturn(expression: IrReturn): IrExpression {
+                    val visited = super.visitReturn(expression) as IrReturn
+                    return if (visited.returnTargetSymbol == origLambda.symbol) {
+                        IrReturnImpl(visited.startOffset, visited.endOffset, visited.type, fetchFn.symbol, visited.value)
+                    } else {
+                        visited
+                    }
+                }
+            },
+            null,
+        )
+
+        val childLazyVars = lazyVars.toMutableMap()
+        childLazyVars[idxLazyParam.symbol] = intType
+        lowerBlockStatements(
+            statements = newBody.statements,
+            enclosingFunction = fetchFn,
+            contextParam = innerCtxParam,
+            lazyVars = childLazyVars,
+            expectedReturnInnerType = elemType,
+            synthesizeImplicitUnitReturn = true,
+        )
+        newBody.patchDeclarationParents(fetchFn)
+        fetchFn.body = newBody
+
+        val fnExpr = IrFunctionExpressionImpl(
+            UNDEFINED_OFFSET,
+            UNDEFINED_OFFSET,
+            pluginContext.irBuiltIns.functionN(2).typeWith(
+                lazyIntType,
+                ctxCls.typeWith(),
+                lazyElemType,
+            ),
+            fetchFn,
+            IrStatementOrigin.LAMBDA,
+        )
+
+        return IrCallImpl(
+            call.startOffset,
+            call.endOffset,
+            lazyCls.typeWith(returnStreamType),
+            internalFn,
+            typeArgumentsCount = 1,
+        ).apply {
+            typeArguments[0] = elemType
+            arguments[0] = liftedSize
+            arguments[1] = IrGetValueImpl(UNDEFINED_OFFSET, UNDEFINED_OFFSET, contextParam.type, contextParam.symbol)
+            arguments[2] = IrConstImpl.string(UNDEFINED_OFFSET, UNDEFINED_OFFSET, pluginContext.irBuiltIns.stringType, locationHint)
+            arguments[3] = fnExpr
+        }
     }
 
     internal fun lowerCascadeMapCall(

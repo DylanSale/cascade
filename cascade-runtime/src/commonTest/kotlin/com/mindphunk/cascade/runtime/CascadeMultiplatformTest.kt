@@ -49,11 +49,11 @@ class CascadeMultiplatformTest {
     fun warmStreamConstantTimeSkipWorksAcrossPlatforms() = runTest {
         var fetches = 0
         val page = cascadeWithContext {
-            val stream = randomAccessStream(size = 10_000) { idx ->
+            val stream = randomAccessStreamSuspend(size = 10_000) { idx ->
                 fetches++
                 "item-$idx"
             }
-            stream.skip(9_990).take(10).collectToList()
+            stream.skip(9_990).take(10).collectToListSuspend()
         }
         assertEquals(10, page.size)
         assertEquals("item-9990", page.first())
@@ -71,9 +71,9 @@ class CascadeMultiplatformTest {
             indices.associateWith { "pet-$it" }
         }
         val page = cascadeWithContext {
-            randomAccessStream(size = 10_000) { idx ->
-                loader.load(idx)
-            }.skip(9_990).take(5).collectToList()
+            randomAccessStreamSuspend(size = 10_000) { idx ->
+                loader.loadSuspend(idx)
+            }.skip(9_990).take(5).collectToListSuspend()
         }
         assertEquals(listOf("pet-9990", "pet-9991", "pet-9992", "pet-9993", "pet-9994"), page)
         assertEquals(1, batchCalls, "randomAccessStream.skip().take() must coalesce all 5 fetches into 1 quiescent batch")
@@ -91,9 +91,9 @@ class CascadeMultiplatformTest {
         }
 
         val users = cascadeWithContext { ctx ->
-            val u1 = ctx.lazyValue(location = "u1") { loader.load("alice") }
-            val u2 = ctx.lazyValue(location = "u2") { loader.load("bob") }
-            val u3 = ctx.lazyValue(location = "u3") { loader.load("carol") }
+            val u1 = ctx.lazyValue(location = "u1") { loader.loadSuspend("alice") }
+            val u2 = ctx.lazyValue(location = "u2") { loader.loadSuspend("bob") }
+            val u3 = ctx.lazyValue(location = "u3") { loader.loadSuspend("carol") }
             listOf(u1, u2, u3).awaitAll()
         }
 
@@ -158,7 +158,7 @@ class CascadeMultiplatformTest {
             val a = ctx.lazyValue(location = "memoCallerA") {
                 val slot = ctx.acquireMemoSlot(memoKey)
                 if (slot.isOwner) {
-                    ctx.completeMemoSlot(slot, loader.load("k1"))
+                    ctx.completeMemoSlot(slot, loader.loadSuspend("k1"))
                 } else {
                     slot.awaitValue() as String
                 }
@@ -166,7 +166,7 @@ class CascadeMultiplatformTest {
             val b = ctx.lazyValue(location = "memoCallerB") {
                 val slot = ctx.acquireMemoSlot(memoKey)
                 if (slot.isOwner) {
-                    ctx.completeMemoSlot(slot, loader.load("k1"))
+                    ctx.completeMemoSlot(slot, loader.loadSuspend("k1"))
                 } else {
                     slot.awaitValue() as String
                 }
@@ -198,8 +198,8 @@ class CascadeMultiplatformTest {
                 slowFinished = true
                 "slow"
             }
-            val b1 = ctx.lazyValue(location = "batchA") { loader.load("a") }
-            val b2 = ctx.lazyValue(location = "batchB") { loader.load("b") }
+            val b1 = ctx.lazyValue(location = "batchA") { loader.loadSuspend("a") }
+            val b2 = ctx.lazyValue(location = "batchB") { loader.loadSuspend("b") }
             listOf(slow, b1, b2).awaitAll()
         }
 
@@ -252,7 +252,7 @@ class CascadeMultiplatformTest {
                 emit(20)
             }
             val (results, _) = src.tapWith(dep) { item, idx, _, tag -> "$tag:$idx:$item" }
-            results.collectToList()
+            results.collectToListSuspend()
         }
         assertEquals(listOf(10, 20), onlyResults)
         assertEquals(0, depEvaluated, "tapWith must not evaluate dependency when telemetry stream is uncollected")
@@ -267,8 +267,8 @@ class CascadeMultiplatformTest {
                 emit(20)
             }
             val (results, metrics) = src.tapWith(dep) { item, idx, _, tag -> "$tag:$idx:$item" }
-            val r = ctx.lazyValue() { results.collectToList() }
-            val m = ctx.lazyValue() { metrics.collectToList() }
+            val r = ctx.lazyValue { results.collectToListSuspend() }
+            val m = ctx.lazyValue { metrics.collectToListSuspend() }
             r.prefetch(ctx)
             m.prefetch(ctx)
             r.await() to m.await()

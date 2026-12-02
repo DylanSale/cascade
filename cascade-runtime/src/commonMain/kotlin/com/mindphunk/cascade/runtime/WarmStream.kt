@@ -1080,8 +1080,15 @@ public class RandomAccessSource<T> internal constructor(
     }
 }
 
+/**
+ * Creates a [WarmStream] backed by a `suspend` random-access [fetch] function, supporting O(1)
+ * structural `skip(n)` push-down and parallel bounded `take(n)` prefetching.
+ *
+ * Use [randomAccessStream] inside `@Cascade` functions when fetching via `@Cascade` / [BatchLoader]
+ * calls, or [randomAccessStreamSuspend] when calling external `suspend` RPCs directly.
+ */
 @OptIn(InternalCascadeApi::class)
-public fun <T> randomAccessStream(size: Int, fetch: suspend (Int) -> T): WarmStream<T> = RandomAccessSource(size, fetch)
+public fun <T> randomAccessStreamSuspend(size: Int, fetch: suspend (Int) -> T): WarmStream<T> = RandomAccessSource(size, fetch)
 
 @OptIn(InternalCascadeApi::class)
 internal class MappedWarmStream<T, R>(

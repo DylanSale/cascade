@@ -187,8 +187,12 @@ internal object FirCascadeSafetyChecker {
                 return
             }
 
-            if (fq in CASCADE_ENTRY_FQ_NAMES || fq == CASCADE_MAP_FQ_NAME) {
-                val expectedParamName = if (fq == CASCADE_MAP_FQ_NAME) "transform" else "block"
+            if (fq in CASCADE_ENTRY_FQ_NAMES || fq == CASCADE_MAP_FQ_NAME || fq == RANDOM_ACCESS_STREAM_FQ_NAME) {
+                val expectedParamName = when (fq) {
+                    CASCADE_MAP_FQ_NAME -> "transform"
+                    RANDOM_ACCESS_STREAM_FQ_NAME -> "fetch"
+                    else -> "block"
+                }
                 val mappedTarget = expression.resolvedArgumentMapping?.entries?.firstOrNull { (_, param) ->
                     param.name.asString() == expectedParamName
                 }?.key

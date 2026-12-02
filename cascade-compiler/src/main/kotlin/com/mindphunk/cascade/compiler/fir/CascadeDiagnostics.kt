@@ -114,7 +114,7 @@ internal object CascadeDiagnosticMessages : BaseDiagnosticRendererFactory() {
         )
         map.put(
             CascadeDiagnostics.CASCADE_LAMBDA_LITERAL_REQUIRED,
-            "cascade { ... }, cascadeProfiled { ... }, and cascadeMap { ... } require a direct lambda literal argument so the Cascade compiler plugin can lower the DAG.",
+            "cascade { ... }, cascadeProfiled { ... }, cascadeMap { ... }, and randomAccessStream { ... } require a direct lambda literal argument so the Cascade compiler plugin can lower the DAG.",
         )
         map.put(
             CascadeDiagnostics.CASCADE_OVERRIDE_MISMATCH,

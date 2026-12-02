@@ -113,9 +113,7 @@ internal class CascadeLazyReadRewriter(
 
             override fun visitCall(expression: IrCall) {
                 if (lowering.resolveOrPatchPureFn(expression.symbol) != null ||
-                    expression.symbol.owner.fqNameWhenAvailable == symbols.cascadeLeafFqName ||
-                    expression.symbol.owner.fqNameWhenAvailable == symbols.cascadeMapFqName ||
-                    expression.symbol.owner.fqNameWhenAvailable == symbols.tapWithLazyFqName
+                    symbols.isRuntimeCascadeBuiltinCall(expression)
                 ) {
                     found = true
                     return
@@ -125,9 +123,7 @@ internal class CascadeLazyReadRewriter(
         })
         if (element is IrCall && (
                 lowering.resolveOrPatchPureFn(element.symbol) != null ||
-                    element.symbol.owner.fqNameWhenAvailable == symbols.cascadeLeafFqName ||
-                    element.symbol.owner.fqNameWhenAvailable == symbols.cascadeMapFqName ||
-                    element.symbol.owner.fqNameWhenAvailable == symbols.tapWithLazyFqName
+                    symbols.isRuntimeCascadeBuiltinCall(element)
                 )
         ) {
             found = true
@@ -270,14 +266,8 @@ internal class CascadeLazyReadRewriter(
 
                 override fun visitCall(expression: IrCall): IrExpression {
                     val fq = expression.symbol.owner.fqNameWhenAvailable
-                    if (fq == symbols.cascadeMapFqName) {
+                    lowering.tryLowerBuiltinCascadeCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedBuiltin")?.let { lifted ->
                         val innerType = symbols.unwrapLazyType(expression.type)
-                        val lifted = lowering.lowerCascadeMapCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedMap")
-                        return builders.buildLazyAwaitCall(lifted, innerType)
-                    }
-                    if (fq == symbols.tapWithLazyFqName) {
-                        val innerType = symbols.unwrapLazyType(expression.type)
-                        val lifted = lowering.lowerTapWithLazyCall(expression, enclosingFunction, contextParam, mutableLazy, null, "nestedTap")
                         return builders.buildLazyAwaitCall(lifted, innerType)
                     }
                     if (lowering.resolveOrPatchPureFn(expression.symbol) != null) {
@@ -337,15 +327,11 @@ internal class CascadeLazyReadRewriter(
             val lifted = lowering.controlFlowLowering.lowerLazyTry(expr, innerType, enclosingFunction, contextParam, lazyVars, "inlineTry")
             return builders.buildLazyAwaitCall(lifted, innerType)
         }
-        if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.cascadeMapFqName) {
-            val innerType = symbols.unwrapLazyType(expr.type)
-            val lifted = lowering.lowerCascadeMapCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineMap")
-            return builders.buildLazyAwaitCall(lifted, innerType)
-        }
-        if (expr is IrCall && expr.symbol.owner.fqNameWhenAvailable == symbols.tapWithLazyFqName) {
-            val innerType = symbols.unwrapLazyType(expr.type)
-            val lifted = lowering.lowerTapWithLazyCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineTap")
-            return builders.buildLazyAwaitCall(lifted, innerType)
+        if (expr is IrCall) {
+            lowering.tryLowerBuiltinCascadeCall(expr, enclosingFunction, contextParam, lazyVars, null, "inlineBuiltin")?.let { lifted ->
+                val innerType = symbols.unwrapLazyType(expr.type)
+                return builders.buildLazyAwaitCall(lifted, innerType)
+            }
         }
         if (expr is IrCall && lowering.resolveOrPatchPureFn(expr.symbol) != null) {
             val innerType = symbols.unwrapLazyType(expr.type)
@@ -431,14 +417,8 @@ internal class CascadeLazyReadRewriter(
 
                 override fun visitCall(expression: IrCall): IrExpression {
                     val fq = expression.symbol.owner.fqNameWhenAvailable
-                    if (fq == symbols.cascadeMapFqName) {
+                    lowering.tryLowerBuiltinCascadeCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineBuiltin")?.let { lifted ->
                         val innerType = symbols.unwrapLazyType(expression.type)
-                        val lifted = lowering.lowerCascadeMapCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineMap")
-                        return builders.buildLazyAwaitCall(lifted, innerType)
-                    }
-                    if (fq == symbols.tapWithLazyFqName) {
-                        val innerType = symbols.unwrapLazyType(expression.type)
-                        val lifted = lowering.lowerTapWithLazyCall(expression, enclosingFunction, contextParam, lazyVars, null, "inlineTap")
                         return builders.buildLazyAwaitCall(lifted, innerType)
                     }
                     if (lowering.resolveOrPatchPureFn(expression.symbol) != null) {

@@ -57,11 +57,11 @@ class CascadeRuntimePropertyTest {
             val transformCalls = AtomicInteger(0)
 
             val (fused, separate, zippedFused, zippedSeparate) = cascadeWithContext { ctx ->
-                val left = randomAccessStream(size) { i ->
+                val left = randomAccessStreamSuspend(size) { i ->
                     fetchedLeft.set(i)
                     i
                 }
-                val right = randomAccessStream(size) { i ->
+                val right = randomAccessStreamSuspend(size) { i ->
                     fetchedRight.set(i)
                     i * 3
                 }
@@ -76,7 +76,7 @@ class CascadeRuntimePropertyTest {
                     .take(takeN)
                     .openCursor(ctx)
 
-                val plainLeft = randomAccessStream(size) { i -> i }
+                val plainLeft = randomAccessStreamSuspend(size) { i -> i }
                 val c2 = plainLeft.skip(skipA + skipB)
                     .map { it + 7 }
                     .take(takeN)
@@ -88,9 +88,9 @@ class CascadeRuntimePropertyTest {
                     .take(takeN)
                     .openCursor(ctx)
 
-                val c4 = randomAccessStream(size) { it }
+                val c4 = randomAccessStreamSuspend(size) { it }
                     .skip(skipA)
-                    .zip(randomAccessStream(size) { it * 3 }.skip(skipA)) { a, b -> a + b }
+                    .zip(randomAccessStreamSuspend(size) { it * 3 }.skip(skipA)) { a, b -> a + b }
                     .take(takeN)
                     .openCursor(ctx)
 

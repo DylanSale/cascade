@@ -47,6 +47,7 @@ import org.jetbrains.kotlin.name.FqName
 internal val CASCADE_ANNOTATION_CLASS_ID = ClassId.topLevel(FqName("com.mindphunk.cascade.runtime.Cascade"))
 internal val CASCADE_LEAF_FQ_NAME = FqName("com.mindphunk.cascade.runtime.cascadeLeaf")
 internal val CASCADE_MAP_FQ_NAME = FqName("com.mindphunk.cascade.runtime.cascadeMap")
+internal val RANDOM_ACCESS_STREAM_FQ_NAME = FqName("com.mindphunk.cascade.runtime.randomAccessStream")
 internal val CASCADE_ENTRY_FQ_NAMES = setOf(
     FqName("com.mindphunk.cascade.runtime.cascade"),
     FqName("com.mindphunk.cascade.runtime.cascadeProfiled"),

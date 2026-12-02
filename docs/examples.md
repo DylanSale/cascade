@@ -224,7 +224,11 @@ suspend fun fetchPage(includeTelemetry: Boolean): List<String> = cascade {
 }
 ```
 
+Use `randomAccessStream` inside `@Cascade` functions when fetching via `@Cascade` / `BatchLoader` calls, or `randomAccessStreamSuspend` when invoking external `suspend` RPCs directly.
+
 ## 6. Quiescent Batch Coalescing (`BatchLoader`)
+
+`BatchLoader.load`, `BatchLoader.loadAll`, `cascadeBatch`, and `cascadeBatchAll` are first-class `@Cascade` functions with automatic per-request memoization — call them directly inside `@Cascade` functions without a `cascadeLeaf` wrapper (reserve `cascadeLeaf` for external `suspend` RPCs outside the `GraphContext`):
 
 ```kotlin
 class CatalogService(private val repo: CatalogRepo) {
@@ -233,9 +237,8 @@ class CatalogService(private val repo: CatalogRepo) {
     }
 
     @Cascade
-    fun loadItem(id: String): Item? = cascadeLeaf {
-        itemLoader.load(id)
-    }
+    fun loadItemPair(a: String, b: String): Pair<Item?, Item?> =
+        itemLoader.load(a) to itemLoader.load(b)
 }
 ```
 

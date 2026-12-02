@@ -677,17 +677,14 @@ class CascadePureDagReviewFixesTest {
                         ids.associateWith { "entry-${'$'}it" }
                     }
 
+                    @Cascade
                     private fun openPage(offset: Int, limit: Int): WarmStream<String> =
                         randomAccessStream(size = 500) { idx ->
                             loader.load(idx)
                         }.skip(offset).take(limit)
 
-                    private fun drain(s: WarmStream<String>): List<String> = cascadeLeaf {
-                        s.collectToList()
-                    }
-
                     @Cascade
-                    fun fetchPage(offset: Int, limit: Int): List<String> = drain(openPage(offset, limit))
+                    fun fetchPage(offset: Int, limit: Int): List<String> = openPage(offset, limit).collectToList()
 
                     suspend fun run(): List<String> = cascade { fetchPage(490, 4) }
                 }

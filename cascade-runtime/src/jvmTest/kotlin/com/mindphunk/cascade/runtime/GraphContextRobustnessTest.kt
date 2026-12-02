@@ -129,14 +129,14 @@ class GraphContextRobustnessTest {
             keys.associateWith { "inner-$it" }
         }
         val outerLoader = BatchLoader<String, String>(groupName = "nested-outer", windowMs = 60_000L) { keys ->
-            val innerMap = innerLoader.loadAll(keys)
+            val innerMap = innerLoader.loadAllSuspend(keys)
             keys.associateWith { k -> "outer(${innerMap.getValue(k)})" }
         }
 
         val result = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val a = ctx.lazyValue() { outerLoader.load("k1") }
-                val b = ctx.lazyValue() { outerLoader.load("k2") }
+                val a = ctx.lazyValue { outerLoader.loadSuspend("k1") }
+                val b = ctx.lazyValue { outerLoader.loadSuspend("k2") }
                 listOf(a, b).awaitAll()
             }
         }
@@ -153,14 +153,14 @@ class GraphContextRobustnessTest {
 
         val result = withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val a = ctx.lazyValue() {
+                val a = ctx.lazyValue {
                     withContext(Dispatchers.IO) {
-                        loader.load("a")
+                        loader.loadSuspend("a")
                     }
                 }
-                val b = ctx.lazyValue() {
+                val b = ctx.lazyValue {
                     withContext(Dispatchers.IO) {
-                        loader.load("b")
+                        loader.loadSuspend("b")
                     }
                 }
                 listOf(a, b).awaitAll()

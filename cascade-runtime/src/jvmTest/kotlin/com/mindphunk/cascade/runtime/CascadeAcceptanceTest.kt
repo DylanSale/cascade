@@ -317,11 +317,11 @@ class CascadeAcceptanceTest {
         val transformCalls = AtomicInteger(0)
 
         val collected = cascadeWithContext { context ->
-            val streamA = randomAccessStream(10_000) { index ->
+            val streamA = randomAccessStreamSuspend(10_000) { index ->
                 fetchedA.set(index)
                 index
             }
-            val streamB = randomAccessStream(10_000) { index ->
+            val streamB = randomAccessStreamSuspend(10_000) { index ->
                 fetchedB.set(index)
                 index * 10
             }

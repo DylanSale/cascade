@@ -74,7 +74,7 @@ class CascadeAuditFixesRuntimeTest {
             val w = warmStream { emit ->
                 for (i in 0 until 10) emit(i)
             }
-            val r = randomAccessStream(10) { it }
+            val r = randomAccessStreamSuspend(10) { it }
             val wRes = w.take(5).skip(2).awaitCollectToList(ctx)
             val rRes = r.take(5).skip(2).awaitCollectToList(ctx)
             wRes to rRes
@@ -192,9 +192,9 @@ class CascadeAuditFixesRuntimeTest {
         }
 
         val (present, nullVal, missingErr) = cascadeWithContext { ctx ->
-            val a = ctx.lazyValue() { loader.load("present") }
-            val b = ctx.lazyValue() { loader.load("nullVal") }
-            val c = ctx.lazyValue() { runCatching { loader.load("missing") }.exceptionOrNull() }
+            val a = ctx.lazyValue { loader.loadSuspend("present") }
+            val b = ctx.lazyValue { loader.loadSuspend("nullVal") }
+            val c = ctx.lazyValue { runCatching { loader.loadSuspend("missing") }.exceptionOrNull() }
             a.prefetch(ctx)
             b.prefetch(ctx)
             c.prefetch(ctx)

@@ -46,9 +46,25 @@ public suspend fun currentGraphContext(): GraphContext = coroutineContext[Cascad
  * Coalesces a single-key lookup into the request-scoped batch queue named [groupName],
  * flushing deterministically when the current applicative wave reaches quiescence
  * (or after [windowMs] as a fallback when other branches perform non-batch I/O).
+ *
+ * Results are automatically memoized per request by `(groupName, key)`.
  */
-@OptIn(InternalCascadeApi::class)
-public suspend fun <K, V> cascadeBatch(
+@Cascade
+public fun <K, V> cascadeBatch(
+    @Suppress("UNUSED_PARAMETER") groupName: String,
+    @Suppress("UNUSED_PARAMETER") key: K,
+    @Suppress("UNUSED_PARAMETER") windowMs: Long = 2L,
+    @Suppress("UNUSED_PARAMETER") batchFn: suspend (List<K>) -> Map<K, V>,
+): V = error(
+    "cascadeBatch() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascade { ... } block.",
+)
+
+/**
+ * Low-level suspending variant of [cascadeBatch] using the implicit [currentGraphContext].
+ * Intended for runtime tests and internal suspending callers not compiled with the Cascade K2 plugin.
+ */
+@InternalCascadeApi
+public suspend fun <K, V> cascadeBatchSuspend(
     groupName: String,
     key: K,
     windowMs: Long = 2L,
@@ -59,9 +75,25 @@ public suspend fun <K, V> cascadeBatch(
  * Coalesces a multi-key lookup into the request-scoped batch queue named [groupName],
  * flushing deterministically when the current applicative wave reaches quiescence
  * (or after [windowMs] as a fallback).
+ *
+ * Results are automatically memoized per request by `(groupName, keys)`.
  */
-@OptIn(InternalCascadeApi::class)
-public suspend fun <K, V> cascadeBatchAll(
+@Cascade
+public fun <K, V> cascadeBatchAll(
+    @Suppress("UNUSED_PARAMETER") groupName: String,
+    @Suppress("UNUSED_PARAMETER") keys: List<K>,
+    @Suppress("UNUSED_PARAMETER") windowMs: Long = 2L,
+    @Suppress("UNUSED_PARAMETER") batchFn: suspend (List<K>) -> Map<K, V>,
+): Map<K, V> = error(
+    "cascadeBatchAll() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascade { ... } block.",
+)
+
+/**
+ * Low-level suspending variant of [cascadeBatchAll] using the implicit [currentGraphContext].
+ * Intended for runtime tests and internal suspending callers not compiled with the Cascade K2 plugin.
+ */
+@InternalCascadeApi
+public suspend fun <K, V> cascadeBatchAllSuspend(
     groupName: String,
     keys: List<K>,
     windowMs: Long = 2L,
@@ -79,21 +111,59 @@ public class BatchLoader<K, V>(
     private val batchFn: suspend (List<K>) -> Map<K, V>,
 ) {
     /**
-     * Loads a single [key], automatically coalescing with concurrent calls in the active wave.
+     * Loads a single [key], automatically coalescing with concurrent calls in the active wave
+     * and memoizing per request.
      */
-    public suspend fun load(key: K): V = cascadeBatch(groupName, key, windowMs, batchFn)
+    @Cascade
+    public fun load(
+        @Suppress("UNUSED_PARAMETER") key: K,
+    ): V = error(
+        "BatchLoader.load() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascade { ... } block.",
+    )
 
     /**
-     * Loads all [keys], automatically coalescing with concurrent calls in the active wave.
+     * Loads all [keys], automatically coalescing with concurrent calls in the active wave
+     * and memoizing per request.
      */
-    public suspend fun loadAll(keys: List<K>): Map<K, V> = cascadeBatchAll(groupName, keys, windowMs, batchFn)
+    @Cascade
+    public fun loadAll(
+        @Suppress("UNUSED_PARAMETER") keys: List<K>,
+    ): Map<K, V> = error(
+        "BatchLoader.loadAll() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascade { ... } block.",
+    )
+
+    /**
+     * Low-level suspending variant of [load] using the implicit [currentGraphContext].
+     */
+    @InternalCascadeApi
+    public suspend fun loadSuspend(key: K): V = cascadeBatchSuspend(groupName, key, windowMs, batchFn)
+
+    /**
+     * Low-level suspending variant of [loadAll] using the implicit [currentGraphContext].
+     */
+    @InternalCascadeApi
+    public suspend fun loadAllSuspend(keys: List<K>): Map<K, V> = cascadeBatchAllSuspend(groupName, keys, windowMs, batchFn)
+
+    @InternalCascadeApi
+    internal suspend fun loadWithContext(context: GraphContext, key: K): V = context.batchQueue(groupName, windowMs, batchFn).request(key)
+
+    @InternalCascadeApi
+    internal suspend fun loadAllWithContext(context: GraphContext, keys: List<K>): Map<K, V> = context.batchQueue(groupName, windowMs, batchFn).requestAll(keys)
 }
 
 /**
  * Collects all elements of a [WarmStream] into a [List] using the active [GraphContext].
  */
-@OptIn(InternalCascadeApi::class)
-public suspend fun <T> WarmStream<T>.collectToList(): List<T> {
+@Cascade
+public fun <T> WarmStream<T>.collectToList(): List<T> = error(
+    "WarmStream.collectToList() must be compiled with the Cascade K2 compiler plugin inside a @Cascade function or cascade { ... } block.",
+)
+
+/**
+ * Low-level suspending variant of [collectToList] using the implicit [currentGraphContext].
+ */
+@InternalCascadeApi
+public suspend fun <T> WarmStream<T>.collectToListSuspend(): List<T> {
     val ctx = currentGraphContext()
     ctx.sealBlueprints()
     return awaitCollectToList(ctx)

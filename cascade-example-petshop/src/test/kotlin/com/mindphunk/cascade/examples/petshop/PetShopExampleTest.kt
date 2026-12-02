@@ -246,7 +246,7 @@ class PetShopExampleTest {
             val dagHtml = java.net.URI("$base/pets/dag.html").toURL().readText()
             assertTrue(dagHtml.startsWith("<!DOCTYPE html>"))
             assertTrue(dagHtml.contains("Pet Shop Cascade DAG"))
-            assertTrue(dagHtml.contains("loadVetRecord"))
+            assertTrue(dagHtml.contains("vetLoader.load"))
             assertTrue(dagHtml.contains("id=\"dag-svg\""))
         }
     }

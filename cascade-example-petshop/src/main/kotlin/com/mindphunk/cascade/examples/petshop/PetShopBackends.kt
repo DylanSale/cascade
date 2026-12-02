@@ -120,8 +120,6 @@ class PetShopBackends(
         }
     }
 
-    suspend fun fetchCatalogEntry(index: Int): PetSummary = catalogLoader.load(index)
-
     suspend fun fetchUserPreferences(userId: String): UserPreferences {
         userPrefRpcCount.incrementAndGet()
         delay(simulatedRpcDelayMs)

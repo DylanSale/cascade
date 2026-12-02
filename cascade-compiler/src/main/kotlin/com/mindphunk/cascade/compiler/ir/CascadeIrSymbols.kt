@@ -59,6 +59,12 @@ internal class CascadeIrSymbols(
     val cascadeLeafFqName = FqName("com.mindphunk.cascade.runtime.cascadeLeaf")
     val cascadeMapFqName = FqName("com.mindphunk.cascade.runtime.cascadeMap")
     val tapWithLazyFqName = FqName("com.mindphunk.cascade.runtime.tapWithLazy")
+    val batchLoaderLoadFqName = FqName("com.mindphunk.cascade.runtime.BatchLoader.load")
+    val batchLoaderLoadAllFqName = FqName("com.mindphunk.cascade.runtime.BatchLoader.loadAll")
+    val cascadeBatchFqName = FqName("com.mindphunk.cascade.runtime.cascadeBatch")
+    val cascadeBatchAllFqName = FqName("com.mindphunk.cascade.runtime.cascadeBatchAll")
+    val collectToListFqName = FqName("com.mindphunk.cascade.runtime.collectToList")
+    val randomAccessStreamFqName = FqName("com.mindphunk.cascade.runtime.randomAccessStream")
     val cascadeGraphFqName = FqName("com.mindphunk.cascade.runtime.cascade")
     val cascadeGraphProfiledFqName = FqName("com.mindphunk.cascade.runtime.cascadeProfiled")
 
@@ -75,6 +81,24 @@ internal class CascadeIrSymbols(
     }
     val tapWithLazyInternalSymbol by lazy {
         builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("tapWithLazyInternal"))).firstOrNull()
+    }
+    val batchLoaderLoadInternalSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("batchLoaderLoadInternal"))).firstOrNull()
+    }
+    val batchLoaderLoadAllInternalSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("batchLoaderLoadAllInternal"))).firstOrNull()
+    }
+    val cascadeBatchInternalSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("cascadeBatchInternal"))).firstOrNull()
+    }
+    val cascadeBatchAllInternalSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("cascadeBatchAllInternal"))).firstOrNull()
+    }
+    val collectToListInternalSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("collectToListInternal"))).firstOrNull()
+    }
+    val randomAccessStreamInternalSymbol by lazy {
+        builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("randomAccessStreamInternal"))).firstOrNull()
     }
     val memoizeLazyValueSymbol by lazy {
         builtinsFinder.findFunctions(CallableId(runtimePkg, Name.identifier("memoizeLazyValue"))).firstOrNull()
@@ -148,6 +172,19 @@ internal class CascadeIrSymbols(
         val ret = body.statements.single() as? IrReturn ?: return false
         val call = ret.value as? IrCall ?: return false
         return call.symbol.owner.fqNameWhenAvailable == cascadeLeafFqName
+    }
+
+    fun isRuntimeCascadeBuiltinCall(call: IrCall): Boolean {
+        val fq = call.symbol.owner.fqNameWhenAvailable ?: return false
+        return fq == cascadeLeafFqName ||
+            fq == cascadeMapFqName ||
+            fq == tapWithLazyFqName ||
+            fq == batchLoaderLoadFqName ||
+            fq == batchLoaderLoadAllFqName ||
+            fq == cascadeBatchFqName ||
+            fq == cascadeBatchAllFqName ||
+            fq == collectToListFqName ||
+            fq == randomAccessStreamFqName
     }
 
     fun isLazyValueType(type: IrType): Boolean = type.classFqName == lazyValueClassId.asSingleFqName()

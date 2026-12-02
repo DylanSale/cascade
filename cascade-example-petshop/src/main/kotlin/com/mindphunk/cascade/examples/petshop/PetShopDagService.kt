@@ -63,29 +63,10 @@ class PetShopDagService(
         backends.fetchTelemetryRegionTag()
     }
 
-    private fun loadShelter(shelterId: String): ShelterInfo = cascadeLeaf {
-        backends.shelterLoader.load(shelterId)
-    }
-
-    private fun loadInventory(petId: String): InventoryStatus = cascadeLeaf {
-        backends.inventoryLoader.load(petId)
-    }
-
-    private fun loadVetRecord(vetRecordId: String): VetRecord = cascadeLeaf {
-        backends.vetLoader.load(vetRecordId)
-    }
-
+    @Cascade
     private fun openPaginatedCatalogStream(offset: Int, limit: Int): WarmStream<PetSummary> = randomAccessStream(size = backends.catalogSize) { idx ->
-        backends.fetchCatalogEntry(idx)
+        backends.catalogLoader.load(idx)
     }.skip(offset).take(limit)
-
-    private fun collectPets(stream: WarmStream<PetSummary>): List<PetSummary> = cascadeLeaf {
-        stream.collectToList()
-    }
-
-    private fun collectTelemetry(stream: WarmStream<StreamTelemetryEvent>): List<StreamTelemetryEvent> = cascadeLeaf {
-        stream.collectToList()
-    }
 
     @Cascade
     fun hydrateWithOutputs(
@@ -94,10 +75,10 @@ class PetShopDagService(
         fxRate: Double,
         includeVetHistory: Boolean,
     ): PetHydrationOutputs {
-        val shelter = loadShelter(summary.shelterId)
-        val inventory = loadInventory(summary.petId)
+        val shelter = backends.shelterLoader.load(summary.shelterId)
+        val inventory = backends.inventoryLoader.load(summary.petId)
         val vetSummary = if (includeVetHistory) {
-            val record = loadVetRecord(summary.vetRecordId)
+            val record = backends.vetLoader.load(summary.vetRecordId)
             val vax = if (record.vaccinated) "Vaccinated" else "Pending"
             "$vax (checkup ${record.lastCheckupDate})"
         } else {
@@ -120,7 +101,7 @@ class PetShopDagService(
             vetSummary = vetSummary,
         )
         // Always wired as a second output, but completely pruned whenever callers only read `.card`!
-        val audit = loadVetRecord(summary.vetRecordId).lastCheckupDate
+        val audit = backends.vetLoader.load(summary.vetRecordId).lastCheckupDate
         return PetHydrationOutputs(card = card, vetAuditSummary = audit)
     }
 
@@ -148,7 +129,7 @@ class PetShopDagService(
         resultsStream: WarmStream<PetSummary>,
         telemetryStream: WarmStream<StreamTelemetryEvent>,
     ): Pair<List<StreamTelemetryEvent>, List<PetSummary>> = // Telemetry cursor opens first so side-channel captures every item emitted by resultsStream
-        collectTelemetry(telemetryStream) to collectPets(resultsStream)
+        telemetryStream.collectToList() to resultsStream.collectToList()
 
     @Cascade
     fun runCatalogDag(request: PetCatalogRequest): Triple<List<HydratedPetCard>, List<VetAuditEvent>, List<StreamTelemetryEvent>> {
@@ -169,7 +150,7 @@ class PetShopDagService(
         val (telemetryEvents, page) = if (request.includeTelemetry) {
             collectPageAndTelemetry(resultsStream, telemetryStream)
         } else {
-            emptyList<StreamTelemetryEvent>() to collectPets(resultsStream)
+            emptyList<StreamTelemetryEvent>() to resultsStream.collectToList()
         }
 
         val (cards, auditEvents) = hydratePage(page, prefs, fxRate, request.includeVetHistory)

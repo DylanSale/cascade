@@ -118,9 +118,9 @@ class CascadeProfilerTest {
         }
 
         val result = cascadeProfiledWithContext { ctx ->
-            val u1 = ctx.lazyValue(location = "load\"u1\"") { loader.load("u1") }
-            val u2 = ctx.lazyValue(location = "load\\u2") { loader.load("u2") }
-            val u3 = ctx.lazyValue(location = "load_u3") { loader.load("u3") }
+            val u1 = ctx.lazyValue(location = "load\"u1\"") { loader.loadSuspend("u1") }
+            val u2 = ctx.lazyValue(location = "load\\u2") { loader.loadSuspend("u2") }
+            val u3 = ctx.lazyValue(location = "load_u3") { loader.loadSuspend("u3") }
             listOf(u1, u2, u3).awaitAll()
         }
 
@@ -213,7 +213,7 @@ class CascadeProfilerTest {
         val profiled = cascadeProfiledWithContext { ctx ->
             val items = (1..5).map { i ->
                 ctx.lazyValue(location = "fetchItem$i") {
-                    loader.load("k$i")
+                    loader.loadSuspend("k$i")
                 }
             }
             val joined = ctx.lazyValue(location = "combineItems") {

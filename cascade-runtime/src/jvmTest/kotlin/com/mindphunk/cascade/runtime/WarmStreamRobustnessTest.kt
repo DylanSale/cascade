@@ -127,7 +127,7 @@ class WarmStreamRobustnessTest {
         val startedSlow = CompletableDeferred<Unit>()
         withTimeout(2_000L) {
             cascadeWithContext { ctx ->
-                val src = randomAccessStream(size = 5) { idx ->
+                val src = randomAccessStreamSuspend(size = 5) { idx ->
                     if (idx == 0) {
                         "item-0"
                     } else {
@@ -156,7 +156,7 @@ class WarmStreamRobustnessTest {
     @Test
     fun `RandomAccessSource and SkippedWarmStream skip handle Int MAX_VALUE without integer overflow`() = runBlocking(Dispatchers.Default) {
         val (raRes, skipRes) = cascadeWithContext { ctx ->
-            val ra = randomAccessStream(size = 10) { it }
+            val ra = randomAccessStreamSuspend(size = 10) { it }
                 .skip(5)
                 .skip(Int.MAX_VALUE)
                 .awaitCollectToList(ctx)

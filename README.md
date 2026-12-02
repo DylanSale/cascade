@@ -90,15 +90,11 @@ class PricingService(private val fxApi: FxApi, private val inventoryRepo: Invent
         fxApi.fetchRate(currency)
     }
 
-    private fun loadStock(itemId: String): Int = cascadeLeaf {
-        stockLoader.load(itemId)
-    }
-
     @Cascade
     fun priceCatalog(itemIds: List<String>, currency: String): List<PricedItem> =
         itemIds.cascadeMap { id ->
             val rate = loadFxRate(currency)
-            val stock = loadStock(id)
+            val stock = stockLoader.load(id)
             PricedItem(id = id, inStock = stock > 0, fxRate = rate)
         }
 }

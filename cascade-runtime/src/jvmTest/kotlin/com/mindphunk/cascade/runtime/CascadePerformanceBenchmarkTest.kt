@@ -282,8 +282,8 @@ class CascadePerformanceBenchmarkTest {
         // Warmup
         repeat(20) { r ->
             cascadeWithContext { ctx ->
-                val a = ctx.lazyValue(1, "a") { r + 1 }
-                val b = ctx.lazyValue(2, "b") { r + 2 }
+                val a = ctx.lazyValue("a") { r + 1 }
+                val b = ctx.lazyValue("b") { r + 2 }
                 a.prefetch(ctx)
                 b.prefetch(ctx)
                 ctx.sealBlueprints()
@@ -298,10 +298,10 @@ class CascadePerformanceBenchmarkTest {
                 List(requestCount) { reqId ->
                     async(Dispatchers.Default) {
                         cascadeWithContext { ctx ->
-                            val n1 = ctx.lazyValue(1, "n1") { reqId + 1 }
-                            val n2 = ctx.lazyValue(2, "n2") { reqId * 2 }
-                            val n3 = ctx.lazyValue(3, "n3") { reqId + 3 }
-                            val n4 = ctx.lazyValue(4, "n4") { reqId + 4 }
+                            val n1 = ctx.lazyValue("n1") { reqId + 1 }
+                            val n2 = ctx.lazyValue("n2") { reqId * 2 }
+                            val n3 = ctx.lazyValue("n3") { reqId + 3 }
+                            val n4 = ctx.lazyValue("n4") { reqId + 4 }
                             n1.prefetch(ctx)
                             n2.prefetch(ctx)
                             n3.prefetch(ctx)
