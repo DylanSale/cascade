@@ -134,6 +134,7 @@ suspend fun fetchPage(): List<String> = cascade {
 | **[Architecture](docs/architecture.md)** | Module layout, K2 FIR checkers, `CascadePureDagLowering` IR pipeline, Lean 4 `CascadeIrVerifier` translation validation, and runtime concurrency/memory primitives. |
 | **[Pure DAG Specification](docs/pure-dag-spec.md)** | Detailed design spec for non-suspending `@Cascade` semantics, `LazyProduct` projection rules, control-flow lowering, and cross-module ABI. |
 | **[Testing & Verification Strategy](docs/testing-strategy.md)** | 6-layer verification pyramid: Lean 4 formal proofs, K2 compiler integration tests, Kotest property testing, JetBrains Lincheck concurrency model checking, error-recovery tests, and JVM 25 micro/macro benchmarks. |
+| **[Lean 4 Verification](docs/lean-verification.md)** | Exact guarantees proved by `verifyIr` translation validation (`pure_dag_verify`) and the static Lean 4 proof library, plus the Trusted Computing Base (TCB) and what Lean does not prove. |
 | **[Formal Proof Library](cascade-proof/CascadeProof.lean)** | Zero-`sorry` Lean 4 (`4.36.0`) formalization of concurrency soundness, `GatedEvictingLog` safety, `LazyProduct` sibling pruning, and the `pure_dag_verify` compile-time translation validator. |
 | **[Pet Shop Example](cascade-example-petshop/)** | Full runnable SSE streaming & hydration showcase (`./gradlew :cascade-example-petshop:run`) with live `/pets/stream`, Perfetto `/pets/profile.json` + `/pets/profile-flow.json`, and interactive `/pets/dag.html`. |
 

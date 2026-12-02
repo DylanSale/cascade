@@ -7,6 +7,7 @@ This repository implements **Cascade** (`com.mindphunk.cascade`), a Kotlin K2 co
 - **[Architecture](docs/architecture.md)**: Module layout, K2 FIR checkers, `CascadePureDagLowering` (`cascadeLeaf`, `LazyProduct`, `cascadeMap`, `tapWithLazy`, `@Memoize`, `verifyIr`), and runtime concurrency primitives.
 - **[Testing & Verification Strategy](docs/testing-strategy.md)**: 6-layer verification pyramid (Lean 4, K2 compiler integration, Kotest Property, Lincheck 3.7, error-recovery tests, and JVM 25 micro/macro benchmarks) plus test commands.
 - **[Examples](docs/examples.md)**: Practical Kotlin examples for pure `@Cascade` / `cascadeLeaf`, `LazyProduct` pruning, `cascadeMap`, `WarmStream`, `BatchLoader`, `@Memoize`, error recovery, and Gradle `verifyIr` / `cascadeDagDiagram` setup.
+- **[Lean 4 Verification](docs/lean-verification.md)**: Detailed breakdown of what `verifyIr` and `CascadeProof.lean` formally prove, plus the Trusted Computing Base (TCB) and non-goals.
 - **[Formal Proof Library](cascade-proof/CascadeProof.lean)**: Standalone Lean 4 (`4.36.0`) soundness, concurrency, and Pure DAG translation-validation formalization (`pure_dag_verify` & `cascade_verify` tactics).
 - **[README](README.md)**: Quickstart toolchain overview and local publishing commands.
 
